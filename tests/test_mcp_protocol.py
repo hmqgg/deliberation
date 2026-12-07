@@ -46,6 +46,7 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
                 "room_board",
                 "room_claim_detail",
                 "room_act",
+                "room_act_batch",
                 "room_add_claim",
                 "room_complete_cross_exam",
                 "room_finalize",
@@ -62,11 +63,13 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
                             {
                                 "id": "reviewer-1",
                                 "role": "failure-mode red team",
+                                "stance": "red_team",
                                 "model": "opus-5.5",
                             },
                             {
                                 "id": "reviewer-2",
                                 "role": "simplicity advocate",
+                                "stance": "advocate",
                                 "model": "astra-max",
                             },
                         ],
@@ -83,6 +86,7 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
                 )
             )
             assert brief["phase"] == "blind"
+            assert brief["your_stance"] == "red_team"
             assert any("Pre-mortem" in item for item in brief["rubric"])
 
             c1 = _extract_json(
@@ -99,6 +103,7 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
                                 "severity": "P0",
                                 "track": "correctness",
                                 "effort": "s",
+                                "confidence": 0.95,
                                 "title": "Stale read repopulates deleted cache key",
                                 "statement": "Concurrent read misses during DB commit can repopulate stale data.",
                                 "grounding": [
@@ -138,6 +143,7 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
                                 "severity": "P1",
                                 "track": "architecture",
                                 "effort": "s",
+                                "confidence": 0.9,
                                 "title": "Use immutable versioned keys",
                                 "statement": "Include entity revision in cache key so stale writes are harmless.",
                                 "grounding": [
@@ -162,24 +168,33 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
             )
             assert c2["unlocked"] is True
 
-            # Cross-exam: each verifies the other's claim
-            await session.call_tool(
-                "room_act",
-                {
-                    "room_id": room_id,
-                    "participant_id": "reviewer-2",
-                    "claim_id": "C1",
-                    "action": "VERIFY",
-                    "note": "Confirmed stale-repopulation race under READ COMMITTED.",
-                    "grounding": [
-                        {
-                            "type": "scenario_trace",
-                            "ref": "T1/T2 interleaving",
-                            "detail": "Reproduced mentally under default PG isolation.",
-                        }
-                    ],
-                },
+            # Use room_act_batch to submit cross-exam action cleanly
+            batch = _extract_json(
+                await session.call_tool(
+                    "room_act_batch",
+                    {
+                        "room_id": room_id,
+                        "participant_id": "reviewer-2",
+                        "actions": [
+                            {
+                                "claim_id": "C1",
+                                "action": "VERIFY",
+                                "note": "Confirmed stale-repopulation race under READ COMMITTED.",
+                                "confidence": 0.95,
+                                "grounding": [
+                                    {
+                                        "type": "scenario_trace",
+                                        "ref": "T1/T2 interleaving",
+                                        "detail": "Reproduced under default PG isolation.",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
             )
+            assert batch["applied_count"] == 1
+
             await session.call_tool(
                 "room_act",
                 {
@@ -204,6 +219,8 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
                     "participant_id": "reviewer-1",
                     "summary": "Aligned on versioned keys.",
                     "revised_score": 8.0,
+                    "priority_claim_ids": ["C1", "C2"],
+                    "decision_votes": {"C2": "Versioned keys"},
                 },
             )
             await session.call_tool(
@@ -213,11 +230,16 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
                     "participant_id": "reviewer-2",
                     "summary": "Aligned on P0 race and mitigation.",
                     "revised_score": 8.0,
+                    "priority_claim_ids": ["C1", "C2"],
+                    "decision_votes": {"C2": "Versioned keys"},
                 },
             )
 
             verdict = _extract_json(await session.call_tool("room_finalize", {"room_id": room_id}))
             assert verdict["signoff_status"] == "CONDITIONAL_GO"
+            assert verdict["borda_priority_ranking"][0]["claim_id"] == "C1"
+            assert len(verdict["decision_votes"]["C2"]["Versioned keys"]) == 2
             assert "Full Claim Disposition Ledger" in verdict["markdown_report"]
+            assert "Borda Count — Peer-Only vs All-Seat" in verdict["markdown_report"]
             assert "opus-5.5" in verdict["markdown_report"]
             assert "astra-max" in verdict["markdown_report"]

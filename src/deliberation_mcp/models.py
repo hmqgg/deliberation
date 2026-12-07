@@ -1,4 +1,4 @@
-"""Domain models, validation rules, and mode rubrics for deliberation-mcp."""
+"""Domain models, validation rules, stances, and mode rubrics for deliberation-mcp."""
 
 from __future__ import annotations
 
@@ -8,12 +8,20 @@ from pydantic import BaseModel, Field, field_validator
 
 RoomMode = Literal["design_signoff", "code_audit", "custom"]
 RoomPhase = Literal["blind", "cross_exam", "finalized"]
+Stance = Literal["neutral", "skeptic", "advocate", "red_team"]
 ClaimKind = Literal["RISK", "ASSUMPTION", "DECISION"]
 Severity = Literal["P0", "P1", "P2", "INFO"]
 Track = Literal["correctness", "architecture", "quick_win"]
 Effort = Literal["xs", "s", "m", "l"]
-ClaimStatus = Literal["open", "contested", "verified", "retracted", "tradeoff"]
-ActionType = Literal["CHALLENGE", "VERIFY", "CONCEDE", "REFINE", "MARK_TRADEOFF"]
+ClaimStatus = Literal["open", "contested", "verified", "retracted", "tradeoff", "merged"]
+ActionType = Literal[
+    "CHALLENGE",
+    "VERIFY",
+    "CONCEDE",
+    "REFINE",
+    "MARK_TRADEOFF",
+    "MERGE_INTO",
+]
 GroundingType = Literal[
     "code_ref",
     "scenario_trace",
@@ -25,6 +33,24 @@ SignoffStatus = Literal["GO", "CONDITIONAL_GO", "NO_GO"]
 
 SEVERITY_ORDER: dict[Severity, int] = {"P0": 0, "P1": 1, "P2": 2, "INFO": 3}
 TRACK_ORDER: dict[Track, int] = {"correctness": 0, "architecture": 1, "quick_win": 2}
+
+STANCE_GUIDANCE: dict[Stance, str] = {
+    "neutral": "Evaluate objectively based purely on verifiable evidence and explicit trade-offs.",
+    "skeptic": (
+        "Assigned stance: SKEPTIC. Actively hunt for weakest assumptions, silent failure modes, "
+        "missing edge cases, and over-optimistic claims. Never rubber-stamp without verification."
+    ),
+    "red_team": (
+        "Assigned stance: RED TEAM. Try to break the design or implementation adversarially: "
+        "data corruption, race conditions, security boundaries, rollback/migration traps, and "
+        "operational failure cascades."
+    ),
+    "advocate": (
+        "Assigned stance: ADVOCATE / SIMPLIFIER. Stress-test whether objections are overstated, "
+        "defend pragmatic trade-offs where justified by constraints, and propose simpler cuts "
+        "that achieve ~90% of the goal with far less complexity."
+    ),
+}
 
 DEFAULT_RUBRICS: dict[RoomMode, list[str]] = {
     "design_signoff": [
@@ -70,7 +96,14 @@ class ParticipantSpec(BaseModel):
     id: str = Field(description="Unique participant identifier chosen by the caller.")
     role: str = Field(
         default="",
-        description="Optional review lens or red-team focus assigned to this participant.",
+        description="Optional domain lens assigned to this participant (e.g. 'DB & migrations').",
+    )
+    stance: Stance = Field(
+        default="neutral",
+        description=(
+            "Optional adversarial stance assigned dynamically by the orchestrator to ensure "
+            "heterogeneous reasoning: 'neutral', 'skeptic', 'red_team', or 'advocate'."
+        ),
     )
     model: str = Field(
         default="",
@@ -155,6 +188,12 @@ class ClaimInput(BaseModel):
         default="m",
         description="Estimated effort: xs (<=1h), s (<=0.5d), m (1-3d), l (>3d).",
     )
+    confidence: float = Field(
+        default=0.8,
+        ge=0.0,
+        le=1.0,
+        description="Author's calibrated certainty in [0.0, 1.0] (e.g. 0.95 reproduced vs 0.5 hypothesis).",
+    )
     title: str = Field(description="Short, sharp headline for the claim.")
     statement: str = Field(
         description="Concrete, falsifiable claim, assumption, or recommendation."
@@ -186,3 +225,43 @@ class ClaimInput(BaseModel):
     @classmethod
     def _trim_mitigation(cls, value: str) -> str:
         return value.strip()
+
+
+class BatchActionInput(BaseModel):
+    """Single cross-examination action entry used by `room_act_batch`."""
+
+    claim_id: str = Field(description="Target claim ID (e.g. 'C1').")
+    action: ActionType = Field(
+        description="CHALLENGE, VERIFY, CONCEDE, REFINE, MARK_TRADEOFF, or MERGE_INTO."
+    )
+    note: str = Field(description="Concise rationale for this action.")
+    grounding: list[Grounding] = Field(
+        default_factory=list,
+        description="Required for CHALLENGE and VERIFY; optional for CONCEDE with refuted_by_action_id.",
+    )
+    refuted_by_action_id: int | None = Field(
+        default=None,
+        description="For author CONCEDE: ID of the peer CHALLENGE action that disproved the claim.",
+    )
+    target_claim_id: str | None = Field(
+        default=None,
+        description="Required for MERGE_INTO: canonical claim ID this duplicate claim merges into.",
+    )
+    confidence: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Optional calibrated certainty in [0.0, 1.0] for this action.",
+    )
+    proposed_severity: Severity | None = Field(
+        default=None,
+        description="Optional updated severity (applied when author executes REFINE).",
+    )
+    proposed_track: Track | None = Field(
+        default=None,
+        description="Optional updated track (applied when author executes REFINE).",
+    )
+    updated_mitigation: str | None = Field(
+        default=None,
+        description="Optional updated mitigation (applied when author executes REFINE).",
+    )

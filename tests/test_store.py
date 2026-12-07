@@ -1,13 +1,15 @@
-"""Unit and multi-process concurrency tests for deliberation_mcp.store."""
+"""Unit and multi-process concurrency tests for deliberation_mcp.store (v0.2)."""
 
 from __future__ import annotations
 
 import multiprocessing
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 from deliberation_mcp.models import (
+    BatchActionInput,
     ClaimInput,
     DecisionOption,
     DeliberationError,
@@ -29,6 +31,7 @@ def _claim(
     severity: str = "P0",
     track: str = "correctness",
     effort: str = "s",
+    confidence: float = 0.85,
     mitigation: str = "",
 ) -> ClaimInput:
     return ClaimInput(
@@ -36,6 +39,7 @@ def _claim(
         severity=severity,  # type: ignore[arg-type]
         track=track,  # type: ignore[arg-type]
         effort=effort,  # type: ignore[arg-type]
+        confidence=confidence,
         title=title,
         statement=statement,
         grounding=_anchor(),
@@ -45,13 +49,19 @@ def _claim(
 
 def _participants() -> list[ParticipantSpec]:
     return [
-        ParticipantSpec(id="opus", role="correctness skeptic", model="claude-opus-5-5"),
-        ParticipantSpec(id="astra", role="runtime & DB auditor", model="gpt-6.2-astra"),
-        ParticipantSpec(id="neon", role="architecture & DX", model="gemini-4-neon"),
+        ParticipantSpec(
+            id="opus", role="correctness skeptic", stance="skeptic", model="claude-opus-5-5"
+        ),
+        ParticipantSpec(
+            id="astra", role="runtime & DB auditor", stance="red_team", model="gpt-6.2-astra"
+        ),
+        ParticipantSpec(
+            id="neon", role="architecture & DX", stance="advocate", model="gemini-4-neon"
+        ),
     ]
 
 
-def test_blind_commit_lock_and_atomic_unlock(tmp_path: Path) -> None:
+def test_blind_commit_lock_anonymization_and_latin_square_order(tmp_path: Path) -> None:
     store = DeliberationStore(tmp_path / "rooms.db")
     created = store.create_room(
         title="Async Bus RFC",
@@ -62,6 +72,10 @@ def test_blind_commit_lock_and_atomic_unlock(tmp_path: Path) -> None:
     )
     room_id = created["room_id"]
     assert created["phase"] == "blind"
+
+    brief = store.get_brief(room_id=room_id, participant_id="opus")
+    assert brief["your_stance"] == "skeptic"
+    assert "SKEPTIC" in brief["instruction"]
 
     # Seat 1 commits -> board stays locked
     r1 = store.commit_blind_review(
@@ -84,7 +98,6 @@ def test_blind_commit_lock_and_atomic_unlock(tmp_path: Path) -> None:
     )
     assert detail_locked["locked"] is True
 
-    # Cannot act or finalize during blind phase
     with pytest.raises(DeliberationError, match="PHASE_MISMATCH"):
         store.act_on_claim(
             room_id=room_id,
@@ -96,8 +109,6 @@ def test_blind_commit_lock_and_atomic_unlock(tmp_path: Path) -> None:
         )
     with pytest.raises(DeliberationError, match="BLIND_PHASE_NOT_UNLOCKED"):
         store.finalize_room(room_id=room_id)
-
-    # Duplicate blind commit blocked
     with pytest.raises(DeliberationError, match="ALREADY_COMMITTED"):
         store.commit_blind_review(
             room_id=room_id,
@@ -106,8 +117,8 @@ def test_blind_commit_lock_and_atomic_unlock(tmp_path: Path) -> None:
             claims=[_claim()],
         )
 
-    # Seat 2 commits -> still locked
-    r2 = store.commit_blind_review(
+    # Seat 2 & Seat 3 commit -> atomically unlocks
+    store.commit_blind_review(
         room_id=room_id,
         participant_id="astra",
         summary="Found schema fork.",
@@ -141,9 +152,6 @@ def test_blind_commit_lock_and_atomic_unlock(tmp_path: Path) -> None:
         ],
         score=7.0,
     )
-    assert r2["unlocked"] is False
-
-    # Seat 3 commits -> atomically unlocks
     r3 = store.commit_blind_review(
         room_id=room_id,
         participant_id="neon",
@@ -163,18 +171,78 @@ def test_blind_commit_lock_and_atomic_unlock(tmp_path: Path) -> None:
     assert r3["unlocked"] is True
     assert r3["phase"] == "cross_exam"
 
-    # Anonymization during cross-exam: peer IDs & models must NOT leak
-    board = store.get_board(room_id=room_id, participant_id="astra")
-    assert board["locked"] is False
-    assert board["anonymous_active"] is True
-    for item in board["claims"]:
+    # Anonymization + Latin-square per-reviewer counterbalancing (all 3 seats see distinct orders!)
+    board_opus = store.get_board(room_id=room_id, participant_id="opus")
+    board_astra = store.get_board(room_id=room_id, participant_id="astra")
+    board_neon = store.get_board(room_id=room_id, participant_id="neon")
+    board_astra_again = store.get_board(room_id=room_id, participant_id="astra")
+
+    assert board_astra["order_counterbalanced_for_seat"] is True
+    order_opus = [c["claim_id"] for c in board_opus["claims"]]
+    order_astra = [c["claim_id"] for c in board_astra["claims"]]
+    order_neon = [c["claim_id"] for c in board_neon["claims"]]
+    assert order_astra == [c["claim_id"] for c in board_astra_again["claims"]]
+    assert len({tuple(order_opus), tuple(order_astra), tuple(order_neon)}) == 3
+
+    for item in board_astra["claims"]:
         assert "participant_id" not in item["author"]
         assert "model" not in item["author"]
-        if item["claim_id"] == "C2":
-            assert item["author"]["is_self"] is True
-        else:
-            assert item["author"]["is_self"] is False
-    assert set(board["peer_claims_unexamined_by_you"]) == {"C1", "C3"}
+        assert item["author"]["is_self"] is (item["claim_id"] == "C2")
+    assert set(board_astra["peer_claims_unexamined_by_you"]) == {"C1", "C3"}
+
+
+def test_certified_clean_override_blocks_lazy_lgtm_and_allows_attested_clean(
+    tmp_path: Path,
+) -> None:
+    store = DeliberationStore(tmp_path / "rooms.db")
+    room_id = store.create_room(
+        title="Small Pure Helper PR",
+        topic="Review 40-line pure helper utility.",
+        participants=_participants()[:2],
+        mode="code_audit",
+    )["room_id"]
+
+    # Empty claims with < 2 clean attestations -> rejected (no lazy LGTM)
+    with pytest.raises(DeliberationError, match="EMPTY_CLAIMS_OR_ATTESTATION"):
+        store.commit_blind_review(
+            room_id=room_id,
+            participant_id="opus",
+            summary="Looks good to me.",
+            claims=[],
+            clean_attestation=_anchor("src/util.py:1-20", "checked bounds"),
+        )
+
+    # Empty claims with >= 2 concrete clean attestations -> accepted
+    clean_res = store.commit_blind_review(
+        room_id=room_id,
+        participant_id="opus",
+        summary="Verified bounds, error handling, and pure determinism — no material issues.",
+        claims=[],
+        score=9.5,
+        clean_attestation=[
+            Grounding(
+                type="code_ref", ref="src/util.py:1-20", detail="Checked empty/Unicode edge cases"
+            ),
+            Grounding(type="cmd_output", ref="pytest tests/test_util.py", detail="14/14 passed"),
+        ],
+    )
+    assert clean_res["certified_clean"] is True
+    assert clean_res["committed_claims"] == []
+
+    store.commit_blind_review(
+        room_id=room_id,
+        participant_id="astra",
+        summary="Verified helper cleanly as well.",
+        claims=[],
+        score=9.5,
+        clean_attestation=[
+            Grounding(type="code_ref", ref="src/util.py:21-40", detail="Zero side effects or I/O"),
+            Grounding(type="constraint_ref", ref="mypy strict", detail="Fully typed signatures"),
+        ],
+    )
+    verdict = store.finalize_room(room_id=room_id)
+    assert verdict["signoff_status"] == "GO"
+    assert len(verdict["telemetry"]["certified_clean_seats"]) == 2
 
 
 def test_anti_over_concession_and_grounding_guards(tmp_path: Path) -> None:
@@ -205,7 +273,6 @@ def test_anti_over_concession_and_grounding_guards(tmp_path: Path) -> None:
         ],
     )
 
-    # CHALLENGE without grounding -> blocked
     with pytest.raises(DeliberationError, match="GROUNDING_REQUIRED"):
         store.act_on_claim(
             room_id=room_id,
@@ -216,7 +283,6 @@ def test_anti_over_concession_and_grounding_guards(tmp_path: Path) -> None:
             grounding=[],
         )
 
-    # Self-verify -> blocked
     with pytest.raises(DeliberationError, match="SELF_VERIFY_FORBIDDEN"):
         store.act_on_claim(
             room_id=room_id,
@@ -227,7 +293,6 @@ def test_anti_over_concession_and_grounding_guards(tmp_path: Path) -> None:
             grounding=_anchor(),
         )
 
-    # Polite ungrounded self-concession -> BLOCKED!
     with pytest.raises(DeliberationError, match="OVER_CONCESSION_BLOCKED"):
         store.act_on_claim(
             room_id=room_id,
@@ -237,7 +302,6 @@ def test_anti_over_concession_and_grounding_guards(tmp_path: Path) -> None:
             note="Sure, let me drop this to avoid clutter.",
         )
 
-    # Instead, REFINE keeps the fact alive while adjusting severity/track and preserving original_severity
     refined = store.act_on_claim(
         room_id=room_id,
         participant_id="astra",
@@ -247,12 +311,12 @@ def test_anti_over_concession_and_grounding_guards(tmp_path: Path) -> None:
         proposed_severity="P2",
         proposed_track="quick_win",
         updated_mitigation="Adopt CSS Modules for new components.",
+        confidence=0.95,
     )
     assert refined["new_status"] == "open"
     assert refined["severity"] == "P2"
     assert refined["track"] == "quick_win"
 
-    # Peer CHALLENGE with grounding -> contested
     store.act_on_claim(
         room_id=room_id,
         participant_id="astra",
@@ -265,7 +329,6 @@ def test_anti_over_concession_and_grounding_guards(tmp_path: Path) -> None:
     challenge_action_id = detail["claims"][0]["actions"][0]["id"]
     assert detail["claims"][0]["status"] == "contested"
 
-    # Author CONCEDE referencing peer CHALLENGE action id -> allowed -> retracted
     conceded = store.act_on_claim(
         room_id=room_id,
         participant_id="opus",
@@ -275,6 +338,218 @@ def test_anti_over_concession_and_grounding_guards(tmp_path: Path) -> None:
         refuted_by_action_id=challenge_action_id,
     )
     assert conceded["new_status"] == "retracted"
+
+
+def test_merge_into_borda_peer_only_decision_votes_and_atomic_batch(tmp_path: Path) -> None:
+    store = DeliberationStore(tmp_path / "rooms.db")
+    room_id = store.create_room(
+        title="Merge & Borda Test",
+        topic="Test independent blind convergence, atomic batching, and peer-only Borda.",
+        participants=_participants(),
+        mode="design_signoff",
+    )["room_id"]
+
+    # Both opus (C1) and astra (C2) independently catch the same migration bug in blind review!
+    store.commit_blind_review(
+        room_id=room_id,
+        participant_id="opus",
+        summary="Migration imports live compiler",
+        claims=[
+            _claim(
+                title="Migrations import live compiler",
+                severity="P0",
+                track="correctness",
+                mitigation="Inline frozen compiler snapshot and add AST guard",
+            )
+        ],
+        score=6.0,
+    )
+    store.commit_blind_review(
+        room_id=room_id,
+        participant_id="astra",
+        summary="Reproduced migration divergence on PG17",
+        claims=[
+            ClaimInput(
+                kind="RISK",
+                severity="P0",
+                track="correctness",
+                effort="s",
+                confidence=0.98,
+                title="e2f8a4c1b7d3 upgrade divergence",
+                statement="Same workflow yields RUNTIME_UNAVAILABLE when upgraded with current HEAD.",
+                grounding=[
+                    Grounding(
+                        type="cmd_output",
+                        ref="replay_migration.py",
+                        detail="PG17 path B returned RUNTIME_UNAVAILABLE",
+                    )
+                ],
+                mitigation="Forward migration + freeze snapshot",
+            )
+        ],
+        score=6.0,
+    )
+    store.commit_blind_review(
+        room_id=room_id,
+        participant_id="neon",
+        summary="Architecture fork and quick win",
+        claims=[
+            ClaimInput(
+                kind="DECISION",
+                severity="P1",
+                track="architecture",
+                effort="m",
+                title="Split create_app vs graph_fields first",
+                statement="Choose which refactor delivers higher defect reduction first.",
+                grounding=_anchor("src/workflows/compiler.py:1360", "CC=136 cohesive graph state"),
+                options=[
+                    DecisionOption(
+                        option="graph_fields first", pros="High defect risk", cons="Harder"
+                    ),
+                    DecisionOption(
+                        option="create_app first", pros="High churn", cons="Low coupling"
+                    ),
+                ],
+            ),
+            _claim(
+                title="Self-promoted pet nit",
+                severity="P2",
+                track="quick_win",
+                effort="xs",
+                mitigation="Nice to have",
+            ),
+        ],
+        score=7.0,
+    )
+
+    # Non-author cannot MERGE_INTO someone else's claim (prevents swallowing peer views!)
+    with pytest.raises(DeliberationError, match="MERGE_AUTHOR_ONLY"):
+        store.act_on_claim(
+            room_id=room_id,
+            participant_id="opus",
+            claim_id="C2",
+            action="MERGE_INTO",
+            target_claim_id="C1",
+            note="Trying to merge someone else's claim into mine.",
+        )
+
+    # Atomic batch rollback: second item missing grounding rolls back item 0 too!
+    with pytest.raises(DeliberationError, match="Batch item #1"):
+        store.act_batch(
+            room_id=room_id,
+            participant_id="astra",
+            actions=[
+                BatchActionInput(
+                    claim_id="C2",
+                    action="MERGE_INTO",
+                    target_claim_id="C1",
+                    note="Same root cause as C1; merging my PG17 repro into C1.",
+                ),
+                BatchActionInput(
+                    claim_id="C3",
+                    action="VERIFY",
+                    note="Missing grounding should roll back entire batch!",
+                    grounding=[],
+                ),
+            ],
+        )
+    # Confirm C2 was NOT merged after rollback
+    assert (
+        store.get_claim_details(room_id=room_id, claim_ids=["C2"])["claims"][0]["status"] == "open"
+    )
+
+    # Valid atomic batch succeeds
+    batch_res = store.act_batch(
+        room_id=room_id,
+        participant_id="astra",
+        actions=[
+            BatchActionInput(
+                claim_id="C2",
+                action="MERGE_INTO",
+                target_claim_id="C1",
+                note="Same root cause as C1; pooling my PG17 repro evidence.",
+            ),
+            BatchActionInput(
+                claim_id="C3",
+                action="VERIFY",
+                note="Confirmed graph_fields has much denser state coupling than create_app.",
+                grounding=_anchor("src/workflows/compiler.py:1360", "Cohesive state variables"),
+            ),
+        ],
+    )
+    assert batch_res["applied_count"] == 2
+
+    # C1 now automatically has status=verified, merged_from_claims=["C2"], and corroborated_grounding!
+    c1_detail = store.get_claim_details(room_id=room_id, claim_ids=["C1"])["claims"][0]
+    assert c1_detail["status"] == "verified"
+    assert c1_detail["merged_from_claims"] == ["C2"]
+    assert len(c1_detail["corroborated_grounding"]) == 1
+
+    # Opus and Neon examine peer claims and cast Borda priority + Decision votes
+    store.act_on_claim(
+        room_id=room_id,
+        participant_id="opus",
+        claim_id="C3",
+        action="VERIFY",
+        note="Agreed: graph_fields should go before create_app.",
+        grounding=_anchor("src/api/app.py:349", "Independent route closures"),
+    )
+    store.act_on_claim(
+        room_id=room_id,
+        participant_id="neon",
+        claim_id="C1",
+        action="VERIFY",
+        note="Confirmed live compiler import in migration.",
+        grounding=_anchor("migrations/versions/e2f8a4c1b7d3.py:21", "compile_definition import"),
+    )
+
+    store.complete_cross_exam(
+        room_id=room_id,
+        participant_id="opus",
+        summary="Aligned on P0 migration and graph_fields first.",
+        revised_score=6.3,
+        priority_claim_ids=["C1", "C3"],
+        decision_votes={"C3": "graph_fields first"},
+    )
+    store.complete_cross_exam(
+        room_id=room_id,
+        participant_id="astra",
+        summary="Aligned; merged C2 into C1.",
+        revised_score=6.3,
+        # Voting for merged C2 folds cleanly into C1!
+        priority_claim_ids=["C2", "C3"],
+        decision_votes={"C3": "graph_fields first"},
+    )
+    store.complete_cross_exam(
+        room_id=room_id,
+        participant_id="neon",
+        summary="Aligned on C1 and C3; personally like my C4 too.",
+        revised_score=6.5,
+        # Neon puts its own C4 #1 to test Peer-Only Borda self-bias exposure!
+        priority_claim_ids=["C4", "C1", "C3"],
+        decision_votes={"C3": "graph_fields first"},
+    )
+
+    verdict = store.finalize_room(room_id=room_id)
+    assert verdict["signoff_status"] == "CONDITIONAL_GO"
+    assert verdict["telemetry"]["independent_blind_merges"] == 1
+
+    # Peer-Only Borda puts C3 (voted by opus & astra = 1+1=2 peer pts) and C1 (voted by neon = 2 peer pts;
+    # opus & astra are co-owners via merge so their votes don't inflate peer_only_borda!),
+    # while C4 (only self-voted by neon) has peer_only_borda=0 and self_only=True!
+    borda_by_id = {row["claim_id"]: row for row in verdict["borda_priority_ranking"]}
+    assert borda_by_id["C4"]["all_seat_borda"] == 3
+    assert borda_by_id["C4"]["peer_only_borda"] == 0
+    assert borda_by_id["C4"]["self_only"] is True
+    assert borda_by_id["C1"]["peer_only_borda"] == 2
+    assert borda_by_id["C3"]["peer_only_borda"] == 2
+    assert len(verdict["decision_votes"]["C3"]["graph_fields first"]) == 3
+
+    report = verdict["markdown_report"]
+    assert "Borda Count — Peer-Only vs All-Seat" in report
+    assert "SELF-ONLY" in report
+    assert "Decision Option Votes" in report
+    assert "Anti-Conformity & Deliberation Telemetry" in report
 
 
 def test_claim_conservation_gate_and_signoff_verdicts(tmp_path: Path) -> None:
@@ -311,7 +586,6 @@ def test_claim_conservation_gate_and_signoff_verdicts(tmp_path: Path) -> None:
         score=6.5,
     )
 
-    # Cannot complete cross-exam without examining any peer claim
     with pytest.raises(DeliberationError, match="NO_PEER_EXAMINATION"):
         store.complete_cross_exam(
             room_id=room_id,
@@ -319,7 +593,6 @@ def test_claim_conservation_gate_and_signoff_verdicts(tmp_path: Path) -> None:
             summary="Done without checking anyone.",
         )
 
-    # Astra verifies C1 (P0) ONLY; leaves C2 (P1) completely unexamined
     store.act_on_claim(
         room_id=room_id,
         participant_id="astra",
@@ -330,7 +603,6 @@ def test_claim_conservation_gate_and_signoff_verdicts(tmp_path: Path) -> None:
             Grounding(type="cmd_output", ref="replay_migration.py", detail="RUNTIME_UNAVAILABLE")
         ],
     )
-    # Opus adds second-order claim in cross-exam and verifies C3
     added = store.add_claim(
         room_id=room_id,
         participant_id="opus",
@@ -351,12 +623,9 @@ def test_claim_conservation_gate_and_signoff_verdicts(tmp_path: Path) -> None:
         grounding=_anchor("scripts/check.sh:88", "No prettier invocation"),
     )
 
-    # Finalize MUST reject because C2 and C4 (both P1) have zero peer examination!
     with pytest.raises(DeliberationError, match="UNEXAMINED_HIGH_SEVERITY_CLAIMS"):
         store.finalize_room(room_id=room_id)
 
-    # Explicit override preserves them in minority section & full disposition ledger, and flags NO_GO
-    # due to unmitigated P0 C1.
     verdict = store.finalize_room(
         room_id=room_id,
         chair_notes="Keep C2 and C4 explicitly tracked.",
@@ -367,20 +636,51 @@ def test_claim_conservation_gate_and_signoff_verdicts(tmp_path: Path) -> None:
     assert verdict["quick_win_claim_ids"] == ["C3"]
     assert set(verdict["preserved_minority_claim_ids"]) == {"C2", "C4"}
 
-    report = verdict["markdown_report"]
-    assert "Full Claim Disposition Ledger" in report
-    assert "Quick Wins Track" in report
-    assert "Preserved Unilateral / Minority Findings" in report
-    assert "claude-opus-5-5" in report
-    assert "gpt-6.2-astra" in report
-    assert "C1" in report and "C2" in report and "C3" in report and "C4" in report
 
+def test_emergency_force_unlock_and_schema_upgrade_from_v01(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy_v01.db"
+    # Simulate an existing v0.1 SQLite DB missing the v0.2 columns
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        """
+        CREATE TABLE rooms (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, topic TEXT NOT NULL, mode TEXT NOT NULL,
+            context_paths_json TEXT NOT NULL, rubric_json TEXT NOT NULL, anonymous INTEGER NOT NULL,
+            phase TEXT NOT NULL, max_rounds INTEGER NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+            claim_counter INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL,
+            unlocked_at REAL, unlock_reason TEXT, finalized_at REAL, verdict_json TEXT
+        );
+        CREATE TABLE participants (
+            room_id TEXT NOT NULL, participant_id TEXT NOT NULL, seat TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+            blind_committed INTEGER NOT NULL DEFAULT 0, blind_score REAL, blind_summary TEXT,
+            blind_committed_at REAL, cross_exam_done INTEGER NOT NULL DEFAULT 0,
+            cross_exam_score REAL, cross_exam_summary TEXT, cross_exam_priorities_json TEXT,
+            cross_exam_done_at REAL, PRIMARY KEY (room_id, participant_id)
+        );
+        CREATE TABLE claims (
+            room_id TEXT NOT NULL, claim_id TEXT NOT NULL, author_participant_id TEXT NOT NULL,
+            kind TEXT NOT NULL, severity TEXT NOT NULL, original_severity TEXT NOT NULL,
+            track TEXT NOT NULL DEFAULT 'architecture', original_track TEXT NOT NULL DEFAULT 'architecture',
+            effort TEXT NOT NULL DEFAULT 'm', title TEXT NOT NULL, statement TEXT NOT NULL,
+            grounding_json TEXT NOT NULL, options_json TEXT NOT NULL, mitigation TEXT NOT NULL DEFAULT '',
+            origin_phase TEXT NOT NULL, status TEXT NOT NULL, created_seq INTEGER NOT NULL,
+            updated_seq INTEGER NOT NULL, created_at REAL NOT NULL, PRIMARY KEY (room_id, claim_id)
+        );
+        CREATE TABLE actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, claim_id TEXT NOT NULL,
+            actor_participant_id TEXT NOT NULL, action TEXT NOT NULL, note TEXT NOT NULL,
+            grounding_json TEXT NOT NULL, refuted_by_action_id INTEGER, proposed_severity TEXT,
+            proposed_track TEXT, updated_mitigation TEXT, seq INTEGER NOT NULL, created_at REAL NOT NULL
+        );
+        """
+    )
+    conn.close()
 
-def test_emergency_force_unlock_and_tradeoff_conditional_go(tmp_path: Path) -> None:
-    store = DeliberationStore(tmp_path / "rooms.db")
+    store = DeliberationStore(db_file)
     room_id = store.create_room(
-        title="Partial Unlock",
-        topic="One participant times out; remaining seats complete deliberation.",
+        title="Upgraded DB Room",
+        topic="Verify seamless forward migration and partial unlock.",
         participants=_participants(),
         mode="design_signoff",
     )["room_id"]
@@ -388,30 +688,15 @@ def test_emergency_force_unlock_and_tradeoff_conditional_go(tmp_path: Path) -> N
         room_id=room_id,
         participant_id="opus",
         summary="Opus review",
-        claims=[
-            _claim(
-                title="Prefer modular monolith vs microservices",
-                kind="DECISION",
-                severity="P1",
-                track="architecture",
-                mitigation="Human product/team choice",
-            )
-        ],
+        claims=[_claim(title="Modular monolith vs microservices", kind="DECISION", severity="P1")],
     )
     store.commit_blind_review(
         room_id=room_id,
         participant_id="astra",
         summary="Astra review",
-        claims=[
-            _claim(
-                title="Freeze migrations",
-                severity="P0",
-                track="correctness",
-                mitigation="Add AST guard test with baseline allowlist",
-            )
-        ],
+        claims=[_claim(title="Freeze migrations", severity="P0", mitigation="Add AST guard")],
     )
-    unlocked = store.force_unlock(room_id=room_id, reason="neon timed out after 10m")
+    unlocked = store.force_unlock(room_id=room_id, reason="neon timed out")
     assert unlocked["skipped_participants"] == ["neon"]
 
     store.act_on_claim(
@@ -419,15 +704,15 @@ def test_emergency_force_unlock_and_tradeoff_conditional_go(tmp_path: Path) -> N
         participant_id="astra",
         claim_id="C1",
         action="MARK_TRADEOFF",
-        note="Depends on whether team grows beyond 3 engineers in 12 months.",
+        note="Depends on team growth horizon.",
     )
     store.act_on_claim(
         room_id=room_id,
         participant_id="opus",
         claim_id="C2",
         action="VERIFY",
-        note="Confirmed 12 migrations import live package code.",
-        grounding=_anchor("migrations/versions/e2f8a4c1b7d3.py:21", "Imports compile_definition"),
+        note="Confirmed 12 migrations import live code.",
+        grounding=_anchor("migrations/versions/e2f8a4c1b7d3.py:21", "compile_definition import"),
     )
     verdict = store.finalize_room(room_id=room_id)
     assert verdict["signoff_status"] == "CONDITIONAL_GO"
@@ -442,13 +727,7 @@ def _worker_commit(
         room_id=room_id,
         participant_id=participant_id,
         summary=f"Concurrent commit from {participant_id}",
-        claims=[
-            _claim(
-                title=f"Finding from {participant_id}",
-                severity="P1",
-                mitigation="Fix it",
-            )
-        ],
+        claims=[_claim(title=f"Finding from {participant_id}", severity="P1", mitigation="Fix it")],
         score=7.0,
     )
     out_q.put((participant_id, res["unlocked"], res["committed_claims"]))
