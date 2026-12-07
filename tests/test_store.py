@@ -765,3 +765,258 @@ def test_multiprocess_sqlite_wal_concurrency(tmp_path: Path) -> None:
     board = store.get_board(room_id=room_id)
     assert board["locked"] is False
     assert len(board["claims"]) == 4
+
+
+def test_threat_model_stalemate_breaker_and_verification_tiers(tmp_path: Path) -> None:
+    store = DeliberationStore(tmp_path / "rooms.db")
+    created = store.create_room(
+        title="Scope Fence & Stalemate Test",
+        topic="Evaluate Feishu group reply rules.",
+        participants=_participants(),
+        mode="design_signoff",
+        threat_model="Trusted internal Feishu tenant; single developer.",
+        non_goals=["Public internet multi-tenant isolation", "Legacy V0 compatibility"],
+        max_claim_rounds=2,
+    )
+    room_id = created["room_id"]
+    brief = store.get_brief(room_id=room_id, participant_id="astra")
+    assert brief["threat_model"] == "Trusted internal Feishu tenant; single developer."
+    assert len(brief["non_goals"]) == 2
+    assert "SCOPE FENCE" in brief["instruction"]
+
+    store.commit_blind_review(
+        room_id=room_id,
+        participant_id="opus",
+        summary="Static finding",
+        claims=[
+            ClaimInput(
+                kind="RISK",
+                severity="P1",
+                track="correctness",
+                title="Add custom WAF parser for internal group names",
+                statement="Build full grammar sanitizer for group display names.",
+                grounding=[
+                    Grounding(
+                        type="code_ref", ref="group.py:10", detail="reads name", tier="static"
+                    )
+                ],
+            )
+        ],
+    )
+    store.commit_blind_review(
+        room_id=room_id,
+        participant_id="astra",
+        summary="Live repro finding",
+        claims=[
+            ClaimInput(
+                kind="RISK",
+                severity="P0",
+                track="correctness",
+                title="Migration diverges on PG17",
+                statement="Verified migration failure on live PG17 instance.",
+                grounding=[
+                    Grounding(
+                        type="cmd_output",
+                        ref="replay_migration.py",
+                        detail="RUNTIME_UNAVAILABLE on path B",
+                        tier="live_repro",
+                    )
+                ],
+                mitigation="Add forward migration",
+            )
+        ],
+    )
+    store.commit_blind_review(
+        room_id=room_id,
+        participant_id="neon",
+        summary="Mock test finding",
+        claims=[
+            ClaimInput(
+                kind="RISK",
+                severity="P2",
+                track="quick_win",
+                title="Add prettier check",
+                statement="Caught 127 unformatted files.",
+                grounding=[
+                    Grounding(
+                        type="cmd_output",
+                        ref="prettier --check",
+                        detail="127 files",
+                        tier="mock_test",
+                    )
+                ],
+                mitigation="Add to check.sh",
+            )
+        ],
+    )
+
+    # Turn 1 on C1: over_engineering CHALLENGE
+    r1 = store.act_on_claim(
+        room_id=room_id,
+        participant_id="neon",
+        claim_id="C1",
+        action="CHALLENGE",
+        challenge_reason="over_engineering",
+        note="Violates internal tenant threat model; simple JSON escaping suffices.",
+        grounding=[
+            Grounding(type="constraint_ref", ref="threat_model", detail="Trusted internal tenant")
+        ],
+    )
+    assert r1["stalemate"] is False
+    assert r1["challenge_reason"] == "over_engineering"
+
+    # Turn 2 on C1: author REFINE while still contested -> hits max_claim_rounds=2 -> STALEMATE!
+    r2 = store.act_on_claim(
+        room_id=room_id,
+        participant_id="opus",
+        claim_id="C1",
+        action="REFINE",
+        note="Narrowed scope to control chars only, keeping P1.",
+    )
+    assert r2["stalemate"] is True
+
+    # Further CHALLENGE is physically blocked by stalemate breaker!
+    with pytest.raises(DeliberationError, match="CLAIM_STALEMATE_REACHED"):
+        store.act_on_claim(
+            room_id=room_id,
+            participant_id="astra",
+            claim_id="C1",
+            action="CHALLENGE",
+            challenge_reason="out_of_scope",
+            note="Still arguing endlessly about this claim.",
+            grounding=[Grounding(type="constraint_ref", ref="non_goals", detail="Out of scope")],
+        )
+
+    # Escalating to MARK_TRADEOFF cleanly resolves stalemate for human decision!
+    esc = store.act_on_claim(
+        room_id=room_id,
+        participant_id="neon",
+        claim_id="C1",
+        action="MARK_TRADEOFF",
+        note="Escalating sanitization strictness to human call.",
+    )
+    assert esc["new_status"] == "tradeoff"
+
+    # Verify C2 by both opus & neon -> unanimous 3/3 and live_repro tier!
+    store.act_on_claim(
+        room_id=room_id,
+        participant_id="opus",
+        claim_id="C2",
+        action="VERIFY",
+        note="Confirmed migration import.",
+        grounding=[
+            Grounding(type="code_ref", ref="e2f8.py:21", detail="imports compiler", tier="static")
+        ],
+    )
+    store.act_on_claim(
+        room_id=room_id,
+        participant_id="neon",
+        claim_id="C2",
+        action="VERIFY",
+        note="Confirmed as well.",
+        grounding=[
+            Grounding(type="code_ref", ref="e2f8.py:195", detail="recomputes digest", tier="static")
+        ],
+    )
+
+    board = store.get_board(room_id=room_id)
+    by_id = {c["claim_id"]: c for c in board["claims"]}
+    assert by_id["C2"]["consensus_ratio"] == "3/3"
+    assert by_id["C2"]["consensus_tier"] == "unanimous"
+    assert by_id["C2"]["highest_verification_tier"] == "live_repro"
+    assert by_id["C3"]["consensus_ratio"] == "1/3"
+    assert by_id["C3"]["consensus_tier"] == "minority"
+    assert by_id["C3"]["highest_verification_tier"] == "mock_test"
+
+
+def test_cross_room_model_stats_strict_denominator_and_metrics(tmp_path: Path) -> None:
+    store = DeliberationStore(tmp_path / "rooms.db")
+    specs = _participants()
+
+    # Room 1:
+    # - opus C1: challenged (factual_error) by astra -> opus concedes -> counts as reviewed + retracted!
+    # - opus C2: refined severity only (P1->P2) after neon verifies -> reviewed, refined_only, NOT retracted!
+    # - neon C3: never reviewed by any peer -> excluded from reviewed denominator!
+    # - astra commits Certified Clean Override despite opus C2 being verified P1 -> clean_override_miss!
+    r1 = store.create_room(title="Stats Room 1", topic="Topic 1", participants=specs)["room_id"]
+    store.commit_blind_review(
+        room_id=r1,
+        participant_id="opus",
+        summary="Opus blind",
+        claims=[
+            _claim(title="Wrong assumption about SQLite", severity="P1"),
+            _claim(title="Real P1 issue later refined", severity="P1", mitigation="Fix it"),
+        ],
+    )
+    store.commit_blind_review(
+        room_id=r1,
+        participant_id="astra",
+        summary="Clean override that misses C2",
+        claims=[],
+        clean_attestation=[
+            Grounding(type="code_ref", ref="a.py:1", detail="checked a", tier="static"),
+            Grounding(type="code_ref", ref="b.py:2", detail="checked b", tier="static"),
+        ],
+    )
+    store.commit_blind_review(
+        room_id=r1,
+        participant_id="neon",
+        summary="Neon blind",
+        claims=[_claim(title="Unreviewed P2 nit", severity="P2", track="quick_win")],
+    )
+
+    store.act_on_claim(
+        room_id=r1,
+        participant_id="astra",
+        claim_id="C1",
+        action="CHALLENGE",
+        challenge_reason="factual_error",
+        note="Disproved with live repro.",
+        grounding=[Grounding(type="cmd_output", ref="test.py", detail="passes", tier="live_repro")],
+    )
+    act_id = store.get_claim_details(room_id=r1, claim_ids=["C1"])["claims"][0]["actions"][0]["id"]
+    store.act_on_claim(
+        room_id=r1,
+        participant_id="opus",
+        claim_id="C1",
+        action="CONCEDE",
+        note="Fact disproved.",
+        refuted_by_action_id=act_id,
+    )
+    # Neon verifies C2 while still P1, then opus refines track to quick_win (NOT a rejection!)
+    store.act_on_claim(
+        room_id=r1,
+        participant_id="neon",
+        claim_id="C2",
+        action="VERIFY",
+        note="Confirmed real issue.",
+        grounding=_anchor("real.py:12", "confirmed"),
+    )
+    store.act_on_claim(
+        room_id=r1,
+        participant_id="opus",
+        claim_id="C2",
+        action="REFINE",
+        note="Keep fact as P1 quick_win.",
+        proposed_track="quick_win",
+    )
+
+    stats = store.get_model_stats()
+    by_model = {m["model"]: m for m in stats["models"]}
+
+    opus = by_model["claude-opus-5-5"]
+    assert opus["reviewed_claims"] == 2
+    assert opus["retracted_claims"] == 1
+    assert opus["rejection_rate"] == 50.0
+    assert opus["refined_only_claims"] == 1
+
+    astra = by_model["gpt-6.2-astra"]
+    assert astra["challenges_issued"] == 1
+    assert astra["challenges_upheld"] == 1
+    assert astra["live_repro_groundings"] == 1
+    assert astra["clean_overrides"] == 1
+    assert astra["clean_override_misses"] == 1
+
+    neon = by_model["gemini-4-neon"]
+    assert neon["total_claims"] == 1
+    assert neon["reviewed_claims"] == 0  # C3 had zero peer examination!

@@ -22,7 +22,11 @@ def _extract_json(result: object) -> dict:
 
 async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
     db_path = tmp_path / "e2e.db"
-    env = {**os.environ, "DELIBERATION_DB_PATH": str(db_path)}
+    env = {
+        **os.environ,
+        "DELIBERATION_DB_PATH": str(db_path),
+        "DELIBERATION_DISABLE_VIEWER": "1",
+    }
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "deliberation_mcp"],
@@ -40,6 +44,7 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
             assert {
                 "room_create",
                 "room_list",
+                "room_stats",
                 "room_brief",
                 "room_commit_blind",
                 "room_unlock",
@@ -243,3 +248,8 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
             assert "Borda Count — Peer-Only vs All-Seat" in verdict["markdown_report"]
             assert "opus-5.5" in verdict["markdown_report"]
             assert "astra-max" in verdict["markdown_report"]
+
+            stats = _extract_json(await session.call_tool("room_stats", {}))
+            assert stats["rooms_scanned"] == 1
+            assert stats["total_reviewed_claims"] == 2
+            assert stats["total_retracted_claims"] == 0

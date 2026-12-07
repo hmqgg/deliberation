@@ -11,6 +11,7 @@ from deliberation_mcp import __version__
 from deliberation_mcp.models import (
     ActionType,
     BatchActionInput,
+    ChallengeReason,
     ClaimInput,
     ClaimStatus,
     Grounding,
@@ -20,42 +21,48 @@ from deliberation_mcp.models import (
     Track,
 )
 from deliberation_mcp.store import DeliberationStore
+from deliberation_mcp.viewer import ensure_viewer_running
 
 SERVER_INSTRUCTIONS = """
 Deliberation MCP provides a zero-config, model-agnostic commit-reveal and adversarial
-cross-examination room shared across agents (e.g., orchestrator + delegated cross-provider models).
+cross-examination room shared across agents (e.g., orchestrator + delegated cross-provider models),
+plus an auto-launched local read-only Live Blackboard Web UI for the human observer.
 
 Standard workflow for an orchestrator agent:
 1. Call `room_create` with the topic/RFC/audit target, `mode` ("design_signoff" for architecture
    & technical design sign-offs, "code_audit" for codebase/PR reviews, or "custom"), optional
-   `context_paths`, and dynamic `participants` (id, optional role/lens, optional stance
-   "neutral"|"skeptic"|"red_team"|"advocate", optional model).
+   `threat_model` & `non_goals` (to prevent defensive over-engineering), optional `context_paths`,
+   and dynamic `participants` (id, optional role/lens, optional stance "neutral"|"skeptic"|
+   "red_team"|"advocate", optional model).
+   - If `room_create` returns a non-null `board_url`, share that link with the human immediately so
+     they can watch the blackboard live!
 2. Dispatch each participant independently (e.g., parallel `delegate_task` runs). Give each agent
    ONLY `room_id`, its own `participant_id`, and instructions to call `room_brief` -> investigate
    independently -> call `room_commit_blind`. NEVER share seat mappings or other agents' findings
-   before blind lock unlocks! (If no material issues exist, submit claims=[] with >=2 grounded
-   `clean_attestation` checks.)
+   before blind lock unlocks! (Tag grounding with honest `tier`: "static"|"mock_test"|"live_repro";
+   if truly zero material issues exist, pass claims=[] with >=2 `clean_attestation` anchors.)
 3. Once all participants commit, the room atomically unlocks into `cross_exam` with anonymized
-   seats (Seat-A/B/C) and Latin-square per-seat claim ordering (eliminating brand & position bias).
-   Instruct each participant to call `room_board` and `room_claim_detail`, inspect code/failure
-   traces independently, submit grounded actions via `room_act` or `room_act_batch` (CHALLENGE /
-   VERIFY / CONCEDE / REFINE / MARK_TRADEOFF / MERGE_INTO), add second-order discoveries via
-   `room_add_claim`, and finish with `room_complete_cross_exam(..., priority_claim_ids=[...],
-   decision_votes={...})`.
+   seats (Seat-A/B/C) and Latin-square per-seat claim ordering. Instruct each participant to call
+   `room_board` and `room_claim_detail`, verify directly against code/scenarios/live commands,
+   submit grounded actions via `room_act` or `room_act_batch` (CHALLENGE with `challenge_reason`
+   "factual_error"|"over_engineering"|"out_of_scope", VERIFY, CONCEDE, REFINE, MARK_TRADEOFF,
+   MERGE_INTO), add second-order issues via `room_add_claim`, and call `room_complete_cross_exam`
+   with `priority_claim_ids` and `decision_votes`.
 4. Call `room_finalize` to enforce the claim-conservation gate, reveal true identities, compute
-   Peer-Only vs All-Seat Borda priority rankings, DECISION vote tallies, anti-conformity telemetry,
-   and a GO / CONDITIONAL_GO / NO_GO Markdown ADR/verdict.
+   consensus ratios (unanimous/majority/minority), Peer-Only vs All-Seat Borda priority rankings,
+   DECISION vote tallies, anti-conformity telemetry, and a GO / CONDITIONAL_GO / NO_GO Markdown ADR.
+5. Use `room_stats` anytime to view empirical cross-room per-model review accuracy metrics.
 
-Hard anti-sycophancy & anti-dropping rules enforced by the server:
+Hard anti-sycophancy, anti-overengineering, & anti-dropping rules enforced by the server:
 - Peer claims are LOCKED during blind phase.
-- Every claim, CHALLENGE, and VERIFY must carry concrete grounding.
+- Every claim, CHALLENGE, and VERIFY requires concrete grounding with honest `tier`.
 - Authors cannot politely CONCEDE their own claim without citing a peer CHALLENGE
-  (`refuted_by_action_id`) or providing fresh self-refutation grounding. Use REFINE to adjust
-  severity/track when the underlying fact still stands!
-- Duplicate blind findings should be merged by their author via `MERGE_INTO` so independent
-  convergence is counted instead of duplicated or retracted.
-- Use `track` ("correctness" | "architecture" | "quick_win") so low-effort high-ROI wins and
-  unilateral minority findings are never crushed by P0 outage risks.
+  (`refuted_by_action_id`) or providing fresh self-refutation grounding. Use REFINE for priority/track.
+- Claims hitting `max_claim_rounds` dispute turns trip the STALEMATE circuit breaker to block
+  endless nitpicking loops — escalate via MARK_TRADEOFF for human arbitration instead.
+- Duplicate blind findings should be merged by their author via `MERGE_INTO` (never by outsiders).
+- Use `track` ("correctness" | "architecture" | "quick_win") so quick wins and minority findings
+  are never squeezed out by P0 outage risks.
 """.strip()
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
@@ -69,8 +76,8 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         name="deliberation",
         title="Deliberation Room MCP",
         description=(
-            "Zero-config commit-reveal & adversarial cross-examination room for multi-LLM "
-            "architecture design sign-offs and codebase audits."
+            "Zero-config commit-reveal & adversarial cross-examination room with Live Blackboard "
+            "Web UI for multi-LLM architecture design sign-offs and codebase audits."
         ),
         instructions=SERVER_INSTRUCTIONS,
         version=__version__,
@@ -83,34 +90,56 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         participants: list[ParticipantSpec],
         mode: RoomMode = "design_signoff",
         context_paths: list[str] | None = None,
+        threat_model: str = "",
+        non_goals: list[str] | None = None,
+        max_claim_rounds: int = 4,
         anonymous: bool = True,
         rubric: list[str] | None = None,
         max_rounds: int = 2,
     ) -> dict[str, Any]:
-        """Create a new commit-reveal deliberation room.
+        """Create a new commit-reveal deliberation room and return its live `board_url`.
 
         All participants, roles/lenses, stances, and model labels are supplied dynamically by the
-        caller. When `anonymous=True` (default), seats are shuffled into Seat-A/B/C until finalize.
+        caller. Declare `threat_model` and `non_goals` upfront to prevent defensive over-engineering.
         """
-        return ledger.create_room(
+        created = ledger.create_room(
             title=title,
             topic=topic,
             participants=participants,
             mode=mode,
             context_paths=context_paths,
+            threat_model=threat_model,
+            non_goals=non_goals,
+            max_claim_rounds=max_claim_rounds,
             anonymous=anonymous,
             rubric=rubric,
             max_rounds=max_rounds,
         )
+        base_url = ensure_viewer_running(ledger.db_path)
+        created["board_url"] = f"{base_url}/rooms/{created['room_id']}" if base_url else None
+        return created
 
     @mcp.tool(annotations=READ_ONLY)
     def room_list(limit: int = 20) -> list[dict[str, Any]]:
-        """List recent deliberation rooms with phase, participant progress, and verdict status."""
-        return ledger.list_rooms(limit=limit)
+        """List recent deliberation rooms with phase, progress, verdict status, and `board_url`."""
+        rooms = ledger.list_rooms(limit=limit)
+        base_url = ensure_viewer_running(ledger.db_path)
+        for item in rooms:
+            item["board_url"] = f"{base_url}/rooms/{item['room_id']}" if base_url else None
+        return rooms
+
+    @mcp.tool(annotations=READ_ONLY)
+    def room_stats(limit_rooms: int = 200) -> dict[str, Any]:
+        """Aggregate empirical per-model accuracy and review metrics across historical rooms.
+
+        Strict denominator: only claims that received substantive peer examination are counted;
+        severity/track-only REFINE updates are never counted as factual rejections.
+        """
+        return ledger.get_model_stats(limit_rooms=limit_rooms)
 
     @mcp.tool(annotations=READ_ONLY)
     def room_brief(room_id: str, participant_id: str) -> dict[str, Any]:
-        """Fetch your seat brief, topic, context_paths, rubric, stance, and phase instructions.
+        """Fetch your seat brief, topic, threat_model, non_goals, rubric, stance, and instructions.
 
         Safe to call during blind phase: never reveals any other participant's claims or scores.
         """
@@ -127,9 +156,9 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Submit your independent blind review claims (sealed until all participants commit).
 
-        Every claim requires >= 1 concrete grounding anchor. If you find zero material issues,
-        pass `claims=[]` with >= 2 concrete `clean_attestation` anchors (Certified Clean Override).
-        When the final participant commits, the room atomically unlocks into `cross_exam`.
+        Every claim requires >= 1 concrete grounding anchor with honest `tier`
+        ("static"|"mock_test"|"live_repro"). If you find zero material issues, pass `claims=[]`
+        with >= 2 concrete `clean_attestation` anchors (Certified Clean Override).
         """
         return ledger.commit_blind_review(
             room_id=room_id,
@@ -142,10 +171,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
 
     @mcp.tool(annotations=WRITE_OP)
     def room_unlock(room_id: str, reason: str) -> dict[str, Any]:
-        """Emergency orchestrator override: unlock blind phase early with committed seats only.
-
-        Use when a delegated participant failed or timed out so remaining seats can proceed.
-        """
+        """Emergency orchestrator override: unlock blind phase early with committed seats only."""
         return ledger.force_unlock(room_id=room_id, reason=reason)
 
     @mcp.tool(annotations=READ_ONLY)
@@ -159,7 +185,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
 
         Returns `locked=True` with zero claims during blind phase. During cross-exam, peer
         identities are anonymized to Seat-A/B/C and claims are Latin-square counterbalanced per
-        seat to prevent position bias. `peer_claims_unexamined_by_you` flags unreviewed claims.
+        seat to prevent position bias.
         """
         return ledger.get_board(
             room_id=room_id,
@@ -174,7 +200,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         claim_ids: list[str],
         participant_id: str | None = None,
     ) -> dict[str, Any]:
-        """Read full grounding, merged corroboration, options, and action log for specific claims."""
+        """Read full grounding (with tiers), merged corroboration, options, and action log."""
         return ledger.get_claim_details(
             room_id=room_id,
             claim_ids=claim_ids,
@@ -189,6 +215,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         action: ActionType,
         note: str,
         grounding: list[Grounding] | None = None,
+        challenge_reason: ChallengeReason | None = None,
         refuted_by_action_id: int | None = None,
         target_claim_id: str | None = None,
         confidence: float | None = None,
@@ -198,16 +225,15 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Record a single grounded cross-examination action on a claim.
 
-        - CHALLENGE: non-author dispute; requires concrete `grounding`.
-        - VERIFY: non-author independent confirmation; requires concrete `grounding`.
+        - CHALLENGE: non-author dispute; requires concrete `grounding`; classify with
+          `challenge_reason` ("factual_error"|"over_engineering"|"out_of_scope"). Trips STALEMATE
+          circuit breaker after `max_claim_rounds` dispute turns.
+        - VERIFY: non-author independent confirmation; requires concrete `grounding` with `tier`.
         - CONCEDE: author retracts a factually disproven claim (MUST cite `refuted_by_action_id`
-          or supply self-refutation `grounding` — blocks polite over-concession!), OR challenger
-          withdraws their active CHALLENGE.
-        - REFINE: adjust `proposed_severity` / `proposed_track` / `updated_mitigation` /
-          `confidence` when the underlying fact still holds.
+          or supply self-refutation `grounding`), OR challenger withdraws their active CHALLENGE.
+        - REFINE: adjust severity/track/mitigation/confidence when the underlying fact still holds.
         - MARK_TRADEOFF: flag as a value/premise fork for human sign-off rather than a fact error.
-        - MERGE_INTO: claim author merges a duplicate blind claim into peer's `target_claim_id`
-          to record independent convergence without noise.
+        - MERGE_INTO: claim author merges a duplicate blind claim into peer's `target_claim_id`.
         """
         return ledger.act_on_claim(
             room_id=room_id,
@@ -216,6 +242,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             action=action,
             note=note,
             grounding=grounding,
+            challenge_reason=challenge_reason,
             refuted_by_action_id=refuted_by_action_id,
             target_claim_id=target_claim_id,
             confidence=confidence,
@@ -230,10 +257,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         participant_id: str,
         actions: list[BatchActionInput],
     ) -> dict[str, Any]:
-        """Atomically record multiple cross-examination actions in a single tool call.
-
-        Saves round-trips when reviewing many peer claims; rolls back atomically on any guard error.
-        """
+        """Atomically record multiple cross-examination actions in a single tool call."""
         return ledger.act_batch(
             room_id=room_id,
             participant_id=participant_id,
@@ -263,12 +287,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         priority_claim_ids: list[str] | None = None,
         decision_votes: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Mark your cross-examination round complete with revised score and votes.
-
-        Pass `priority_claim_ids` in descending priority order for Peer-Only vs All-Seat Borda
-        aggregation, and `decision_votes` ({claim_id: chosen_option}) for DECISION forks.
-        Requires examining at least one peer claim if peer claims exist.
-        """
+        """Mark cross-examination complete with revised score, Borda priority IDs, and votes."""
         return ledger.complete_cross_exam(
             room_id=room_id,
             participant_id=participant_id,
@@ -285,11 +304,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         chair_notes: str = "",
         allow_unexamined: bool = False,
     ) -> dict[str, Any]:
-        """Finalize the room, reveal anonymized seats, and produce a GO/CONDITIONAL_GO/NO_GO report.
-
-        By default refuses to finalize if any P0/P1 claim has zero peer examination (anti-dropping
-        guard). Set `allow_unexamined=True` only to explicitly preserve unexamined minority findings.
-        """
+        """Finalize the room, reveal anonymized seats, and produce a GO/CONDITIONAL_GO/NO_GO report."""
         return ledger.finalize_room(
             room_id=room_id,
             chair_notes=chair_notes,

@@ -1,4 +1,4 @@
-"""Domain models, validation rules, stances, and mode rubrics for deliberation-mcp."""
+"""Domain models, validation rules, stances, evidence tiers, and mode rubrics."""
 
 from __future__ import annotations
 
@@ -22,6 +22,9 @@ ActionType = Literal[
     "MARK_TRADEOFF",
     "MERGE_INTO",
 ]
+ChallengeReason = Literal["factual_error", "over_engineering", "out_of_scope"]
+VerificationTier = Literal["static", "mock_test", "live_repro"]
+ConsensusTier = Literal["unanimous", "majority", "minority"]
 GroundingType = Literal[
     "code_ref",
     "scenario_trace",
@@ -33,22 +36,24 @@ SignoffStatus = Literal["GO", "CONDITIONAL_GO", "NO_GO"]
 
 SEVERITY_ORDER: dict[Severity, int] = {"P0": 0, "P1": 1, "P2": 2, "INFO": 3}
 TRACK_ORDER: dict[Track, int] = {"correctness": 0, "architecture": 1, "quick_win": 2}
+TIER_RANK: dict[VerificationTier, int] = {"static": 0, "mock_test": 1, "live_repro": 2}
 
 STANCE_GUIDANCE: dict[Stance, str] = {
     "neutral": "Evaluate objectively based purely on verifiable evidence and explicit trade-offs.",
     "skeptic": (
         "Assigned stance: SKEPTIC. Actively hunt for weakest assumptions, silent failure modes, "
-        "missing edge cases, and over-optimistic claims. Never rubber-stamp without verification."
+        "missing edge cases, and over-optimistic claims. Stay strictly within the stated threat "
+        "model and non-goals — never rubber-stamp without verification."
     ),
     "red_team": (
         "Assigned stance: RED TEAM. Try to break the design or implementation adversarially: "
         "data corruption, race conditions, security boundaries, rollback/migration traps, and "
-        "operational failure cascades."
+        "operational failure cascades — while respecting stated threat_model and non_goals."
     ),
     "advocate": (
-        "Assigned stance: ADVOCATE / SIMPLIFIER. Stress-test whether objections are overstated, "
-        "defend pragmatic trade-offs where justified by constraints, and propose simpler cuts "
-        "that achieve ~90% of the goal with far less complexity."
+        "Assigned stance: ADVOCATE / SIMPLIFIER. Stress-test whether objections are overstated or "
+        "over-engineered (use CHALLENGE with challenge_reason='over_engineering' when warranted), "
+        "defend pragmatic trade-offs, and propose simpler cuts achieving ~90% of the goal."
     ),
 }
 
@@ -58,10 +63,10 @@ DEFAULT_RUBRICS: dict[RoomMode, list[str]] = {
         "One-way Doors: Identify decisions that are costly or impossible to reverse once shipped (schemas, contracts, migrations, state machines) (DECISION / RISK).",
         "Codebase Grounding: If context_paths or a repository is available, inspect real code to verify whether design assumptions conflict with existing locks, transactions, models, or invariants (code_ref).",
         "Unstated Assumptions: Surface implicit assumptions about scale, concurrency, failure handling, or team/ops constraints (ASSUMPTION).",
-        "Simpler Cut: Propose any meaningfully simpler alternative that achieves ~90% of the goal with much lower complexity, with explicit trade-offs (DECISION + options).",
+        "Simpler Cut & Anti-Overengineering: Propose any meaningfully simpler alternative that achieves ~90% of the goal with much lower complexity, and flag defensive bloat outside the threat model.",
     ],
     "code_audit": [
-        "Correctness & Silent Failures: Look for data-integrity risks, migration drift, concurrency/lock blind spots, or silently skipped verification gates (RISK + code_ref / cmd_output, track=correctness).",
+        "Correctness & Silent Failures: Look for data-integrity risks, migration drift, concurrency/lock blind spots, or silently skipped verification gates (RISK + code_ref / cmd_output, track=correctness; mark grounding tier='live_repro' when actually executed against real services).",
         "Complexity Hotspots & Coupling: Correlate structural complexity with high-churn areas, hidden dependency cycles, or cross-boundary contract drift (RISK + quantitative / code_ref, track=architecture).",
         "Refactor Sequencing: Distinguish high-ROI first cuts from superficial refactors (DECISION + options).",
         "Quick Wins & Daily Friction: Capture low-risk, sub-half-day wins (lint/format gates, safe file splits, high-churn AI/human context tax) in track=quick_win so they are not drowned out by P0 outages.",
@@ -135,6 +140,14 @@ class Grounding(BaseModel):
         description="Concrete pointer such as 'src/foo.py:42', command name, or failure step."
     )
     detail: str = Field(description="What this anchor proves or demonstrates.")
+    tier: VerificationTier = Field(
+        default="static",
+        description=(
+            "Evidence hardness tier: 'static' (code reading / reasoning), "
+            "'mock_test' (SQLite / fakes / deterministic unit tests), or "
+            "'live_repro' (real PG / browser / live service execution or repro script)."
+        ),
+    )
 
     @field_validator("ref")
     @classmethod
@@ -238,6 +251,13 @@ class BatchActionInput(BaseModel):
     grounding: list[Grounding] = Field(
         default_factory=list,
         description="Required for CHALLENGE and VERIFY; optional for CONCEDE with refuted_by_action_id.",
+    )
+    challenge_reason: ChallengeReason | None = Field(
+        default=None,
+        description=(
+            "For CHALLENGE: classify dispute as 'factual_error' (default), "
+            "'over_engineering' (defensive bloat / nitpicking), or 'out_of_scope' (violates non_goals)."
+        ),
     )
     refuted_by_action_id: int | None = Field(
         default=None,
