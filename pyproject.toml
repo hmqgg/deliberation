@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "deliberation-mcp"
+version = "0.1.0"
+description = "Zero-config commit-reveal & adversarial deliberation MCP server for multi-LLM code audits and architecture sign-offs"
+readme = "README.md"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+  "mcp>=2.3,<3",
+  "pydantic>=2.10,<3",
+]
+
+[project.scripts]
+deliberation-mcp = "deliberation_mcp.server:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8,<10",
+  "pytest-asyncio>=0.25,<2",
+  "ruff>=0.12",
+  "mypy>=1.15,<2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/deliberation_mcp"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src/deliberation_mcp"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
