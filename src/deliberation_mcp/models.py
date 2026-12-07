@@ -248,6 +248,26 @@ class ClaimInput(BaseModel):
         return value.strip()
 
 
+class DecisionVoteInput(BaseModel):
+    """Structured vote for a DECISION claim separating canonical option choice from rationale note."""
+
+    option: str = Field(description="Chosen option label.")
+    note: str = Field(
+        default="",
+        description="Optional rationale or caveat stored separately so identical votes never fragment.",
+    )
+
+    @field_validator("option")
+    @classmethod
+    def _validate_option(cls, value: str) -> str:
+        return _strip_non_empty(value, "decision_vote.option", min_len=1)
+
+    @field_validator("note")
+    @classmethod
+    def _trim_note(cls, value: str) -> str:
+        return value.strip()
+
+
 class BatchActionInput(BaseModel):
     """Single cross-examination action entry used by `room_act_batch`."""
 
@@ -292,6 +312,14 @@ class BatchActionInput(BaseModel):
     updated_mitigation: str | None = Field(
         default=None,
         description="Optional updated mitigation (applied when author executes REFINE).",
+    )
+    added_options: list[DecisionOption] = Field(
+        default_factory=list,
+        description="Optional new or updated options for a DECISION claim (applied when author executes REFINE).",
+    )
+    idempotency_key: str | None = Field(
+        default=None,
+        description="Optional client-chosen key making retries of this action idempotent.",
     )
 
 

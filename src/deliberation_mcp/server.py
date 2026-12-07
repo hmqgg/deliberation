@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import time
+from collections.abc import Callable
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from deliberation_mcp import __version__
@@ -16,6 +20,9 @@ from deliberation_mcp.models import (
     ChallengeReason,
     ClaimInput,
     ClaimStatus,
+    DecisionOption,
+    DecisionVoteInput,
+    DeliberationError,
     Grounding,
     ParticipantSpec,
     RoomMode,
@@ -25,6 +32,29 @@ from deliberation_mcp.models import (
 )
 from deliberation_mcp.store import DeliberationStore
 from deliberation_mcp.viewer import ensure_viewer_running
+
+
+def _surface_domain_errors[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+    """Translate DeliberationError into MCP ToolError so domain codes & hints reach callers."""
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def _async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+            try:
+                return await fn(*args, **kwargs)
+            except DeliberationError as err:
+                raise ToolError(f"{err.code}: {err.message}") from err
+
+        return _async_wrapper  # type: ignore[return-value]
+
+    @functools.wraps(fn)
+    def _sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return fn(*args, **kwargs)
+        except DeliberationError as err:
+            raise ToolError(f"{err.code}: {err.message}") from err
+
+    return _sync_wrapper
 
 SERVER_INSTRUCTIONS = """
 Deliberation MCP provides a zero-config, model-agnostic commit-reveal and adversarial
@@ -100,7 +130,15 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         version=__version__,
     )
 
-    @mcp.tool(annotations=WRITE_OP)
+    def _tool(*, annotations: ToolAnnotations) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def _decorator[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+            wrapped = _surface_domain_errors(fn)
+            mcp.tool(annotations=annotations)(wrapped)
+            return wrapped
+
+        return _decorator
+
+    @_tool(annotations=WRITE_OP)
     def room_create(
         title: str,
         topic: str,
@@ -140,7 +178,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         created["board_url"] = f"{base_url}/rooms/{created['room_id']}" if base_url else None
         return created
 
-    @mcp.tool(annotations=READ_ONLY)
+    @_tool(annotations=READ_ONLY)
     def room_list(limit: int = 20) -> list[dict[str, Any]]:
         """List recent deliberation rooms with phase, progress, verdict status, and `board_url`."""
         rooms = ledger.list_rooms(limit=limit)
@@ -149,7 +187,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             item["board_url"] = f"{base_url}/rooms/{item['room_id']}" if base_url else None
         return rooms
 
-    @mcp.tool(annotations=READ_ONLY)
+    @_tool(annotations=READ_ONLY)
     def room_stats(limit_rooms: int = 200) -> dict[str, Any]:
         """Aggregate empirical per-model accuracy and review metrics across historical rooms.
 
@@ -159,7 +197,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         """
         return ledger.get_model_stats(limit_rooms=limit_rooms)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @_tool(annotations=READ_ONLY)
     def room_brief(room_id: str, participant_id: str) -> dict[str, Any]:
         """Fetch your seat brief, topic, threat_model, non_goals, rubric, stance, and instructions.
 
@@ -167,7 +205,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         """
         return ledger.get_brief(room_id=room_id, participant_id=participant_id)
 
-    @mcp.tool(annotations=WRITE_OP)
+    @_tool(annotations=WRITE_OP)
     def room_commit_blind(
         room_id: str,
         participant_id: str,
@@ -191,12 +229,12 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             clean_attestation=clean_attestation,
         )
 
-    @mcp.tool(annotations=WRITE_OP)
+    @_tool(annotations=WRITE_OP)
     def room_unlock(room_id: str, reason: str) -> dict[str, Any]:
         """Emergency orchestrator override: unlock blind phase early with committed seats only."""
         return ledger.force_unlock(room_id=room_id, reason=reason)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @_tool(annotations=READ_ONLY)
     def room_board(
         room_id: str,
         participant_id: str | None = None,
@@ -216,7 +254,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             status_filter=status_filter,
         )
 
-    @mcp.tool(annotations=READ_ONLY)
+    @_tool(annotations=READ_ONLY)
     def room_claim_detail(
         room_id: str,
         claim_ids: list[str],
@@ -229,7 +267,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             participant_id=participant_id,
         )
 
-    @mcp.tool(annotations=WRITE_OP)
+    @_tool(annotations=WRITE_OP)
     def room_act(
         room_id: str,
         participant_id: str,
@@ -244,16 +282,19 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         proposed_severity: Severity | None = None,
         proposed_track: Track | None = None,
         updated_mitigation: str | None = None,
+        added_options: list[DecisionOption] | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Record a single grounded cross-examination action on a claim.
 
         - CHALLENGE: non-author dispute; requires concrete `grounding`; classify with
           `challenge_reason` ("factual_error"|"over_engineering"|"out_of_scope"). Trips STALEMATE
-          circuit breaker after `max_claim_rounds` dispute turns.
+          circuit breaker after `max_claim_rounds` dispute turns per challenger exchange.
         - VERIFY: non-author independent confirmation; requires concrete `grounding` with `tier`.
         - CONCEDE: author retracts a factually disproven claim (MUST cite `refuted_by_action_id`
           or supply self-refutation `grounding`), OR challenger withdraws their active CHALLENGE.
-        - REFINE: adjust severity/track/mitigation/confidence when the underlying fact still holds.
+        - REFINE: author-only adjustment of severity/track/mitigation/confidence/options when
+          the underlying fact still holds.
         - MARK_TRADEOFF: flag as a value/premise fork for human sign-off rather than a fact error.
         - MERGE_INTO: claim author merges a duplicate blind claim into peer's `target_claim_id`.
         """
@@ -271,9 +312,11 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             proposed_severity=proposed_severity,
             proposed_track=proposed_track,
             updated_mitigation=updated_mitigation,
+            added_options=added_options,
+            idempotency_key=idempotency_key,
         )
 
-    @mcp.tool(annotations=WRITE_OP)
+    @_tool(annotations=WRITE_OP)
     def room_act_batch(
         room_id: str,
         participant_id: str,
@@ -286,7 +329,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             actions=actions,
         )
 
-    @mcp.tool(annotations=WRITE_OP)
+    @_tool(annotations=WRITE_OP)
     def room_add_claim(
         room_id: str,
         participant_id: str,
@@ -299,7 +342,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             claim=claim,
         )
 
-    @mcp.tool(annotations=WRITE_OP)
+    @_tool(annotations=WRITE_OP)
     def room_complete_cross_exam(
         room_id: str,
         participant_id: str,
@@ -307,7 +350,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         revised_score: float | None = None,
         top_priorities: list[str] | None = None,
         priority_claim_ids: list[str] | None = None,
-        decision_votes: dict[str, str] | None = None,
+        decision_votes: dict[str, str | DecisionVoteInput] | None = None,
     ) -> dict[str, Any]:
         """Mark cross-examination complete with revised score, Borda priority IDs, and votes."""
         return ledger.complete_cross_exam(
@@ -320,33 +363,35 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             decision_votes=decision_votes,
         )
 
-    @mcp.tool(annotations=WRITE_OP)
+    @_tool(annotations=WRITE_OP)
     def room_finalize(
         room_id: str,
         chair_notes: str = "",
         allow_unexamined: bool = False,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Finalize the room, reveal anonymized seats, and produce a GO/CONDITIONAL_GO/NO_GO report."""
         return ledger.finalize_room(
             room_id=room_id,
             chair_notes=chair_notes,
             allow_unexamined=allow_unexamined,
+            force=force,
         )
 
-    @mcp.tool(annotations=READ_ONLY)
+    @_tool(annotations=READ_ONLY)
     async def room_translation_pull(
         room_id: str,
         target_lang: str = "",
-        include_blind: bool = True,
+        include_blind: bool = False,
         limit: int = 40,
         wait_seconds: float = 0.0,
         force: bool = False,
     ) -> dict[str, Any]:
         """Pull untranslated/stale entries for an external isolated side-channel translator sub-agent.
 
-        Automatically skips entries already written in the target language (unless `force=True`).
-        Set `wait_seconds` (up to 30s) so a long-lived translator sub-agent can wait cleanly for
-        new commits/actions without busy-polling or shell sleeps.
+        Defaults to `include_blind=False` so blind claims are not pulled before unlock unless
+        explicitly requested. Automatically skips entries already written in the target language
+        (unless `force=True`). Set `wait_seconds` (up to 30s) to wait cleanly for new entries.
         """
         clamped_wait = max(0.0, min(float(wait_seconds), 30.0))
         deadline = time.monotonic() + clamped_wait
@@ -362,7 +407,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
                 return result
             await asyncio.sleep(0.4)
 
-    @mcp.tool(annotations=WRITE_OP)
+    @_tool(annotations=WRITE_OP)
     def room_translation_push(
         room_id: str,
         items: list[TranslationItemInput],

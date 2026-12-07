@@ -120,11 +120,40 @@ def test_viewer_rest_endpoints_and_blind_god_mode_isolation(tmp_path: Path) -> N
         # Agent-side MCP board MUST still be hard-LOCKED!
         assert store.get_board(room_id=room_id, participant_id="astra")["locked"] is True
 
-        # Stats endpoint works cleanly and returns effort breakdowns
+        # C20: Blind-phase rooms MUST be excluded from stats so blind counts never leak!
+        stats_blind = client.get("/api/stats").json()
+        assert stats_blind["rooms_scanned"] == 0
+
+        # C20: room_translation_pull defaults to include_blind=False (only room metadata while blind)
+        pulled_default = store.pull_pending_translations(room_id=room_id)
+        assert {p["entity_type"] for p in pulled_default["pending"]} == {"room"}
+        pulled_live = store.pull_pending_translations(room_id=room_id, include_blind=True)
+        assert {p["entity_type"] for p in pulled_live["pending"]} == {"room", "claim"}
+
+        # Once second participant commits (unlocking room), stats endpoint includes the room!
+        store.commit_blind_review(
+            room_id=room_id,
+            participant_id="astra",
+            summary="Second blind review unlocks room.",
+            claims=[
+                ClaimInput(
+                    kind="RISK",
+                    severity="P1",
+                    track="architecture",
+                    title="Follow-up audit note",
+                    statement="Unlocked room becomes visible to stats.",
+                    grounding=[
+                        Grounding(type="code_ref", ref="store.py:1", detail="unlock trigger")
+                    ],
+                )
+            ],
+            score=7.0,
+        )
         stats = client.get("/api/stats").json()
         assert stats["rooms_scanned"] == 1
-        assert stats["models"][0]["model"] == "claude-opus-5-5"
-        assert stats["models"][0]["reasoning_efforts"][0]["reasoning_effort"] == "default"
+        by_model = {m["model"]: m for m in stats["models"]}
+        assert "claude-opus-5-5" in by_model
+        assert by_model["claude-opus-5-5"]["reasoning_efforts"][0]["reasoning_effort"] == "default"
 
 
 def test_lazy_single_instance_viewer_and_live_sse_push(tmp_path: Path, monkeypatch) -> None:

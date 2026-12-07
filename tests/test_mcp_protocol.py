@@ -290,3 +290,271 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
             assert stats["rooms_scanned"] == 1
             assert stats["total_reviewed_claims"] == 2
             assert stats["total_retracted_claims"] == 0
+
+
+def _extract_error_text(result: object) -> str:
+    content = getattr(result, "content", [])
+    return "".join(getattr(item, "text", "") for item in content)
+
+
+async def test_stdio_mcp_surfaces_deliberation_error_codes(tmp_path: Path) -> None:
+    """C19: DeliberationError codes & hints MUST reach MCP stdio callers as ToolError."""
+    db_path = tmp_path / "errors_e2e.db"
+    env = {
+        **os.environ,
+        "DELIBERATION_DB_PATH": str(db_path),
+        "DELIBERATION_DISABLE_VIEWER": "1",
+    }
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "deliberation_mcp"],
+        env=env,
+    )
+
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+
+            created = _extract_json(
+                await session.call_tool(
+                    "room_create",
+                    {
+                        "title": "Error Surfacing Test",
+                        "topic": "Verify domain errors surface with codes over MCP stdio.",
+                        "participants": [
+                            {"id": "p1", "model": "opus-5.5"},
+                            {"id": "p2", "model": "astra-max"},
+                        ],
+                        "translation_lang": "",
+                    },
+                )
+            )
+            room_id = created["room_id"]
+
+            await session.call_tool(
+                "room_commit_blind",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p1",
+                    "summary": "Found locking race in store.",
+                    "claims": [
+                        {
+                            "kind": "RISK",
+                            "severity": "P0",
+                            "title": "Concurrent lock race",
+                            "statement": "Simultaneous writers contend on journal pragma.",
+                            "grounding": [
+                                {
+                                    "type": "code_ref",
+                                    "ref": "store.py:603",
+                                    "detail": "WAL pragma in connect",
+                                }
+                            ],
+                            "mitigation": "Move WAL setup to init.",
+                        }
+                    ],
+                },
+            )
+            await session.call_tool(
+                "room_commit_blind",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p2",
+                    "summary": "Found duplicate locking race and decision.",
+                    "claims": [
+                        {
+                            "kind": "RISK",
+                            "severity": "P0",
+                            "title": "Cold-start WAL contention",
+                            "statement": "Multiple processes fail on cold start.",
+                            "grounding": [
+                                {
+                                    "type": "code_ref",
+                                    "ref": "store.py:603",
+                                    "detail": "Same WAL pragma issue",
+                                }
+                            ],
+                            "mitigation": "Use cross-process lock.",
+                        },
+                        {
+                            "kind": "DECISION",
+                            "severity": "P1",
+                            "title": "Locking strategy",
+                            "statement": "Choose lock mechanism.",
+                            "grounding": [
+                                {
+                                    "type": "constraint_ref",
+                                    "ref": "POSIX support",
+                                    "detail": "flock is built into stdlib",
+                                }
+                            ],
+                            "options": [
+                                {"option": "flock", "pros": "Simple", "cons": "POSIX"},
+                                {"option": "retry-only", "pros": "Portable", "cons": "Racy"},
+                            ],
+                        },
+                    ],
+                },
+            )
+
+            # 1) GROUNDING_REQUIRED
+            res_grounding = await session.call_tool(
+                "room_act",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p2",
+                    "claim_id": "C1",
+                    "action": "VERIFY",
+                    "note": "Looks right without any grounding anchor.",
+                    "grounding": [],
+                },
+            )
+            assert res_grounding.is_error is True
+            err_text = _extract_error_text(res_grounding)
+            assert "GROUNDING_REQUIRED:" in err_text
+            assert "requires at least one concrete grounding anchor" in err_text
+
+            # 2) OVER_CONCESSION_BLOCKED
+            res_concede = await session.call_tool(
+                "room_act",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p1",
+                    "claim_id": "C1",
+                    "action": "CONCEDE",
+                    "note": "Politely dropping my claim without refutation.",
+                },
+            )
+            assert res_concede.is_error is True
+            err_text = _extract_error_text(res_concede)
+            assert "OVER_CONCESSION_BLOCKED:" in err_text
+            assert "refuted_by_action_id" in err_text
+
+            # 3) REFINE_AUTHOR_ONLY
+            res_refine = await session.call_tool(
+                "room_act",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p2",
+                    "claim_id": "C1",
+                    "action": "REFINE",
+                    "note": "Trying to edit peer claim severity.",
+                    "proposed_severity": "P2",
+                },
+            )
+            assert res_refine.is_error is True
+            assert "REFINE_AUTHOR_ONLY:" in _extract_error_text(res_refine)
+
+            # 4) MERGE_INTO + CLAIM_ALREADY_MERGED
+            merge_ok = await session.call_tool(
+                "room_act",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p2",
+                    "claim_id": "C2",
+                    "action": "MERGE_INTO",
+                    "target_claim_id": "C1",
+                    "note": "Same root cause as C1; pooling evidence.",
+                    "idempotency_key": "merge-c2-c1",
+                },
+            )
+            assert merge_ok.is_error is False
+
+            # Conflicting payload with same idempotency_key -> IDEMPOTENCY_CONFLICT
+            res_idem = await session.call_tool(
+                "room_act",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p2",
+                    "claim_id": "C2",
+                    "action": "MERGE_INTO",
+                    "target_claim_id": "C1",
+                    "note": "Different note reusing the same key.",
+                    "idempotency_key": "merge-c2-c1",
+                },
+            )
+            assert res_idem.is_error is True
+            assert "IDEMPOTENCY_CONFLICT:" in _extract_error_text(res_idem)
+
+            res_merged = await session.call_tool(
+                "room_act",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p1",
+                    "claim_id": "C2",
+                    "action": "VERIFY",
+                    "note": "Trying to verify already merged claim.",
+                    "grounding": [
+                        {"type": "code_ref", "ref": "store.py:603", "detail": "confirmed"}
+                    ],
+                },
+            )
+            assert res_merged.is_error is True
+            err_text = _extract_error_text(res_merged)
+            assert "CLAIM_ALREADY_MERGED:" in err_text
+            assert "Act on 'C1' instead" in err_text
+
+            # 5) CROSS_EXAM_INCOMPLETE before seats complete cross_exam
+            res_fin = await session.call_tool("room_finalize", {"room_id": room_id})
+            assert res_fin.is_error is True
+            assert "CROSS_EXAM_INCOMPLETE:" in _extract_error_text(res_fin)
+
+            # 6) Structured decision_votes {"option": ..., "note": ...} + REFINE added_options over stdio
+            refine_opt = await session.call_tool(
+                "room_act",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p2",
+                    "claim_id": "C3",
+                    "action": "REFINE",
+                    "note": "Adding hybrid option suggested during review.",
+                    "added_options": [
+                        {
+                            "option": "flock + retry",
+                            "pros": "Cross-process safe + resilient",
+                            "cons": "Tiny lock file",
+                            "recommended": True,
+                        }
+                    ],
+                },
+            )
+            assert refine_opt.is_error is False
+
+            await session.call_tool(
+                "room_act",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p1",
+                    "claim_id": "C3",
+                    "action": "VERIFY",
+                    "note": "Confirmed hybrid lock option is ideal.",
+                    "grounding": [
+                        {"type": "constraint_ref", "ref": "cold start", "detail": "flock + retry"}
+                    ],
+                },
+            )
+            await session.call_tool(
+                "room_complete_cross_exam",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p1",
+                    "summary": "Done reviewing.",
+                    "decision_votes": {
+                        "C3": {"option": "flock + retry", "note": "With non-POSIX fallback."}
+                    },
+                },
+            )
+            await session.call_tool(
+                "room_complete_cross_exam",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p2",
+                    "summary": "Done reviewing.",
+                    "decision_votes": {
+                        "C3": {"option": "FLOCK + RETRY", "note": "Keep retry bounded."}
+                    },
+                },
+            )
+            verdict = _extract_json(await session.call_tool("room_finalize", {"room_id": room_id}))
+            assert len(verdict["decision_votes"]["C3"]["flock + retry"]) == 2
+            assert len(verdict["decision_vote_notes"]["C3"]) == 2
