@@ -77,6 +77,8 @@ def test_viewer_rest_endpoints_and_blind_god_mode_isolation(tmp_path: Path) -> N
         html = client.get(f"/rooms/{room_id}").text
         assert "Deliberation Room" in html
         assert "_godModeParam == null ? true" in html
+        assert "toggleAllStatsBtn" in html
+        assert "reasoning_efforts" in html
         if shutil.which("node"):
             match = re.search(r"<script>(.*)</script>", html, re.S)
             assert match is not None
@@ -118,9 +120,11 @@ def test_viewer_rest_endpoints_and_blind_god_mode_isolation(tmp_path: Path) -> N
         # Agent-side MCP board MUST still be hard-LOCKED!
         assert store.get_board(room_id=room_id, participant_id="astra")["locked"] is True
 
-        # Stats endpoint works cleanly
+        # Stats endpoint works cleanly and returns effort breakdowns
         stats = client.get("/api/stats").json()
         assert stats["rooms_scanned"] == 1
+        assert stats["models"][0]["model"] == "claude-opus-5-5"
+        assert stats["models"][0]["reasoning_efforts"][0]["reasoning_effort"] == "default"
 
 
 def test_lazy_single_instance_viewer_and_live_sse_push(tmp_path: Path, monkeypatch) -> None:

@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS participants (
     role TEXT NOT NULL DEFAULT '',
     stance TEXT NOT NULL DEFAULT 'neutral',
     model TEXT NOT NULL DEFAULT '',
+    reasoning_effort TEXT NOT NULL DEFAULT '',
     blind_committed INTEGER NOT NULL DEFAULT 0,
     blind_score REAL,
     blind_summary TEXT,
@@ -182,6 +183,7 @@ COLUMN_UPGRADES: list[tuple[str, str, str]] = [
     ("rooms", "translation_lang", "TEXT NOT NULL DEFAULT 'zh-CN'"),
     ("rooms", "translation_seq", "INTEGER NOT NULL DEFAULT 0"),
     ("participants", "stance", "TEXT NOT NULL DEFAULT 'neutral'"),
+    ("participants", "reasoning_effort", "TEXT NOT NULL DEFAULT ''"),
     ("participants", "clean_attestation_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("participants", "cross_exam_priority_ids_json", "TEXT"),
     ("participants", "cross_exam_decision_votes_json", "TEXT"),
@@ -204,6 +206,126 @@ def _seat_label(index: int) -> str:
     if index < 26:
         return f"Seat-{chr(ord('A') + index)}"
     return f"Seat-{index + 1}"
+
+
+REASONING_EFFORT_ORDER: dict[str, int] = {
+    "max": 0,
+    "xhigh": 1,
+    "high": 2,
+    "thinking": 3,
+    "medium": 4,
+    "low": 5,
+    "xlow": 6,
+    "minimal": 7,
+    "none": 8,
+    "default": 99,
+}
+
+_EFFORT_ALIASES: dict[str, str] = {
+    "max": "max",
+    "xhigh": "xhigh",
+    "x-high": "xhigh",
+    "x_high": "xhigh",
+    "x high": "xhigh",
+    "extra-high": "xhigh",
+    "extra_high": "xhigh",
+    "extra high": "xhigh",
+    "high": "high",
+    "thinking": "thinking",
+    "extended-thinking": "thinking",
+    "extended_thinking": "thinking",
+    "extended thinking": "thinking",
+    "medium": "medium",
+    "med": "medium",
+    "low": "low",
+    "xlow": "xlow",
+    "x-low": "xlow",
+    "x_low": "xlow",
+    "x low": "xlow",
+    "extra-low": "xlow",
+    "extra_low": "xlow",
+    "extra low": "xlow",
+    "minimal": "minimal",
+    "min": "minimal",
+    "none": "none",
+    "off": "none",
+    "default": "default",
+}
+
+_KEEP_MODEL_SUFFIX_RE = re.compile(
+    r"(?:^|/)(?:qwen[\d.]*-max|mistral-medium)$",
+    re.IGNORECASE,
+)
+
+_BRACKETED_EFFORT_RE = re.compile(
+    r"^(?P<base>.+?)\s*[\(\[]\s*(?:(?:reasoning|thinking|effort)\s*[:=]\s*)?"
+    r"(?P<effort>extra[\s_-]?high|x[\s_-]?high|xhigh|extra[\s_-]?low|x[\s_-]?low|xlow|"
+    r"extended[\s_-]?thinking|thinking|max|high|medium|med|low|minimal|min|none|off|default)"
+    r"\s*[\)\]]$",
+    re.IGNORECASE,
+)
+
+_DELIM_EFFORT_RE = re.compile(
+    r"^(?P<base>.+?)[@:/]"
+    r"(?P<effort>extra[_-]?high|x[_-]?high|xhigh|extra[_-]?low|x[_-]?low|xlow|"
+    r"extended[_-]?thinking|thinking|max|high|medium|med|low|minimal|none|off|default)$",
+    re.IGNORECASE,
+)
+
+_DASH_EFFORT_RE = re.compile(
+    r"^(?P<base>.+?)[-_]"
+    r"(?P<effort>extra[-_]?high|x[-_]?high|xhigh|extra[-_]?low|x[-_]?low|xlow|"
+    r"extended[-_]?thinking|thinking|max|high|medium|low|minimal|none|default)$",
+    re.IGNORECASE,
+)
+
+
+def normalize_reasoning_effort(value: str) -> str:
+    """Normalize a reasoning/thinking intensity label to a canonical lowercase token."""
+    cleaned = re.sub(r"\s+", " ", value.strip().lower())
+    if not cleaned:
+        return ""
+    return _EFFORT_ALIASES.get(cleaned, cleaned)
+
+
+def _extract_model_effort_suffix(raw_model: str) -> tuple[str, str]:
+    cleaned = raw_model.strip()
+    if not cleaned:
+        return "", ""
+    for pattern in (_BRACKETED_EFFORT_RE, _DELIM_EFFORT_RE):
+        match = pattern.match(cleaned)
+        if match:
+            base = match.group("base").strip()
+            effort = normalize_reasoning_effort(match.group("effort"))
+            if base and effort:
+                return base, effort
+    if not _KEEP_MODEL_SUFFIX_RE.search(cleaned):
+        match = _DASH_EFFORT_RE.match(cleaned)
+        if match:
+            base = match.group("base").strip()
+            effort = normalize_reasoning_effort(match.group("effort"))
+            if base and effort:
+                return base, effort
+    return cleaned, ""
+
+
+def split_model_reasoning_effort(raw_model: str, explicit_effort: str = "") -> tuple[str, str]:
+    """Split a model identifier and optional explicit effort into `(base_model, effort_key)`.
+
+    Unifies suffix-encoded labels (e.g. `gpt-6.2-astra-max`, `gemini-4-neon-xhigh`,
+    `claude-opus-5-5 (high)`) with explicit `reasoning_effort` fields so cross-room stats
+    consolidate under the base model ID while retaining per-effort breakdown rows.
+    """
+    cleaned_model = raw_model.strip()
+    explicit_norm = normalize_reasoning_effort(explicit_effort)
+    parsed_base, parsed_effort = _extract_model_effort_suffix(cleaned_model)
+    if explicit_norm:
+        if parsed_effort and parsed_effort == explicit_norm:
+            return parsed_base, explicit_norm
+        return cleaned_model, explicit_norm
+    if parsed_effort:
+        return parsed_base, parsed_effort
+    return cleaned_model, "default"
 
 
 def _highest_tier(grounding_lists: list[list[dict[str, Any]]]) -> VerificationTier:
@@ -440,9 +562,18 @@ def _build_translator_brief(room_id: str, target_lang: str) -> str:
         "room_commit_blind, or room_act.\n"
         f"- Loop: call `room_translation_pull(room_id='{room_id}', target_lang='{target_lang}', "
         "wait_seconds=20)`.\n"
-        "- For each item in `pending`, translate the natural-language prose in `fields` faithfully "
-        f"into natural, concise `{target_lang}` while preserving code identifiers, file paths, "
-        "symbol names, CLI commands, UPPER_SNAKE error codes, JSON keys, and list lengths verbatim.\n"
+        "Translation style (speak plain human language / 尽量说人话):\n"
+        f"- For each item in `pending`, translate the natural-language prose in `fields` into "
+        f"clear, idiomatic, plain `{target_lang}` as if a senior engineer is explaining the point "
+        "directly to a teammate — easy to scan, concrete, and free of stiff translationese "
+        "(避免翻译腔、长难定语从句和空洞官话).\n"
+        "- Prefer short, direct active sentences that state cause, impact, and fix plainly "
+        "(直接说清楚什么情况下会出什么问题、怎么改) instead of literal word-for-word calques or "
+        "stacked nominalizations.\n"
+        "- Stay 100% faithful to the technical meaning: NEVER omit conditions, soften/exaggerate "
+        "severity, or invent facts. Preserve code identifiers, file paths, symbol names, CLI "
+        "commands, UPPER_SNAKE error codes, JSON keys, and list lengths verbatim; keep widely "
+        "used engineering terms natural rather than forcing awkward literal translations.\n"
         f"- Save translations with `room_translation_push(room_id='{room_id}', "
         f"target_lang='{target_lang}', translator_model='<your model id>', items=[...])`, "
         "passing each item's `entity_type`, `entity_id`, `source_hash`, and translated `fields`.\n"
@@ -549,6 +680,8 @@ class DeliberationStore:
             info["participant_id"] = str(part["participant_id"])
             if part["model"]:
                 info["model"] = str(part["model"])
+            if part["reasoning_effort"]:
+                info["reasoning_effort"] = str(part["reasoning_effort"])
             if part["role"]:
                 info["role"] = str(part["role"])
             if part["stance"] and str(part["stance"]) != "neutral":
@@ -573,7 +706,14 @@ class DeliberationStore:
             force_reveal or (not bool(room["anonymous"])) or str(room["phase"]) == "finalized"
         )
         if revealed:
-            model = f" ({part['model']})" if part["model"] else ""
+            if part["model"] and part["reasoning_effort"]:
+                model = f" ({part['model']} · {part['reasoning_effort']})"
+            elif part["model"]:
+                model = f" ({part['model']})"
+            elif part["reasoning_effort"]:
+                model = f" ({part['reasoning_effort']})"
+            else:
+                model = ""
             return f"{part['seat']} [{part['participant_id']}{model}]"
         return str(part["seat"])
 
@@ -703,10 +843,18 @@ class DeliberationStore:
                 conn.execute(
                     """
                     INSERT INTO participants (
-                        room_id, participant_id, seat, role, stance, model
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        room_id, participant_id, seat, role, stance, model, reasoning_effort
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (room_id, spec.id, seat, spec.role, spec.stance, spec.model),
+                    (
+                        room_id,
+                        spec.id,
+                        seat,
+                        spec.role,
+                        spec.stance,
+                        spec.model,
+                        spec.reasoning_effort,
+                    ),
                 )
 
         translator_brief = _build_translator_brief(room_id, cleaned_lang) if cleaned_lang else None
@@ -730,6 +878,7 @@ class DeliberationStore:
                     "role": spec.role,
                     "stance": spec.stance,
                     "model": spec.model,
+                    "reasoning_effort": spec.reasoning_effort,
                 }
                 for spec, seat in sorted(seat_assignments, key=lambda x: x[1])
             ],
@@ -2311,6 +2460,7 @@ class DeliberationStore:
                     "seat": str(p["seat"]),
                     "participant_id": str(p["participant_id"]),
                     "model": str(p["model"]),
+                    "reasoning_effort": str(p["reasoning_effort"] or ""),
                     "role": str(p["role"]),
                     "stance": str(p["stance"]),
                     "blind_committed": bool(p["blind_committed"]),
@@ -2412,6 +2562,10 @@ class DeliberationStore:
         Denominator rule (strict): `reviewed_claims` counts ONLY claims that received at least one
         substantive peer review action (or blind corroboration merge); multi-peer review of one
         claim counts once. Severity-only `REFINE` downgrades are NEVER counted as rejections.
+
+        Same base model IDs across different thinking/reasoning intensities (whether encoded via
+        explicit `reasoning_effort` or suffixes like `-max` / `-xhigh`) are consolidated into one
+        top-level model row with a nested `reasoning_efforts` breakdown.
         """
         clamped = max(1, min(limit_rooms, 1000))
         with self._transaction(write=False) as conn:
@@ -2420,17 +2574,19 @@ class DeliberationStore:
                 (clamped,),
             ).fetchall()
 
-            stats: dict[str, dict[str, Any]] = {}
+            effort_stats: dict[tuple[str, str], dict[str, Any]] = {}
 
-            def _bucket(label: str) -> dict[str, Any]:
-                if label not in stats:
-                    stats[label] = {
-                        "model": label,
-                        "rooms_participated": 0,
+            def _bucket(base_model: str, effort: str, raw_label: str) -> dict[str, Any]:
+                key = (base_model, effort)
+                if key not in effort_stats:
+                    effort_stats[key] = {
+                        "model": base_model,
+                        "reasoning_effort": effort,
+                        "_rooms": set(),
+                        "_raw_models": set(),
                         "total_claims": 0,
                         "reviewed_claims": 0,
                         "retracted_claims": 0,
-                        "rejection_rate": 0.0,
                         "refined_only_claims": 0,
                         "blind_convergence_hits": 0,
                         "live_repro_groundings": 0,
@@ -2440,7 +2596,10 @@ class DeliberationStore:
                         "clean_overrides": 0,
                         "clean_override_misses": 0,
                     }
-                return stats[label]
+                bucket = effort_stats[key]
+                if raw_label:
+                    bucket["_raw_models"].add(raw_label)
+                return bucket
 
             total_reviewed = 0
             total_retracted = 0
@@ -2448,14 +2607,26 @@ class DeliberationStore:
             for room in rooms:
                 rid = str(room["id"])
                 participants = self._get_participants(conn, rid)
-                label_by_pid = {
-                    pid: (str(p["model"]) if p["model"] else pid) for pid, p in participants.items()
-                }
+                identity_by_pid: dict[str, tuple[str, str, str]] = {}
+                for pid, p in participants.items():
+                    raw_model = str(p["model"] or "").strip()
+                    explicit_effort = str(p["reasoning_effort"] or "").strip()
+                    if raw_model:
+                        base_model, effort = split_model_reasoning_effort(
+                            raw_model, explicit_effort
+                        )
+                        raw_label = raw_model
+                    else:
+                        base_model = pid
+                        effort = normalize_reasoning_effort(explicit_effort) or "default"
+                        raw_label = pid
+                    identity_by_pid[pid] = (base_model, effort, raw_label)
+
                 for pid, part in participants.items():
                     if not int(part["blind_committed"]):
                         continue
-                    b = _bucket(label_by_pid[pid])
-                    b["rooms_participated"] += 1
+                    b = _bucket(*identity_by_pid[pid])
+                    b["_rooms"].add(rid)
                     if json.loads(part["clean_attestation_json"] or "[]"):
                         b["clean_overrides"] += 1
 
@@ -2469,8 +2640,8 @@ class DeliberationStore:
                 for row in claim_rows:
                     cid = str(row["claim_id"])
                     author_id = str(row["author_participant_id"])
-                    author_label = label_by_pid.get(author_id, author_id)
-                    b = _bucket(author_label)
+                    author_ident = identity_by_pid.get(author_id, (author_id, "default", author_id))
+                    b = _bucket(*author_ident)
                     b["total_claims"] += 1
 
                     grounding = json.loads(row["grounding_json"])
@@ -2527,8 +2698,10 @@ class DeliberationStore:
                     }
                     for a in acts:
                         actor_id = str(a["actor_participant_id"])
-                        actor_label = label_by_pid.get(actor_id, actor_id)
-                        actor_b = _bucket(actor_label)
+                        actor_ident = identity_by_pid.get(
+                            actor_id, (actor_id, "default", actor_id)
+                        )
+                        actor_b = _bucket(*actor_ident)
                         actor_b["live_repro_groundings"] += sum(
                             1 for g in a["grounding"] if g.get("tier") == "live_repro"
                         )
@@ -2547,14 +2720,76 @@ class DeliberationStore:
                 if room_has_verified_high:
                     for pid, part in participants.items():
                         if json.loads(part["clean_attestation_json"] or "[]"):
-                            _bucket(label_by_pid[pid])["clean_override_misses"] += 1
+                            _bucket(*identity_by_pid[pid])["clean_override_misses"] += 1
+
+            grouped_efforts: dict[str, list[dict[str, Any]]] = {}
+            for bucket in effort_stats.values():
+                grouped_efforts.setdefault(str(bucket["model"]), []).append(bucket)
+
+            additive_fields = (
+                "total_claims",
+                "reviewed_claims",
+                "retracted_claims",
+                "refined_only_claims",
+                "blind_convergence_hits",
+                "live_repro_groundings",
+                "challenges_issued",
+                "challenges_upheld",
+                "over_engineering_flagged",
+                "clean_overrides",
+                "clean_override_misses",
+            )
 
             models_out: list[dict[str, Any]] = []
-            for row in stats.values():
-                rev = int(row["reviewed_claims"])
-                ret = int(row["retracted_claims"])
-                row["rejection_rate"] = round((ret / rev) * 100, 2) if rev > 0 else 0.0
-                models_out.append(row)
+            for base_model, buckets in grouped_efforts.items():
+                buckets.sort(
+                    key=lambda item: (
+                        REASONING_EFFORT_ORDER.get(str(item["reasoning_effort"]), 50),
+                        str(item["reasoning_effort"]),
+                    )
+                )
+                model_rooms: set[str] = set()
+                effort_rows: list[dict[str, Any]] = []
+                totals: dict[str, int] = {field: 0 for field in additive_fields}
+
+                for bucket in buckets:
+                    model_rooms.update(bucket["_rooms"])
+                    rev = int(bucket["reviewed_claims"])
+                    ret = int(bucket["retracted_claims"])
+                    effort_row: dict[str, Any] = {
+                        "reasoning_effort": str(bucket["reasoning_effort"]),
+                        "raw_models": sorted(bucket["_raw_models"]),
+                        "rooms_participated": len(bucket["_rooms"]),
+                        "rejection_rate": round((ret / rev) * 100, 2) if rev > 0 else 0.0,
+                    }
+                    for field in additive_fields:
+                        val = int(bucket[field])
+                        effort_row[field] = val
+                        totals[field] += val
+                    effort_rows.append(effort_row)
+
+                total_rev = totals["reviewed_claims"]
+                total_ret = totals["retracted_claims"]
+                model_row: dict[str, Any] = {
+                    "model": base_model,
+                    "rooms_participated": len(model_rooms),
+                    "total_claims": totals["total_claims"],
+                    "reviewed_claims": total_rev,
+                    "retracted_claims": total_ret,
+                    "rejection_rate": (
+                        round((total_ret / total_rev) * 100, 2) if total_rev > 0 else 0.0
+                    ),
+                    "refined_only_claims": totals["refined_only_claims"],
+                    "blind_convergence_hits": totals["blind_convergence_hits"],
+                    "live_repro_groundings": totals["live_repro_groundings"],
+                    "challenges_issued": totals["challenges_issued"],
+                    "challenges_upheld": totals["challenges_upheld"],
+                    "over_engineering_flagged": totals["over_engineering_flagged"],
+                    "clean_overrides": totals["clean_overrides"],
+                    "clean_override_misses": totals["clean_override_misses"],
+                    "reasoning_efforts": effort_rows,
+                }
+                models_out.append(model_row)
 
             models_out.sort(key=lambda m: (-m["reviewed_claims"], m["rejection_rate"], m["model"]))
             overall_rate = (
@@ -2827,6 +3062,7 @@ class DeliberationStore:
                         "seat": str(p["seat"]),
                         "participant_id": str(p["participant_id"]) if reveal else None,
                         "model": str(p["model"]) if reveal else None,
+                        "reasoning_effort": str(p["reasoning_effort"] or "") if reveal else None,
                         "role": str(p["role"]) if reveal else None,
                         "stance": str(p["stance"]) if reveal else None,
                         "blind_committed": bool(p["blind_committed"]),
@@ -3136,8 +3372,15 @@ def _render_markdown_report(
     for p in reveal_map:
         b_score = f"{p['blind_score']:.1f}" if p["blind_score"] is not None else "-"
         c_score = f"{p['cross_exam_score']:.1f}" if p["cross_exam_score"] is not None else "-"
+        model_cell = p["model"] or "-"
+        if p.get("reasoning_effort"):
+            model_cell = (
+                f"{p['model']} ({p['reasoning_effort']})"
+                if p["model"]
+                else f"({p['reasoning_effort']})"
+            )
         lines.append(
-            f"| {p['seat']} | `{p['participant_id']}` | {p['model'] or '-'} | "
+            f"| {p['seat']} | `{p['participant_id']}` | {model_cell} | "
             f"`{p['stance']}` | {p['role'] or '-'} | {b_score} | {c_score} | "
             f"{'yes' if p['certified_clean'] else '-'} |"
         )

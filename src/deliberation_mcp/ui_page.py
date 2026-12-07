@@ -1,4 +1,4 @@
-"""Self-contained zero-dependency HTML/CSS/JS Live Blackboard Web UI."""
+"""Self-contained zero-dependency HTML/CSS/JS Live Blackboard Web UI ("审议竞技场")."""
 
 from __future__ import annotations
 
@@ -6,520 +6,559 @@ UI_HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Deliberation Blackboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>审议竞技场 · Deliberation Room</title>
 <style>
   :root {
-    --bg: #0e1014;
-    --surface: #151820;
-    --surface-2: #1c202b;
-    --fg: #ebedf2;
-    --muted: #939bb0;
-    --border: #282e3d;
-    --primary: #6d8cff;
-    --primary-bg: rgba(109, 140, 255, 0.14);
-    --success: #34d399;
-    --success-bg: rgba(52, 211, 153, 0.14);
-    --warn: #fbbf24;
-    --warn-bg: rgba(251, 191, 36, 0.15);
-    --danger: #f87171;
-    --danger-bg: rgba(248, 113, 113, 0.15);
-    --info: #38bdf8;
-    --info-bg: rgba(56, 189, 248, 0.14);
-    --purple: #c084fc;
-    --purple-bg: rgba(192, 132, 252, 0.14);
-    --radius: 10px;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+    --bg: #0b0d13;
+    --bg2: #10131c;
+    --card: #161a26;
+    --card2: #1d2231;
+    --line: #2a3044;
+    --line2: #353c54;
+    --fg: #eef0f6;
+    --mut: #8d95ab;
+    --dim: #5d6479;
+    --s0: #8b9bff; --s1: #ff7d9c; --s2: #3fe0b8; --s3: #ffb547; --s4: #c99bff; --s5: #5ec8ff;
+    --p0: #ff5d6c; --p1: #ffb547; --p2: #58b4ff;
+    --ok: #3ddc97; --warn: #ffb547; --bad: #ff5d6c; --info: #58b4ff; --gold: #ffd166;
+    --ink: #0b0d13;
+    --shadow: 0 16px 40px rgba(0, 0, 0, .42);
+    --glow-a: rgba(139, 155, 255, .13);
+    --glow-b: rgba(63, 224, 184, .08);
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+    color-scheme: dark;
   }
-  [data-theme="light"] {
-    --bg: #f5f6f8;
-    --surface: #ffffff;
-    --surface-2: #f0f2f6;
-    --fg: #141821;
-    --muted: #5a647a;
-    --border: #dde2ec;
-    --primary: #3b63f6;
-    --primary-bg: rgba(59, 99, 246, 0.10);
-    --success: #059669;
-    --success-bg: rgba(5, 150, 105, 0.11);
-    --warn: #b45309;
-    --warn-bg: rgba(180, 83, 9, 0.11);
-    --danger: #dc2626;
-    --danger-bg: rgba(220, 38, 38, 0.10);
-    --info: #0284c7;
-    --info-bg: rgba(2, 132, 199, 0.11);
-    --purple: #7c3aed;
-    --purple-bg: rgba(124, 58, 237, 0.11);
+  :root[data-theme="light"] {
+    --bg: #f3f4f8;
+    --bg2: #eceef4;
+    --card: #ffffff;
+    --card2: #f5f6fa;
+    --line: #dfe3ec;
+    --line2: #cdd3e0;
+    --fg: #141822;
+    --mut: #5c6579;
+    --dim: #9aa1b2;
+    --s0: #4f5fe0; --s1: #e0436c; --s2: #0fa37f; --s3: #c97c00; --s4: #8a4fe0; --s5: #1f8fd6;
+    --p0: #e5384a; --p1: #d98a0b; --p2: #2b88d8;
+    --ok: #14a06a; --warn: #c97c00; --bad: #e5384a; --info: #1f8fd6; --gold: #c18c00;
+    --ink: #ffffff;
+    --shadow: 0 16px 40px rgba(20, 24, 34, .14);
+    --glow-a: rgba(79, 95, 224, .10);
+    --glow-b: rgba(15, 163, 127, .07);
+    color-scheme: light;
   }
   *, *::before, *::after { box-sizing: border-box; }
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: var(--bg);
+  html, body { margin: 0; padding: 0; }
+  body {
+    background:
+      radial-gradient(1200px 520px at 15% -12%, var(--glow-a), transparent 60%),
+      radial-gradient(900px 420px at 100% 0%, var(--glow-b), transparent 60%),
+      var(--bg);
+    background-attachment: fixed;
     color: var(--fg);
-    font-family: var(--sans);
-    font-size: 13.5px;
-    line-height: 1.55;
+    font: 14px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
   }
-  .mono { font-family: var(--mono); }
-  .muted { color: var(--muted); }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:focus-visible, input:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--s0); outline-offset: 2px; }
+  code, .mono { font-family: var(--mono); }
+  .mut { color: var(--mut); }
   .hidden { display: none !important; }
+  .wrap { max-width: 1340px; margin: 0 auto; padding: 16px 24px 28px; }
 
-  .shell {
-    display: grid;
-    grid-template-columns: 270px minmax(0, 1fr);
-    min-height: 100vh;
-  }
-  @media (max-width: 900px) {
-    .shell { grid-template-columns: 1fr; }
-    .sidebar { border-right: none !important; border-bottom: 1px solid var(--border); max-height: 260px; }
-  }
+  /* ---------- top bar ---------- */
+  .top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .logo { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+  .logo-mark { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; font-size: 17px; color: #0b0d13;
+    background: linear-gradient(135deg, var(--s0), var(--s2)); box-shadow: 0 6px 18px rgba(139, 155, 255, .35); }
+  .logo-text b { display: block; font-size: 16px; font-weight: 800; letter-spacing: .5px; line-height: 1.15; }
+  .logo-text span { display: block; font-size: 10.5px; color: var(--mut); letter-spacing: 1.4px; text-transform: uppercase; }
+  .room-pick { position: relative; flex: 1; min-width: 220px; }
+  .room-btn { width: 100%; display: flex; align-items: center; gap: 10px; background: var(--card); border: 1px solid var(--line);
+    border-radius: 12px; padding: 8px 12px; text-align: left; }
+  .room-btn:hover { border-color: var(--line2); }
+  .room-btn b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
+  .room-menu { position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 30; background: var(--card); border: 1px solid var(--line);
+    border-radius: 14px; box-shadow: var(--shadow); padding: 6px; max-height: 420px; overflow: auto; }
+  .room-opt { width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 10px; border: none; background: transparent; text-align: left; }
+  .room-opt:hover, .room-opt.on { background: var(--card2); }
+  .room-opt .ro-main { flex: 1; min-width: 0; }
+  .room-opt .ro-main b { display: block; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .room-opt .ro-main span { font-size: 11px; color: var(--mut); font-family: var(--mono); }
+  .ro-icon { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; background: var(--bg2); flex-shrink: 0; }
+  .seg { display: inline-flex; background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 3px; gap: 2px; }
+  .seg button { border: none; background: transparent; border-radius: 999px; padding: 4px 11px; font-size: 12.5px; color: var(--mut); }
+  .seg button.on { background: var(--fg); color: var(--bg); font-weight: 700; }
+  .chipbtn { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 6px 12px; font-size: 12.5px;
+    display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
+  .chipbtn:hover { border-color: var(--line2); }
+  .chipbtn.on { border-color: color-mix(in srgb, var(--gold) 65%, transparent); color: var(--gold); box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold) 14%, transparent); }
+  .chipbtn:disabled { cursor: default; opacity: .85; }
+  .chipbtn.icon { width: 34px; justify-content: center; padding: 6px 0; }
 
-  /* Sidebar */
-  .sidebar {
-    background: var(--surface);
-    border-right: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
+  /* ---------- quest bar ---------- */
+  .quest-row { display: flex; align-items: center; gap: 16px; margin: 18px 0 14px; }
+  .quest { flex: 1; display: grid; grid-template-columns: repeat(3, 1fr); }
+  .q { position: relative; display: flex; align-items: center; gap: 11px; padding: 6px 0; }
+  .q .orb { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; font-size: 17px; background: var(--card);
+    border: 2px solid var(--line); flex-shrink: 0; z-index: 1; transition: .3s; }
+  .q.done .orb { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 16%, var(--card)); }
+  .q.now .orb { border-color: var(--gold); animation: orbPulse 2.4s infinite; }
+  .q::after { content: ""; flex: 1; min-width: 16px; height: 2px; margin: 0 14px 0 2px; border-radius: 2px; background: var(--line); }
+  .q.done::after { background: var(--ok); }
+  .q:last-child::after { display: none; }
+  .q .t { white-space: nowrap; }
+  .q .t b { display: block; font-size: 13.5px; line-height: 1.3; }
+  .q .t span { font-size: 11.5px; color: var(--mut); }
+  @keyframes orbPulse {
+    0%, 100% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--gold) 12%, transparent), 0 0 20px color-mix(in srgb, var(--gold) 30%, transparent); }
+    50% { box-shadow: 0 0 0 10px color-mix(in srgb, var(--gold) 4%, transparent), 0 0 30px color-mix(in srgb, var(--gold) 45%, transparent); }
   }
-  .brand {
-    padding: 14px 16px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .brand-title { font-weight: 700; font-size: 14px; letter-spacing: -0.01em; }
-  .brand-sub { font-size: 11px; color: var(--muted); }
-  .nav-tabs {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 4px;
-    padding: 8px 10px;
-    border-bottom: 1px solid var(--border);
-  }
-  .tab-btn {
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--muted);
-    font: inherit;
-    font-size: 12px;
-    font-weight: 600;
-    padding: 6px 8px;
-    border-radius: 7px;
-    cursor: pointer;
-  }
-  .tab-btn.active {
-    background: var(--primary-bg);
-    color: var(--primary);
-    border-color: var(--primary);
-  }
-  .room-list {
-    flex: 1;
-    overflow-y: auto;
-    padding: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .room-item {
-    border: 1px solid var(--border);
-    background: var(--surface);
-    border-radius: 8px;
-    padding: 9px 10px;
-    cursor: pointer;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    text-align: left;
-    color: inherit;
-    font: inherit;
-  }
-  .room-item:hover { background: var(--surface-2); }
-  .room-item.active {
-    border-color: var(--primary);
-    background: var(--primary-bg);
-  }
-  .room-item-title {
-    font-weight: 600;
-    font-size: 12.5px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .room-item-meta {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 11px;
-    color: var(--muted);
-    gap: 6px;
-  }
+  .live { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-family: var(--mono); color: var(--mut);
+    border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 5px 11px; white-space: nowrap; }
+  .live .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
+  .live.on .dot { background: var(--ok); box-shadow: 0 0 0 0 var(--ok); animation: ping 1.8s infinite; }
+  .live.err .dot { background: var(--bad); }
+  @keyframes ping { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 60%, transparent); } 100% { box-shadow: 0 0 0 9px transparent; } }
 
-  /* Main */
-  .main {
-    padding: 18px 22px 90px;
-    max-width: 1120px;
-    width: 100%;
-    margin: 0 auto;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
+  /* ---------- panels / hero ---------- */
+  .panel { background: linear-gradient(180deg, var(--card), color-mix(in srgb, var(--card) 70%, var(--bg2))); border: 1px solid var(--line);
+    border-radius: 18px; padding: 16px 18px; position: relative; overflow: hidden; min-width: 0; }
+  .panel h3 { margin: 0 0 8px; font-size: 12.5px; color: var(--mut); font-weight: 650; letter-spacing: .4px; display: flex; align-items: center; gap: 6px; }
+  .hero { display: grid; grid-template-columns: minmax(290px, 360px) minmax(0, 1fr) minmax(270px, 340px); gap: 14px; }
+  .status-card { display: flex; flex-direction: column; justify-content: center; gap: 12px; }
+  .status-main { display: flex; align-items: center; gap: 16px; }
+  .medal { --mc: var(--warn); width: 92px; height: 92px; border-radius: 50%; flex-shrink: 0; position: relative; padding: 4px;
+    background: conic-gradient(from 210deg, var(--mc), color-mix(in srgb, var(--mc) 25%, transparent), var(--mc), color-mix(in srgb, var(--mc) 15%, transparent), var(--mc)); }
+  .medal > div { width: 100%; height: 100%; border-radius: 50%; background: var(--card); display: grid; place-content: center; text-align: center;
+    font-weight: 900; font-size: 12px; line-height: 1.15; color: var(--mc); }
+  .medal > div em { display: block; font-style: normal; font-size: 27px; line-height: 1.1; }
+  .medal::after { content: ""; position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
+    background: linear-gradient(115deg, transparent 35%, rgba(255, 255, 255, .38) 50%, transparent 65%); background-size: 260% 100%;
+    animation: shine 3.6s infinite; mix-blend-mode: overlay; }
+  @keyframes shine { 0% { background-position: 150% 0; } 60%, 100% { background-position: -60% 0; } }
+  .status-main h2 { margin: 0 0 3px; font-size: 21px; letter-spacing: .8px; line-height: 1.2; }
+  .status-main p { margin: 0; font-size: 12.5px; color: var(--mut); }
+  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn { border: 1px solid var(--line); background: var(--card2); border-radius: 10px; padding: 6px 12px; font-size: 12.5px; font-weight: 600; }
+  .btn:hover { border-color: var(--line2); }
+  .btn.primary { border-color: transparent; background: linear-gradient(135deg, var(--gold), #ff9f43); color: #1a1205; }
+  .ring-svg { display: block; }
 
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 14px 16px;
-  }
-  .row-between {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .row-wrap {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    flex-wrap: wrap;
-  }
+  .room-title { font-size: 16px; font-weight: 750; margin: 0; line-height: 1.4; }
+  .meta-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 6px 0 0; }
+  .pill { font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; color: var(--mut); white-space: nowrap; background: var(--bg2); }
+  .pill.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
+  .pill.info { color: var(--info); border-color: color-mix(in srgb, var(--info) 40%, var(--line)); }
+  .topic { margin-top: 8px; font-size: 12.5px; color: var(--mut); white-space: pre-wrap; }
+  .topic.clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .linkbtn { border: none; background: none; padding: 0; color: var(--s0); font-size: 12px; font-weight: 600; }
+  .scope { margin-top: 10px; display: grid; gap: 6px; font-size: 12.5px; padding: 10px 12px; border-radius: 12px; background: var(--bg2); border: 1px dashed var(--line); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 12px; }
+  .kpi { background: var(--card2); border: 1px solid var(--line); border-radius: 14px; padding: 10px 12px; min-width: 0; }
+  .kpi b { font-size: 25px; font-weight: 800; display: block; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  .kpi span { font-size: 11.5px; color: var(--mut); white-space: nowrap; }
 
-  .pill, .tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    border-radius: 999px;
-    padding: 2px 8px;
-    font-size: 11px;
-    font-weight: 650;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--muted);
-    white-space: nowrap;
-  }
-  .tag { border-radius: 5px; padding: 1px 6px; font-size: 10.5px; color: var(--fg); }
-  .t-live { background: var(--success-bg); border-color: var(--success); color: var(--success); }
-  .t-primary { background: var(--primary-bg); border-color: var(--primary); color: var(--primary); }
-  .t-danger { background: var(--danger-bg); border-color: var(--danger); color: var(--danger); }
-  .t-warn { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); }
-  .t-success { background: var(--success-bg); border-color: var(--success); color: var(--success); }
-  .t-info { background: var(--info-bg); border-color: var(--info); color: var(--info); }
-  .t-purple { background: var(--purple-bg); border-color: var(--purple); color: var(--purple); }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .podium { display: flex; align-items: flex-end; gap: 8px; margin-top: 8px; }
+  .pod { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 5px; border: none; background: none; padding: 0; }
+  .pod .md { font-size: 20px; line-height: 1; }
+  .pod .lbl { font-size: 11px; text-align: center; color: var(--mut); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; line-height: 1.3; min-height: 2.6em; }
+  .pod .bar { width: 100%; border-radius: 10px 10px 4px 4px; display: flex; flex-direction: column; align-items: center; padding-top: 6px;
+    font-weight: 800; font-family: var(--mono); font-size: 12px; color: #1a1205; transition: transform .18s; }
+  .pod .bar small { font-size: 10px; opacity: .7; font-weight: 700; }
+  .pod:hover .bar { transform: translateY(-3px); }
 
-  .btn {
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--fg);
-    font: inherit;
-    font-size: 12px;
-    font-weight: 600;
-    padding: 5px 10px;
-    border-radius: 7px;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-  }
-  .btn:hover { border-color: var(--primary); }
-  .btn:disabled { cursor: default; opacity: 0.85; }
-  .btn.active {
-    background: var(--primary-bg);
-    color: var(--primary);
-    border-color: var(--primary);
-  }
-  .btn-primary {
-    background: var(--primary);
-    color: #fff;
-    border-color: var(--primary);
-  }
-  .btn-sm { padding: 3px 8px; font-size: 11px; }
+  .statbar { display: flex; height: 12px; border-radius: 99px; overflow: hidden; background: var(--bg2); margin: 10px 0 10px; }
+  .statbar i { display: block; height: 100%; transition: width .5s; }
+  .legend { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; font-size: 12px; }
+  .legend span { display: flex; align-items: center; gap: 6px; color: var(--mut); }
+  .legend span b { color: var(--fg); margin-left: auto; font-variant-numeric: tabular-nums; }
+  .legend i { width: 8px; height: 8px; border-radius: 3px; flex-shrink: 0; }
+  .lastblow { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--line); font-size: 12px; }
 
-  .scope-box {
-    margin-top: 10px;
-    padding: 9px 12px;
-    border-radius: 7px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    font-size: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
+  /* ---------- section headers ---------- */
+  .sect { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 24px 0 10px; flex-wrap: wrap; }
+  .sect h2 { margin: 0; font-size: 15px; letter-spacing: .4px; display: flex; align-items: center; gap: 8px; }
+  .sect .hint { font-size: 12px; color: var(--mut); }
 
-  /* Seats */
-  .seats {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-    gap: 10px;
-  }
-  .seat-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 11px 13px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
+  /* ---------- fighters ---------- */
+  .fighters { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 14px; }
+  .fighter { --c: var(--s0); border: 1px solid var(--line); border-radius: 18px; padding: 14px 16px; position: relative; min-width: 0; display: flex; flex-direction: column;
+    background: radial-gradient(280px 130px at 0% 0%, color-mix(in srgb, var(--c) 20%, transparent), transparent 70%), var(--card); }
+  .fighter.waiting { border-style: dashed; }
+  .f-head { display: flex; gap: 12px; align-items: center; padding-right: 86px; }
+  .ava { width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; font-weight: 900; font-size: 19px; color: #0b0d13;
+    background: var(--c, var(--dim)); box-shadow: 0 6px 18px color-mix(in srgb, var(--c, var(--dim)) 40%, transparent); flex-shrink: 0; }
+  .ava.sm { width: 24px; height: 24px; border-radius: 7px; font-size: 11.5px; box-shadow: none; }
+  .ava.xs { width: 20px; height: 20px; border-radius: 6px; font-size: 10.5px; box-shadow: none; }
+  .f-name { font-weight: 800; font-size: 15px; line-height: 1.25; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; min-width: 0; }
+  .f-model { font-size: 12px; color: var(--mut); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stance { position: absolute; top: 13px; right: 14px; font-size: 11.5px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; background: var(--bg2); white-space: nowrap; }
+  .f-role { font-size: 11.5px; color: var(--mut); margin-top: 8px; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+  .rating { margin-top: 10px; display: flex; align-items: center; gap: 10px; }
+  .rating .track { flex: 1; height: 8px; border-radius: 99px; background: var(--bg2); overflow: hidden; position: relative; }
+  .rating .fill { position: absolute; inset: 0 auto 0 0; border-radius: 99px; background: linear-gradient(90deg, color-mix(in srgb, var(--c) 55%, transparent), var(--c)); transition: width .6s; }
+  .rating .ghost { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--fg); opacity: .45; }
+  .rating b { font-family: var(--mono); font-size: 12.5px; white-space: nowrap; }
+  .fstats { display: flex; gap: 14px; margin-top: 9px; font-size: 12px; color: var(--mut); flex-wrap: wrap; }
+  .fstats b { color: var(--fg); font-size: 14px; margin-right: 3px; font-variant-numeric: tabular-nums; }
+  .badges { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 8px; background: var(--bg2); border: 1px solid var(--line); display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
+  .badge.gold { border-color: color-mix(in srgb, var(--gold) 50%, var(--line)); color: var(--gold); }
+  .badge.ok { border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); color: var(--ok); }
+  .badge.bad { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); color: var(--bad); }
+  .eff { font-size: 10.5px; font-family: var(--mono); padding: 0 6px; border-radius: 6px; border: 1px solid var(--line); color: var(--mut); font-weight: 600; }
+  .eff.max { color: var(--s4); border-color: color-mix(in srgb, var(--s4) 45%, var(--line)); }
+  .eff.xhigh { color: var(--s0); border-color: color-mix(in srgb, var(--s0) 45%, var(--line)); }
+  .eff.high { color: var(--info); border-color: color-mix(in srgb, var(--info) 45%, var(--line)); }
+  .eff.medium { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); }
+  .summary { margin-top: auto; font-size: 12px; color: var(--mut); background: var(--bg2); border-radius: 10px; padding: 8px 10px; cursor: pointer; border: 1px solid transparent; }
+  .summary:hover { border-color: var(--line); }
+  .summary.clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .searching { display: inline-flex; gap: 3px; }
+  .searching i { width: 5px; height: 5px; border-radius: 50%; background: var(--mut); animation: bounce 1.2s infinite; }
+  .searching i:nth-child(2) { animation-delay: .15s; } .searching i:nth-child(3) { animation-delay: .3s; }
+  @keyframes bounce { 0%, 80%, 100% { transform: translateY(0); opacity: .4; } 40% { transform: translateY(-4px); opacity: 1; } }
 
-  /* Filter strip */
-  .filters {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .f-btn {
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--muted);
-    font: inherit;
-    font-size: 11.5px;
-    font-weight: 600;
-    padding: 4px 10px;
-    border-radius: 999px;
-    cursor: pointer;
-  }
-  .f-btn.active {
-    background: var(--fg);
-    color: var(--bg);
-    border-color: var(--fg);
-  }
+  /* ---------- vault (blind sealed) ---------- */
+  .vault { text-align: center; padding: 34px 20px; }
+  .envelopes { display: flex; justify-content: center; gap: 18px; flex-wrap: wrap; margin: 18px 0 16px; }
+  .env { width: 116px; height: 80px; border-radius: 10px; position: relative; background: var(--card2); border: 1.5px dashed var(--line2);
+    display: grid; place-items: center; color: var(--mut); font-size: 12px; transition: .4s; }
+  .env.sealed { border-style: solid; border-color: color-mix(in srgb, var(--c) 55%, var(--line));
+    background: linear-gradient(160deg, color-mix(in srgb, var(--c) 18%, var(--card2)), var(--card2)); animation: sealIn .6s both; }
+  .env.sealed::before { content: ""; position: absolute; inset: 0; border-radius: 9px;
+    background: linear-gradient(to bottom right, transparent 49%, color-mix(in srgb, var(--c) 35%, transparent) 50%, transparent 51%),
+                linear-gradient(to bottom left, transparent 49%, color-mix(in srgb, var(--c) 35%, transparent) 50%, transparent 51%);
+    background-size: 100% 60%; background-repeat: no-repeat; }
+  .env .wax { width: 30px; height: 30px; border-radius: 50%; background: var(--c); color: #0b0d13; font-weight: 900; display: grid; place-items: center;
+    position: relative; z-index: 1; box-shadow: 0 4px 12px color-mix(in srgb, var(--c) 50%, transparent); }
+  .env .who { position: absolute; bottom: -22px; left: 0; right: 0; font-size: 11.5px; color: var(--mut); }
+  @keyframes sealIn { from { transform: scale(.85) rotate(-4deg); opacity: .3; } }
 
-  /* Claim cards */
-  .claims { display: flex; flex-direction: column; gap: 10px; }
-  .claim-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-left: 3.5px solid var(--border);
-    border-radius: var(--radius);
-    padding: 13px 15px;
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-  }
-  .claim-card.sev-P0 { border-left-color: var(--danger); }
-  .claim-card.sev-P1 { border-left-color: var(--warn); }
-  .claim-card.sev-P2 { border-left-color: var(--info); }
-  .claim-card.dimmed { opacity: 0.62; }
-  .claim-head { cursor: pointer; display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; }
-  .claim-title { font-size: 14px; font-weight: 650; margin-top: 4px; }
-  .claim-body { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 9px; }
+  /* ---------- deck ---------- */
+  .main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items: start; }
+  .filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .f { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 5px 12px; font-size: 12.5px; white-space: nowrap; }
+  .f:hover { border-color: var(--line2); }
+  .f.on { background: var(--fg); color: var(--bg); border-color: var(--fg); font-weight: 650; }
+  .f small { opacity: .6; margin-left: 4px; font-variant-numeric: tabular-nums; }
+  .f.alert:not(.on) { border-color: color-mix(in srgb, var(--bad) 50%, var(--line)); color: var(--bad); }
+  .filters .spacer { flex: 1; }
+  .deck { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 12px; margin-top: 12px; }
+  .card { --r: var(--p2); position: relative; border-radius: 16px; padding: 13px 14px 12px; background: var(--card); text-align: left;
+    border: 1px solid color-mix(in srgb, var(--r) 30%, var(--line)); display: flex; flex-direction: column; gap: 8px; min-height: 142px; min-width: 0;
+    transition: transform .18s, box-shadow .18s, border-color .18s; }
+  .card:hover { transform: translateY(-3px); box-shadow: var(--shadow), 0 0 0 1px var(--r); }
+  .card::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 3px; border-radius: 16px 16px 0 0; background: var(--r); }
+  .card.P0 { --r: var(--p0); box-shadow: 0 0 0 1px color-mix(in srgb, var(--p0) 35%, transparent), 0 0 24px color-mix(in srgb, var(--p0) 18%, transparent); }
+  .card.P1 { --r: var(--p1); }
+  .card.ghost { opacity: .5; filter: saturate(.4); }
+  .card.dealt { animation: deal .5s both; }
+  .card.picked { background: linear-gradient(180deg, var(--card), color-mix(in srgb, var(--pc) 8%, var(--card))); }
+  @keyframes deal { from { opacity: 0; transform: translateY(14px) rotate(-1.5deg) scale(.96); } }
+  .c-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .gem { font-size: 11px; font-weight: 800; padding: 1px 7px; border-radius: 7px; background: color-mix(in srgb, var(--r) 18%, transparent); color: var(--r); font-family: var(--mono); white-space: nowrap; }
+  .cid { font-family: var(--mono); font-size: 11.5px; color: var(--dim); }
+  .stamp { margin-left: auto; font-size: 10.5px; font-weight: 900; letter-spacing: 1px; padding: 1px 7px; border: 1.5px solid currentColor;
+    border-radius: 6px; transform: rotate(5deg); white-space: nowrap; }
+  .stamp.thunk { animation: thunk .55s both; }
+  @keyframes thunk { 0% { transform: rotate(5deg) scale(2.2); opacity: 0; } 60% { transform: rotate(5deg) scale(.92); opacity: 1; } 100% { transform: rotate(5deg) scale(1); } }
+  .st-verified { color: var(--ok); } .st-tradeoff { color: var(--warn); } .st-open { color: var(--info); }
+  .st-contested, .st-stalemate { color: var(--bad); }
+  .st-contested { animation: shake 2s infinite; }
+  .st-retracted, .st-merged { color: var(--dim); }
+  @keyframes shake { 0%, 88%, 100% { transform: rotate(5deg); } 92% { transform: rotate(-2deg); } 96% { transform: rotate(9deg); } }
+  .c-title { font-weight: 650; font-size: 13.5px; line-height: 1.42; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .c-foot { margin-top: auto; display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--mut); }
+  .c-foot .grow { flex: 1; }
+  .pips { display: inline-flex; gap: 3px; align-items: center; }
+  .pip { width: 8px; height: 8px; border-radius: 50%; background: var(--line2); }
+  .pip.on { background: var(--ok); box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 55%, transparent); }
+  .dchip { font-size: 10.5px; font-weight: 800; padding: 1px 7px; border-radius: 6px; white-space: nowrap; }
+  .d-adopt { background: var(--ok); color: var(--ink); } .d-modify { background: var(--s0); color: var(--ink); }
+  .d-defer { background: var(--dim); color: #fff; } .d-reject { background: var(--bad); color: #fff; }
+  .more { margin-top: 12px; border: 1px dashed var(--line); border-radius: 12px; padding: 10px; text-align: center; color: var(--mut); font-size: 12.5px; background: transparent; width: 100%; }
+  .more:hover { border-color: var(--line2); color: var(--fg); }
+  .empty { padding: 40px 20px; text-align: center; color: var(--mut); border: 1px dashed var(--line); border-radius: 16px; grid-column: 1 / -1; }
+  .empty em { display: block; font-style: normal; font-size: 30px; margin-bottom: 6px; }
 
-  .g-item {
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 9px;
-    font-size: 12px;
-    display: flex;
-    gap: 7px;
-    flex-wrap: wrap;
-    align-items: baseline;
-  }
-  .timeline {
-    border-left: 2px solid var(--border);
-    padding-left: 11px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .act-row { font-size: 12.5px; display: flex; gap: 7px; flex-wrap: wrap; align-items: baseline; }
+  /* ---------- combat log ---------- */
+  .log { position: sticky; top: 14px; }
+  .log .panel { padding: 14px 14px 8px; }
+  .log-list { max-height: calc(100vh - 120px); overflow: auto; margin: 0 -4px; padding: 0 4px; }
+  .ev { display: flex; gap: 10px; padding: 9px 0; border-bottom: 1px dashed var(--line); }
+  .ev:last-child { border-bottom: none; }
+  .ev.flash { animation: flash 1.6s ease-out; }
+  @keyframes flash { 0% { background: color-mix(in srgb, var(--gold) 22%, transparent); } 100% { background: transparent; } }
+  .ev-what { font-size: 12.5px; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .ev-note { font-size: 11.5px; color: var(--mut); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin-top: 1px; }
+  .act { font-size: 10.5px; font-weight: 800; padding: 0 6px; border-radius: 5px; white-space: nowrap; line-height: 1.6; }
+  .a-VERIFY { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+  .a-CHALLENGE { background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad); }
+  .a-REFINE, .a-MARK_TRADEOFF { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+  .a-MERGE_INTO, .a-CONCEDE, .a-ADD { background: color-mix(in srgb, var(--s0) 18%, transparent); color: var(--s0); }
+  .clink { font-family: var(--mono); font-size: 12px; border: none; background: none; padding: 0; color: var(--fg); text-decoration: underline dotted; text-underline-offset: 3px; }
+  .clink:hover { color: var(--gold); }
 
-  /* Human Decision Picker */
-  .picker-bar {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    padding-top: 8px;
-    border-top: 1px dashed var(--border);
-  }
-  .pick-btn {
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--muted);
-    font: inherit;
-    font-size: 11px;
-    font-weight: 600;
-    padding: 3px 8px;
-    border-radius: 6px;
-    cursor: pointer;
-  }
-  .pick-btn.on-adopt { background: var(--success-bg); color: var(--success); border-color: var(--success); }
-  .pick-btn.on-modify { background: var(--primary-bg); color: var(--primary); border-color: var(--primary); }
-  .pick-btn.on-defer { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); }
-  .pick-btn.on-reject { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); }
-  .pick-note {
-    flex: 1;
-    min-width: 180px;
-    background: var(--bg);
-    color: var(--fg);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 4px 8px;
-    font: inherit;
-    font-size: 12px;
-  }
+  /* ---------- aftermath ---------- */
+  .after { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+  .borda-row { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 7px 0; border: none; background: none; text-align: left; width: 100%; }
+  .borda-row:hover .b-title { color: var(--gold); }
+  .b-rank { font-family: var(--mono); font-weight: 800; color: var(--dim); text-align: center; }
+  .b-title { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .b-track { height: 6px; border-radius: 99px; background: var(--bg2); position: relative; margin-top: 4px; overflow: hidden; }
+  .b-all { position: absolute; inset: 0 auto 0 0; background: color-mix(in srgb, var(--gold) 28%, transparent); border-radius: 99px; }
+  .b-peer { position: absolute; inset: 0 auto 0 0; background: var(--gold); border-radius: 99px; }
+  .b-pts { font-family: var(--mono); font-size: 12px; text-align: right; white-space: nowrap; }
+  .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .tile { border-radius: 14px; padding: 12px; background: var(--card2); border: 1px solid var(--line); text-align: center; }
+  .tile em { font-style: normal; font-size: 20px; display: block; }
+  .tile b { font-size: 22px; font-weight: 800; display: block; line-height: 1.2; font-variant-numeric: tabular-nums; }
+  .tile span { font-size: 11px; color: var(--mut); }
+  .tile.zero { opacity: .55; }
 
-  /* Sticky decision summary drawer */
-  .sticky-bar {
-    position: fixed;
-    left: 290px;
-    right: 22px;
-    bottom: 14px;
-    background: var(--surface);
-    border: 1px solid var(--primary);
-    border-radius: var(--radius);
-    padding: 10px 14px;
-    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    z-index: 50;
-  }
-  @media (max-width: 900px) { .sticky-bar { left: 14px; right: 14px; } }
+  /* ---------- drawer ---------- */
+  .scrim { position: fixed; inset: 0; background: rgba(5, 6, 10, .5); backdrop-filter: blur(3px); opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 40; }
+  .scrim.on { opacity: 1; pointer-events: auto; }
+  .drawer { --r: var(--p2); position: fixed; top: 0; right: 0; bottom: 0; width: min(580px, 100%); background: var(--bg2); border-left: 1px solid var(--line);
+    z-index: 41; transform: translateX(105%); transition: transform .3s cubic-bezier(.2, .8, .2, 1); display: flex; flex-direction: column; box-shadow: var(--shadow); }
+  .drawer.on { transform: none; }
+  .d-head { padding: calc(18px + env(safe-area-inset-top, 0px)) 20px 14px; border-bottom: 1px solid var(--line); position: relative; }
+  .d-head::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 4px; background: var(--r); }
+  .d-head h2 { margin: 10px 0 0; font-size: 18px; line-height: 1.4; }
+  .d-nav { display: flex; gap: 6px; position: absolute; top: calc(14px + env(safe-area-inset-top, 0px)); right: 14px; }
+  .d-nav button { border: 1px solid var(--line); background: var(--card); border-radius: 10px; width: 32px; height: 32px; display: grid; place-items: center; }
+  .d-nav button:disabled { opacity: .35; cursor: default; }
+  .d-tags { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding-right: 120px; }
+  .d-tags .stamp { margin-left: 0; }
+  .d-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; font-size: 12px; color: var(--mut); }
+  .d-body { padding: 16px 20px 24px; overflow: auto; flex: 1; display: flex; flex-direction: column; gap: 20px; overscroll-behavior: contain; }
+  .d-body h4 { margin: 0 0 8px; font-size: 12px; color: var(--mut); letter-spacing: .6px; font-weight: 700; }
+  .d-body p { margin: 0; font-size: 13.5px; white-space: pre-wrap; }
+  .orig-sub { margin-top: 4px; font-size: 12px; color: var(--dim); white-space: pre-wrap; }
+  .orig-inline { color: var(--dim); font-size: .92em; }
+  .evi { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; padding: 8px 10px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); margin-bottom: 6px; }
+  .evi code { font-size: 11.5px; word-break: break-all; color: var(--fg); }
+  .evi .ed { color: var(--mut); font-size: 12px; margin-top: 2px; }
+  .tier { font-size: 10px; font-weight: 800; padding: 1px 6px; border-radius: 5px; flex-shrink: 0; white-space: nowrap; letter-spacing: .3px; }
+  .t-live_repro { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
+  .t-mock_test { background: color-mix(in srgb, var(--s0) 20%, transparent); color: var(--s0); }
+  .t-static { background: var(--card2); color: var(--mut); }
+  .opt { padding: 9px 11px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); margin-bottom: 6px; font-size: 12.5px; }
+  .opt.rec { border-color: color-mix(in srgb, var(--gold) 50%, var(--line)); }
+  .opt .pc { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 4px; color: var(--mut); font-size: 12px; }
+  .votes { display: flex; gap: 4px; align-items: center; margin-top: 6px; flex-wrap: wrap; font-size: 11.5px; color: var(--mut); }
+  .bubble { display: flex; gap: 10px; margin-bottom: 10px; }
+  .bubble .bd { flex: 1; min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: 4px 14px 14px 14px; padding: 8px 11px; font-size: 12.5px; }
+  .bubble.CHALLENGE .bd { border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
+  .bubble.VERIFY .bd { border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); }
+  .bubble .hd { display: flex; gap: 6px; align-items: center; margin-bottom: 3px; font-size: 11.5px; color: var(--mut); flex-wrap: wrap; }
+  .bubble .hd b { color: var(--fg); }
+  .d-foot { padding: 14px 20px calc(14px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--line); background: var(--card); }
+  .d-foot .lbl { font-size: 12px; color: var(--mut); margin-bottom: 8px; display: flex; justify-content: space-between; gap: 8px; }
+  .choices { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .ch { border: 1.5px solid var(--line); background: var(--bg2); border-radius: 12px; padding: 9px 4px; font-weight: 700; font-size: 13px;
+    display: flex; flex-direction: column; align-items: center; gap: 1px; transition: transform .15s, border-color .15s, background .15s; }
+  .ch em { font-style: normal; font-size: 17px; line-height: 1.2; }
+  .ch kbd { font-size: 9.5px; color: var(--dim); font-family: var(--mono); }
+  .ch:hover { transform: translateY(-2px); border-color: var(--line2); }
+  .ch.on.adopt { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, var(--bg2)); }
+  .ch.on.modify { border-color: var(--s0); background: color-mix(in srgb, var(--s0) 15%, var(--bg2)); }
+  .ch.on.defer { border-color: var(--dim); background: color-mix(in srgb, var(--dim) 20%, var(--bg2)); }
+  .ch.on.reject { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 15%, var(--bg2)); }
+  .note-in { width: 100%; margin-top: 10px; border: 1px solid var(--line); background: var(--bg2); border-radius: 10px; padding: 8px 11px; font-size: 12.5px; }
 
-  /* Analytics grid */
-  .grid-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; }
-  @media (max-width: 760px) { .grid-2 { grid-template-columns: 1fr; } }
-  .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
-  .stat-box { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; }
-  .stat-val { font-size: 19px; font-weight: 700; line-height: 1.1; }
-  .stat-lbl { font-size: 11px; color: var(--muted); margin-top: 3px; }
-  .bar-track { height: 8px; border-radius: 4px; background: var(--surface-2); position: relative; overflow: hidden; margin-top: 3px; }
-  .bar-all { position: absolute; inset: 0 auto 0 0; background: var(--warn-bg); border-right: 2px solid var(--warn); }
-  .bar-peer { position: absolute; inset: 0 auto 0 0; background: var(--primary); }
+  /* ---------- tray ---------- */
+  .tray { position: sticky; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); width: fit-content; max-width: 100%; margin: 26px auto 0; z-index: 20;
+    display: flex; align-items: center; gap: 14px; background: color-mix(in srgb, var(--card) 90%, transparent); backdrop-filter: blur(12px);
+    border: 1px solid var(--line); border-radius: 18px; padding: 9px 10px 9px 12px; box-shadow: var(--shadow); }
+  .tray.complete { border-color: color-mix(in srgb, var(--gold) 60%, var(--line)); box-shadow: var(--shadow), 0 0 0 4px color-mix(in srgb, var(--gold) 14%, transparent); }
+  .tray .txt { font-size: 12.5px; line-height: 1.35; white-space: nowrap; }
+  .tray .txt b { font-size: 13.5px; }
+  .go { border: none; border-radius: 12px; padding: 9px 14px; font-weight: 800; background: linear-gradient(135deg, var(--gold), #ff9f43); color: #1a1205; white-space: nowrap; }
+  .go:disabled { opacity: .4; cursor: not-allowed; }
+  .ghostbtn { border: none; background: none; color: var(--mut); font-size: 12px; padding: 4px 6px; }
+  .ghostbtn:hover { color: var(--fg); }
 
-  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
-  th { font-size: 11.5px; color: var(--muted); font-weight: 650; }
-  td.num, th.num { text-align: right; font-family: var(--mono); }
+  /* ---------- leaderboard ---------- */
+  .lb-head { display: flex; justify-content: space-between; gap: 14px; flex-wrap: wrap; align-items: flex-start; }
+  .lb-head h2 { margin: 0; font-size: 18px; }
+  .lb-head p { margin: 4px 0 0; font-size: 12.5px; color: var(--mut); max-width: 760px; }
+  .tbl-wrap { overflow-x: auto; margin-top: 14px; }
+  table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+  th { text-align: left; font-size: 11.5px; color: var(--mut); font-weight: 650; padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: 11px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  th.num, td.num { text-align: right; }
+  .model-row.expandable { cursor: pointer; }
+  .model-row:hover td { background: color-mix(in srgb, var(--card2) 60%, transparent); }
+  .model-cell { display: flex; align-items: center; gap: 10px; }
+  .expand-btn { width: 20px; height: 20px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg2); font-size: 12px; line-height: 1; padding: 0; flex-shrink: 0; }
+  .expand-btn.expanded { background: var(--fg); color: var(--bg); }
+  .expand-spacer { width: 20px; height: 20px; display: inline-block; flex-shrink: 0; }
+  .effort-row td { background: var(--bg2); font-size: 12px; color: var(--mut); padding-top: 7px; padding-bottom: 7px; border-bottom: 1px dashed var(--line); }
+  .effort-row.effort-last td { border-bottom: 1px solid var(--line); }
+  .effort-cell { padding-left: 44px !important; }
+  .effort-branch { font-family: var(--mono); color: var(--dim); margin-right: 6px; }
+  .crown { color: var(--gold); font-weight: 800; }
+  .crown::before { content: "👑 "; font-size: 11px; }
+  .rate { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; }
+  .rate i { width: 54px; height: 6px; border-radius: 99px; background: var(--bg2); position: relative; overflow: hidden; display: inline-block; }
+  .rate i::after { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--w); background: var(--bad); border-radius: 99px; }
 
-  .orig-sub {
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-top: 2px;
-    font-weight: 400;
-    opacity: 0.85;
+  /* ---------- misc ---------- */
+  .toast { position: fixed; top: calc(18px + env(safe-area-inset-top, 0px)); left: 50%; transform: translate(-50%, -90px); background: var(--fg); color: var(--bg);
+    padding: 9px 16px; border-radius: 12px; font-weight: 700; font-size: 13px; transition: transform .3s; z-index: 60; box-shadow: var(--shadow); max-width: calc(100% - 32px); }
+  .toast.on { transform: translate(-50%, 0); }
+  .xp { position: fixed; pointer-events: none; font-weight: 900; color: var(--gold); z-index: 70; animation: xp .9s forwards; font-size: 14px; text-shadow: 0 2px 8px rgba(0,0,0,.4); }
+  @keyframes xp { to { transform: translateY(-46px); opacity: 0; } }
+  .welcome { text-align: center; padding: 70px 20px; }
+  .welcome em { font-style: normal; font-size: 46px; display: block; margin-bottom: 10px; }
+
+  @media (max-width: 1180px) {
+    .hero { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .hero > :nth-child(2) { grid-column: 1 / -1; grid-row: 1; }
+    .main { grid-template-columns: 1fr; }
+    .log { position: static; }
+    .log-list { max-height: 360px; }
+    .after { grid-template-columns: 1fr; }
   }
-  .orig-inline {
-    font-size: 11.5px;
-    color: var(--muted);
-    font-weight: 400;
-    opacity: 0.85;
+  @media (max-width: 680px) {
+    .wrap { padding: 12px 16px 24px; }
+    .hero { grid-template-columns: 1fr; }
+    .hero > :nth-child(2) { grid-row: auto; }
+    .card { min-height: 0; }
+    .deck { grid-template-columns: 1fr; gap: 10px; }
+    .kpis { grid-template-columns: repeat(2, 1fr); }
+    .quest-row { flex-direction: column; align-items: stretch; gap: 8px; }
+    .quest { grid-template-columns: 1fr; gap: 4px; }
+    .q::after { display: none; }
+    .live { align-self: flex-start; }
+    .choices { grid-template-columns: repeat(2, 1fr); }
+    .tiles { grid-template-columns: repeat(2, 1fr); }
+    .tray { width: auto; }
+    .tray .txt span { display: none; }
+    .logo-text span { display: none; }
+    .room-pick { order: 5; flex-basis: 100%; }
   }
-  .lang-seg {
-    display: inline-flex;
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    overflow: hidden;
-    background: var(--surface-2);
-  }
-  .lang-btn {
-    border: none;
-    background: transparent;
-    color: var(--muted);
-    padding: 4px 8px;
-    font-size: 11.5px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .lang-btn.active {
-    background: var(--primary-bg);
-    color: var(--primary);
-  }
-  .toast {
-    position: fixed;
-    top: 16px;
-    right: 18px;
-    background: var(--fg);
-    color: var(--bg);
-    padding: 7px 13px;
-    border-radius: 8px;
-    font-size: 12px;
-    font-weight: 600;
-    z-index: 100;
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
   }
 </style>
 </head>
 <body>
-<div class="shell">
-  <aside class="sidebar">
-    <div class="brand">
-      <div>
-        <div class="brand-title">Deliberation Room</div>
-        <div class="brand-sub">Commit-Reveal Blackboard</div>
+<div class="wrap">
+  <header class="top">
+    <div class="logo">
+      <div class="logo-mark">⚖</div>
+      <div class="logo-text"><b>审议竞技场</b><span>Deliberation Room</span></div>
+    </div>
+    <div class="room-pick" id="roomPick">
+      <button class="room-btn" id="roomBtn" aria-haspopup="listbox" aria-expanded="false">
+        <span class="mut" style="font-size:12px;">房间</span>
+        <b id="roomBtnTitle">加载中…</b>
+        <span class="mut mono" style="font-size:11.5px;" id="roomBtnMeta"></span>
+        <span class="mut">▾</span>
+      </button>
+      <div class="room-menu hidden" id="roomMenu" role="listbox"></div>
+    </div>
+    <div class="seg" id="viewSeg">
+      <button class="tab-btn on" data-view="board">🏟 竞技场</button>
+      <button class="tab-btn" data-view="stats">🏆 排行榜</button>
+    </div>
+    <div class="seg hidden" id="langSeg" title="旁路译文显示模式（不影响 Agent 原文讨论）">
+      <button data-lang="zh">中文</button>
+      <button data-lang="bilingual">双语</button>
+      <button data-lang="orig">原文</button>
+    </div>
+    <button class="chipbtn hidden" id="godBtn"></button>
+    <button class="chipbtn icon" id="themeBtn" title="切换深浅色" aria-label="切换深浅色">◐</button>
+  </header>
+
+  <!-- ===== Board / Arena ===== -->
+  <section id="boardView">
+    <div class="panel welcome" id="emptyState" style="margin-top:20px;">
+      <em>🏟</em>
+      <div style="font-size:16px;font-weight:700;">竞技场空无一人</div>
+      <div class="mut" style="margin-top:6px;font-size:13px;">等待 Orchestrator 调用 <code>room_create</code> 开启第一场审议。</div>
+    </div>
+
+    <div id="roomContent" class="hidden">
+      <div class="quest-row">
+        <div class="quest" id="quest"></div>
+        <span class="live" id="sseBadge"><span class="dot"></span><span id="sseText">连接中</span></span>
       </div>
-      <button class="btn btn-sm" id="themeBtn" title="切换深浅色">◐</button>
-    </div>
-    <div class="nav-tabs">
-      <button class="tab-btn active" data-view="board">📋 黑板</button>
-      <button class="tab-btn" data-view="stats">📊 模型统计</button>
-    </div>
-    <div class="room-list" id="roomList">
-      <div class="muted" style="padding:12px;">加载房间列表中...</div>
-    </div>
-  </aside>
 
-  <main class="main">
-    <!-- Board View -->
-    <div id="boardView" style="display:flex;flex-direction:column;gap:14px;">
-      <div class="card" id="emptyState">
-        <strong>尚无选中的审阅房间</strong>
-        <div class="muted" style="margin-top:4px;">请从左侧选择一个房间，或在 T3 Code 中调用 <code class="mono">room_create</code> 创建新房间。</div>
+      <div class="hero">
+        <div class="panel status-card" id="statusCard"></div>
+        <div class="panel" id="briefCard"></div>
+        <div class="panel" id="sideCard"></div>
       </div>
 
-      <div id="roomContent" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
-        <div class="card" id="roomHeader"></div>
-        <div class="seats" id="seatsStrip"></div>
-        <div class="card hidden" id="blindPanel"></div>
+      <div class="sect"><h2>🎮 参赛选手</h2><span class="hint" id="fightersHint"></span></div>
+      <div class="fighters" id="fighters"></div>
 
-        <div id="activeBoard" style="display:flex;flex-direction:column;gap:12px;">
-          <div class="filters">
-            <div class="row-wrap" id="trackFilterBar"></div>
-            <div class="row-wrap" id="consensusFilterBar"></div>
+      <div id="vault" class="hidden"></div>
+
+      <div id="arena">
+        <div class="sect"><h2>🃏 议题卡组</h2><span class="hint">点卡片看证据与交锋 · <span class="mono">← →</span> 翻牌 · <span class="mono">1-4</span> 出牌</span></div>
+        <div class="main">
+          <div style="min-width:0;">
+            <div class="filters" id="filters"></div>
+            <div class="deck" id="deck"></div>
+            <button class="more hidden" id="moreBtn"></button>
           </div>
-          <div class="claims" id="claimsList"></div>
-          <div class="grid-2" id="bottomPanels"></div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Stats View -->
-    <div id="statsView" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
-      <div class="card">
-        <div class="row-between">
-          <div>
-            <strong style="font-size:15px;">跨房间模型实证质量统计</strong>
-            <div class="muted" style="font-size:12px;margin-top:2px;">
-              严格口径：仅以<strong>经过至少 1 位同行实质核验</strong>的 Claim 为分母；仅通过 <code class="mono">REFINE</code> 降级不计入否决。
+          <aside class="log">
+            <div class="panel">
+              <h3>⚔️ 战斗日志</h3>
+              <div class="log-list" id="log"></div>
             </div>
-          </div>
-          <button class="btn btn-sm" id="refreshStatsBtn">↻ 刷新</button>
+          </aside>
         </div>
-        <div class="stat-grid" id="statsHeadline" style="margin-top:12px;"></div>
+
+        <div id="aftermath" class="hidden">
+          <div class="sect"><h2>📈 战后结算</h2><span class="hint">实心 = Peer-Only（禁自投）· 浅色 = 全席位</span></div>
+          <div class="after">
+            <div class="panel" id="bordaPanel"></div>
+            <div class="panel" id="telemetryPanel"></div>
+          </div>
+        </div>
       </div>
-      <div class="card" style="overflow-x:auto;">
+
+      <div class="tray hidden" id="tray"></div>
+    </div>
+  </section>
+
+  <!-- ===== Leaderboard ===== -->
+  <section id="statsView" class="hidden" style="margin-top:20px;">
+    <div class="panel">
+      <div class="lb-head">
+        <div>
+          <h2>🏆 模型排行榜</h2>
+          <p>严格口径：仅以<b>经过至少 1 位同行实质核验</b>的 Claim 为分母；仅通过 <code>REFINE</code> 降级不计入否决。同模型 ID 自动整合，点 <code>+</code> 展开不同思考强度。👑 = 该列最佳。</p>
+        </div>
+        <div class="btn-row">
+          <button class="btn hidden" id="toggleAllStatsBtn">＋ 全部展开</button>
+          <button class="btn" id="refreshStatsBtn">↻ 刷新</button>
+        </div>
+      </div>
+      <div class="kpis" id="statsHeadline"></div>
+      <div class="tbl-wrap">
         <table>
           <thead>
             <tr>
-              <th>模型 / 参与者</th>
+              <th>选手 / 模型</th>
               <th class="num">参房</th>
               <th class="num">已复核</th>
               <th class="num">事实撤回</th>
               <th class="num">否决率</th>
               <th class="num">仅调级</th>
               <th class="num">盲审命中</th>
-              <th class="num">Live实证</th>
+              <th class="num">Live 实证</th>
               <th class="num">挑战命中</th>
               <th class="num">过度防御点名</th>
               <th class="num">放行漏报</th>
@@ -529,49 +568,69 @@ UI_HTML = r"""<!doctype html>
         </table>
       </div>
     </div>
-  </main>
+  </section>
 </div>
 
-<div class="sticky-bar hidden" id="pickerSummaryBar">
-  <div id="pickerSummaryText" style="font-size:12.5px;"></div>
-  <div class="row-wrap">
-    <button class="btn btn-sm" id="clearPicksBtn">清空勾选</button>
-    <button class="btn btn-sm btn-primary" id="copyPicksBtn">📋 复制拍板指令回 T3</button>
-  </div>
-</div>
-
-<div class="toast hidden" id="toast"></div>
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-hidden="true"></aside>
+<div class="toast" id="toast"></div>
 
 <script>
 const _godModeParam = new URLSearchParams(window.location.search).get("god_mode");
+
+function lsGet(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch (e) { return d; } }
+function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
 const STATE = {
   view: "board",
   rooms: [],
   currentRoomId: null,
   snapshot: null,
   godMode: _godModeParam == null ? true : ["1", "true", "yes"].includes(_godModeParam.trim().toLowerCase()),
-  langMode: localStorage.getItem("delib_lang_mode") || "zh",
-  trackFilter: "all",
-  consensusFilter: "all",
-  expanded: new Set(),
+  langMode: lsGet("delib_lang_mode", "zh"),
+  filter: "all",
+  track: "all",
+  showArchive: false,
+  bordaAll: false,
+  topicOpen: false,
+  summaryOpen: new Set(),
+  openId: null,
+  lastList: [],
+  seenClaims: null,
+  prevStatus: {},
+  seenFeedSeq: null,
+  completeToasted: false,
+  statsData: null,
+  statsExpanded: new Set(),
   sse: null,
 };
 
-function esc(v) {
-  return String(v ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
+/* ---------------- constants ---------------- */
+const STANCE = { neutral: "⚖ 中立裁判", red_team: "🗡 红队", skeptic: "🛡 质疑者", advocate: "📣 辩护人" };
+const STATUS = { verified: "已核实", tradeoff: "权衡", contested: "争议中", retracted: "已撤回", merged: "已合并", open: "待质询" };
+const ACT = { VERIFY: "核实", CHALLENGE: "挑战", REFINE: "调级", MARK_TRADEOFF: "权衡", MERGE_INTO: "合并", CONCEDE: "认错", ADD: "补充" };
+const REASON = { factual_error: "事实错误", over_engineering: "过度设计", out_of_scope: "超出范围" };
+const TRACK = { correctness: "🎯 正确性", architecture: "🏛 架构", quick_win: "⚡ 速赢" };
+const SIGN = {
+  GO: { icon: "✓", en: "GO", zh: "放行", c: "var(--ok)" },
+  CONDITIONAL_GO: { icon: "!", en: "CONDITIONAL GO", zh: "有条件放行", c: "var(--warn)" },
+  NO_GO: { icon: "✕", en: "NO GO", zh: "驳回", c: "var(--bad)" },
+};
+const DEC = { adopt: ["✓", "采纳"], modify: ["✎", "改法采纳"], defer: ["⏸", "暂缓"], reject: ["✕", "否决"] };
+const DEC_KEYS = ["adopt", "modify", "defer", "reject"];
+const SEV_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 };
+const CONS_RANK = { unanimous: 0, majority: 1, minority: 2 };
 
+/* ---------------- helpers ---------------- */
+function esc(v) {
+  return String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
 function pickText(orig, tr) {
   const o = String(orig ?? "");
   const t = typeof tr === "string" ? tr.trim() : "";
   if (STATE.langMode !== "orig" && t) return t;
   return o;
 }
-
 function renderText(orig, tr, inline = false) {
   const o = String(orig ?? "");
   const t = typeof tr === "string" ? tr.trim() : "";
@@ -580,128 +639,164 @@ function renderText(orig, tr, inline = false) {
   if (inline) return `${esc(t)} <span class="orig-inline">(${esc(o)})</span>`;
   return `${esc(t)}<div class="orig-sub">${esc(o)}</div>`;
 }
-
-function translationStatusPill(s) {
-  if (!s.translation_lang || !s.translation_status) return "";
-  const st = s.translation_status;
-  const totalNeed = (st.translated_count || 0) + (st.pending_count || 0);
-  if (totalNeed === 0) {
-    return `<span class="pill">译 ${esc(s.translation_lang)} · 原文已为中文</span>`;
-  }
-  const models = (st.translator_models || []).join(", ");
-  const who = models ? ` · ${models}` : "";
-  if (st.pending_count > 0) {
-    return `<span class="pill t-info">译 ${esc(s.translation_lang)} ${st.translated_count}/${totalNeed} 待译${esc(who)}</span>`;
-  }
-  return `<span class="pill t-success">译 ${esc(s.translation_lang)} ${st.translated_count}/${totalNeed}${esc(who)}</span>`;
-}
-
+let toastTimer = null;
 function toast(msg) {
   const el = document.getElementById("toast");
   el.textContent = msg;
-  el.classList.remove("hidden");
-  setTimeout(() => el.classList.add("hidden"), 2200);
+  el.classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("on"), 2200);
+}
+function xp(ev, txt) {
+  if (!ev || ev.clientX == null) return;
+  const s = document.createElement("div");
+  s.className = "xp";
+  s.textContent = txt;
+  s.style.left = (ev.clientX - 20) + "px";
+  s.style.top = (ev.clientY - 24) + "px";
+  document.body.appendChild(s);
+  setTimeout(() => s.remove(), 900);
+}
+async function copyText(text, label) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (e2) {}
+    ta.remove();
+  }
+  toast(`📋 已复制${label}`);
+}
+function seatLetter(seat) { const m = /Seat-([A-Z]+)/.exec(seat || ""); return m ? m[1] : "?"; }
+function seatOf(label) { const m = /(Seat-[A-Z]+)/.exec(label || ""); return m ? m[1] : null; }
+function seatColor(seat) {
+  const l = seatLetter(seat);
+  if (l === "?") return "var(--dim)";
+  return `var(--s${(l.charCodeAt(0) - 65) % 6})`;
+}
+function ava(seat, size) {
+  return `<span class="ava ${size || ""}" style="--c:${seatColor(seat)}" title="${esc(seat || "")}">${esc(seatLetter(seat))}</span>`;
+}
+function effortBadge(effort) {
+  const key = String(effort || "").trim().toLowerCase();
+  if (!key || key === "default") return "";
+  let cls = "";
+  if (key === "max") cls = "max";
+  else if (key === "xhigh") cls = "xhigh";
+  else if (key === "high" || key === "thinking") cls = "high";
+  else if (key === "medium") cls = "medium";
+  return `<span class="eff ${cls}" title="思考强度">${esc(key)}</span>`;
+}
+function effortLabel(effort) {
+  const key = String(effort || "").trim().toLowerCase();
+  if (!key || key === "default") return "默认";
+  return key;
+}
+function ring(pct, color, size, label) {
+  const r = size / 2 - 5, C = 2 * Math.PI * r, p = Math.max(0, Math.min(1, pct));
+  return `<svg class="ring-svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">
+    <circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="var(--line)" stroke-width="5"/>
+    <circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="${color}" stroke-width="5" stroke-linecap="round"
+      stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - p)}" transform="rotate(-90 ${size / 2} ${size / 2})" style="transition:stroke-dashoffset .5s"/>
+    ${label != null ? `<text x="50%" y="50%" dy=".35em" text-anchor="middle" font-size="${Math.round(size / 4)}" font-weight="800" fill="currentColor">${label}</text>` : ""}
+  </svg>`;
+}
+function tierTag(tier) {
+  if (tier === "live_repro") return `<span class="tier t-live_repro">🔬 LIVE</span>`;
+  if (tier === "mock_test") return `<span class="tier t-mock_test">🧪 MOCK</span>`;
+  return `<span class="tier t-static">📄 STATIC</span>`;
+}
+function tierIcon(tier) { return tier === "live_repro" ? "🔬" : (tier === "mock_test" ? "🧪" : "📄"); }
+function sevColor(sev) { return sev === "P0" ? "var(--p0)" : (sev === "P1" ? "var(--p1)" : "var(--p2)"); }
+function claimTitle(c) { return pickText(c.title, c.translation && c.translation.title); }
+function isActive(c) { return c.status !== "merged" && c.status !== "retracted"; }
+function statusKey(c) { return c.stalemate ? "stalemate" : c.status; }
+function statusLabel(c) {
+  if (c.stalemate) return "熔断";
+  if (c.status === "merged" && c.merged_into_claim_id) return `并入 ${c.merged_into_claim_id}`;
+  return STATUS[c.status] || c.status;
 }
 
+/* ---------------- picks (human sign-off) ---------------- */
+function picksKey(roomId) { return `delib_picks_${roomId}`; }
+function loadPicks(roomId) {
+  try { return JSON.parse(lsGet(picksKey(roomId), "{}") || "{}"); } catch (e) { return {}; }
+}
+function savePicks(roomId, picks) { lsSet(picksKey(roomId), JSON.stringify(picks)); }
+
+/* ---------------- theme ---------------- */
 function initTheme() {
-  const saved = localStorage.getItem("delib_theme");
+  const saved = lsGet("delib_theme", null);
   const prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
   document.documentElement.dataset.theme = saved || (prefersLight ? "light" : "dark");
 }
 document.getElementById("themeBtn").onclick = () => {
   const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
   document.documentElement.dataset.theme = next;
-  localStorage.setItem("delib_theme", next);
+  lsSet("delib_theme", next);
 };
 
-function picksKey(roomId) { return `delib_picks_${roomId}`; }
-function loadPicks(roomId) {
-  try { return JSON.parse(localStorage.getItem(picksKey(roomId)) || "{}"); }
-  catch { return {}; }
+/* ---------------- rooms ---------------- */
+function phaseIcon(r) {
+  if (r.phase === "finalized") return r.signoff_status === "GO" ? "✅" : (r.signoff_status === "NO_GO" ? "⛔" : "⚠️");
+  return r.phase === "blind" ? "🔒" : "⚔️";
 }
-function savePicks(roomId, picks) {
-  localStorage.setItem(picksKey(roomId), JSON.stringify(picks));
+function roomStatusText(r) {
+  if (r.phase === "finalized") return r.signoff_status || "已定案";
+  if (r.phase === "blind") return `封缄 ${r.blind_committed}/${r.participants_total}`;
+  return `质询 ${r.cross_exam_done}/${r.participants_total}`;
 }
-
-async function copyText(text, label) {
-  try {
-    await navigator.clipboard.writeText(text);
-    toast(`已复制${label}`);
-  } catch {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand("copy");
-    ta.remove();
-    toast(`已复制${label}`);
-  }
-}
-
-function phaseLabel(p) {
-  if (p === "blind") return "Blind 封缄";
-  if (p === "cross_exam") return "Cross-Exam 质询";
-  return "Finalized 定案";
-}
-
-function tierBadge(tier) {
-  if (tier === "live_repro") return `<span class="tag t-success">LIVE REPRO</span>`;
-  if (tier === "mock_test") return `<span class="tag t-info">MOCK TEST</span>`;
-  return `<span class="tag">STATIC</span>`;
-}
-
-function consensusBadge(c) {
-  if (c.status === "retracted" || c.status === "merged") return "";
-  if (c.consensus_tier === "unanimous") return `<span class="tag t-success">全票 ${esc(c.consensus_ratio)}</span>`;
-  if (c.consensus_tier === "majority") return `<span class="tag t-primary">多数 ${esc(c.consensus_ratio)}</span>`;
-  return `<span class="tag">少数 ${esc(c.consensus_ratio)}</span>`;
-}
-
-function statusBadge(c) {
-  if (c.status === "verified") return `<span class="tag t-success">verified</span>`;
-  if (c.status === "contested") return `<span class="tag t-danger">contested</span>`;
-  if (c.status === "tradeoff") return `<span class="tag t-purple">tradeoff</span>`;
-  if (c.status === "retracted") return `<span class="tag">retracted</span>`;
-  if (c.status === "merged") return `<span class="tag">merged→${esc(c.merged_into_claim_id)}</span>`;
-  return `<span class="tag">open</span>`;
-}
-
-function signoffBadge(status) {
-  if (!status) return "";
-  const cls = status === "NO_GO" ? "t-danger" : (status === "CONDITIONAL_GO" ? "t-warn" : "t-success");
-  return `<span class="pill ${cls}">${esc(status)}</span>`;
-}
-
 async function fetchRooms() {
-  const res = await fetch("/api/rooms");
-  STATE.rooms = await res.json();
-  renderRoomList();
+  try {
+    const res = await fetch("/api/rooms");
+    STATE.rooms = await res.json();
+  } catch (e) { STATE.rooms = []; }
+  renderRoomMenu();
   const pathMatch = window.location.pathname.match(/^\/rooms\/([^/]+)$/);
   const target = pathMatch ? decodeURIComponent(pathMatch[1]) : (STATE.currentRoomId || (STATE.rooms[0] && STATE.rooms[0].room_id));
-  if (target && target !== STATE.currentRoomId) {
-    selectRoom(target, false);
-  }
-}
-
-function renderRoomList() {
-  const el = document.getElementById("roomList");
-  if (!STATE.rooms.length) {
-    el.innerHTML = `<div class="muted" style="padding:12px;">暂无讨论房间</div>`;
+  if (!target) {
+    document.getElementById("emptyState").classList.remove("hidden");
+    document.getElementById("roomBtnTitle").textContent = "暂无房间";
     return;
   }
-  el.innerHTML = STATE.rooms.map(r => `
-    <button class="room-item ${r.room_id === STATE.currentRoomId ? "active" : ""}" data-rid="${esc(r.room_id)}">
-      <div class="room-item-title">${esc(r.title)}</div>
-      <div class="room-item-meta">
-        <span class="mono">${esc(r.room_id)} · ${esc(r.mode)}</span>
-        <span>${r.signoff_status ? esc(r.signoff_status) : `${r.blind_committed}/${r.participants_total}`}</span>
-      </div>
-    </button>
-  `).join("");
-  el.querySelectorAll(".room-item").forEach(btn => {
-    btn.onclick = () => selectRoom(btn.dataset.rid, true);
+  if (target !== STATE.currentRoomId) selectRoom(target, false);
+}
+function renderRoomMenu() {
+  const menu = document.getElementById("roomMenu");
+  const cur = STATE.rooms.find(r => r.room_id === STATE.currentRoomId);
+  if (cur) {
+    document.getElementById("roomBtnTitle").textContent = (STATE.snapshot && STATE.snapshot.room_id === cur.room_id)
+      ? pickText(STATE.snapshot.title, STATE.snapshot.room_translation && STATE.snapshot.room_translation.title)
+      : cur.title;
+    document.getElementById("roomBtnMeta").textContent = `${phaseIcon(cur)} ${cur.room_id}`;
+  }
+  if (!STATE.rooms.length) {
+    menu.innerHTML = `<div class="mut" style="padding:12px;">暂无讨论房间</div>`;
+    return;
+  }
+  menu.innerHTML = STATE.rooms.map(r => `
+    <button class="room-opt ${r.room_id === STATE.currentRoomId ? "on" : ""}" data-rid="${esc(r.room_id)}" role="option">
+      <span class="ro-icon">${phaseIcon(r)}</span>
+      <span class="ro-main"><b>${esc(r.title)}</b><span>${esc(r.room_id)} · ${esc(r.mode)} · ${r.claim_count} 议题</span></span>
+      <span class="pill">${esc(roomStatusText(r))}</span>
+    </button>`).join("");
+  menu.querySelectorAll(".room-opt").forEach(b => {
+    b.onclick = () => { toggleRoomMenu(false); selectRoom(b.dataset.rid, true); };
   });
 }
+function toggleRoomMenu(force) {
+  const menu = document.getElementById("roomMenu");
+  const open = force != null ? force : menu.classList.contains("hidden");
+  menu.classList.toggle("hidden", !open);
+  document.getElementById("roomBtn").setAttribute("aria-expanded", String(open));
+}
+document.getElementById("roomBtn").onclick = (e) => { e.stopPropagation(); toggleRoomMenu(); };
+document.addEventListener("click", (e) => {
+  if (!document.getElementById("roomPick").contains(e.target)) toggleRoomMenu(false);
+});
 
 function connectStream() {
   if (STATE.sse) { STATE.sse.close(); STATE.sse = null; }
@@ -710,30 +805,38 @@ function connectStream() {
   const es = new EventSource(url);
   es.addEventListener("snapshot", e => {
     STATE.snapshot = JSON.parse(e.data);
-    // Auto-expand P0 or contested claims on first load
-    if (STATE.expanded.size === 0 && STATE.snapshot.claims) {
-      STATE.snapshot.claims.forEach(c => {
-        if ((c.severity === "P0" || c.status === "contested") && c.status !== "merged") {
-          STATE.expanded.add(c.claim_id);
-        }
-      });
-    }
     renderSnapshot();
-    fetch("/api/rooms").then(r => r.json()).then(list => { STATE.rooms = list; renderRoomList(); }).catch(() => {});
+    fetch("/api/rooms").then(r => r.json()).then(list => { STATE.rooms = list; renderRoomMenu(); }).catch(() => {});
   });
   es.onerror = () => {
-    const badge = document.getElementById("sseBadge");
-    if (badge) badge.textContent = "SSE 重连中...";
+    const b = document.getElementById("sseBadge");
+    b.className = "live err";
+    document.getElementById("sseText").textContent = "重连中…";
   };
   STATE.sse = es;
 }
-
 function selectRoom(roomId, pushUrl) {
   STATE.currentRoomId = roomId;
-  STATE.expanded = new Set();
+  STATE.snapshot = null;
+  STATE.openId = null;
+  STATE.seenClaims = null;
+  STATE.prevStatus = {};
+  STATE.seenFeedSeq = null;
+  STATE.showArchive = false;
+  STATE.topicOpen = false;
+  STATE.completeToasted = false;
+  STATE.summaryOpen = new Set();
+  closeDrawer();
   if (pushUrl) history.replaceState(null, "", `/rooms/${encodeURIComponent(roomId)}`);
-  renderRoomList();
+  renderRoomMenu();
   connectStream();
+}
+
+/* ---------------- main render ---------------- */
+function seatMap(s) { return Object.fromEntries((s.seats || []).map(x => [x.seat, x])); }
+function seatName(s, seat) {
+  const x = seatMap(s)[seat];
+  return x && x.participant_id ? x.participant_id : seat;
 }
 
 function renderSnapshot() {
@@ -742,363 +845,450 @@ function renderSnapshot() {
   document.getElementById("emptyState").classList.add("hidden");
   document.getElementById("roomContent").classList.remove("hidden");
 
-  const gateHtml = s.verdict ? signoffBadge(s.verdict.signoff_status) : "";
-  const liveCls = s.phase === "finalized" ? "" : "t-live";
-  const rt = s.room_translation || null;
-  const scopeBits = [];
-  if (s.threat_model) {
-    scopeBits.push(`<div><strong>威胁模型：</strong>${renderText(s.threat_model, rt && rt.threat_model)}</div>`);
-  }
-  if (s.non_goals && s.non_goals.length) {
-    const ngTr = rt && Array.isArray(rt.non_goals) ? rt.non_goals : null;
-    const ngHtml = s.non_goals.map((g, i) => renderText(g, ngTr && ngTr[i], true)).join(" · ");
-    scopeBits.push(`<div><strong>Non-Goals：</strong>${ngHtml}</div>`);
-  }
-  const scopeHtml = scopeBits.length ? `<div class="scope-box">${scopeBits.join("")}<div class="muted">拉锯熔断阈值：单条 Claim 争议达 ${s.max_claim_rounds} 轮自动升级人工裁决</div></div>` : "";
-  const trPillHtml = translationStatusPill(s);
-  const langToggleHtml = s.translation_lang ? `
-    <div class="lang-seg" title="旁路译文显示模式（不影响 Agent 原文讨论）">
-      <button class="lang-btn ${STATE.langMode === "zh" ? "active" : ""}" data-lang="zh">中文</button>
-      <button class="lang-btn ${STATE.langMode === "bilingual" ? "active" : ""}" data-lang="bilingual">双语</button>
-      <button class="lang-btn ${STATE.langMode === "orig" ? "active" : ""}" data-lang="orig">原文</button>
-    </div>
-  ` : "";
-  const hasZhAdr = Boolean(s.verdict && s.verdict.markdown_report_translated);
-  const adrBtnsHtml = s.verdict ? (
-    hasZhAdr
-      ? `<button class="btn btn-sm btn-primary" id="copyZhAdrBtn">📋 复制中文 ADR</button><button class="btn btn-sm" id="copyAdrBtn">📋 原文 ADR</button>`
-      : `<button class="btn btn-sm btn-primary" id="copyAdrBtn">📋 复制 Markdown ADR</button>`
-  ) : "";
+  const firstLoad = STATE.seenClaims === null;
+  if (firstLoad) STATE.seenClaims = new Set(s.claims.map(c => c.claim_id));
 
-  const godLockedFinal = s.phase === "finalized";
-  const godLabel = godLockedFinal
-    ? "已定案揭晓"
-    : (s.god_mode
-      ? "已开启（真名）"
-      : (!s.identities_revealed
-        ? "已关闭（匿名 Seat-A/B/C）"
-        : (!s.claims_visible ? "已关闭（盲审封缄）" : "已关闭")));
+  renderControls(s);
+  renderQuest(s);
+  renderStatusCard(s);
+  renderBriefCard(s);
+  renderSideCard(s);
+  renderFighters(s);
 
-  document.getElementById("roomHeader").innerHTML = `
-    <div class="row-between">
-      <div class="row-wrap">
-        <strong style="font-size:16px;">${renderText(s.title, rt && rt.title, true)}</strong>
-        <span class="pill mono">${esc(s.room_id)}</span>
-        <span class="pill t-primary">${esc(s.mode)}</span>
-        <span class="pill ${liveCls}" id="sseBadge"><span class="dot"></span>${phaseLabel(s.phase)} · seq #${s.seq}</span>
-        ${trPillHtml}
-        ${gateHtml}
-      </div>
-      <div class="row-wrap">
-        ${langToggleHtml}
-        <button class="btn btn-sm ${STATE.godMode || godLockedFinal ? "active" : ""}" id="godBtn" ${godLockedFinal ? 'disabled title="房间已定案，真名已公开"' : 'title="仅影响当前人类只读看板，不影响 Agent 侧盲审封缄与匿名"'}>
-          👁 上帝视角：${godLabel}
-        </button>
-        ${adrBtnsHtml}
-      </div>
-    </div>
-    <div class="muted" style="margin-top:8px;font-size:12.5px;white-space:pre-wrap;">${renderText(s.topic, rt && rt.topic)}</div>
-    ${scopeHtml}
-  `;
-  document.querySelectorAll(".lang-btn").forEach(btn => {
-    btn.onclick = () => {
-      STATE.langMode = btn.dataset.lang;
-      localStorage.setItem("delib_lang_mode", STATE.langMode);
-      renderSnapshot();
-    };
-  });
-  document.getElementById("godBtn").onclick = () => {
-    if (s.phase === "finalized") return;
-    STATE.godMode = !STATE.godMode;
-    connectStream();
-  };
-  const adrBtn = document.getElementById("copyAdrBtn");
-  if (adrBtn && s.verdict) {
-    adrBtn.onclick = () => copyText(s.verdict.markdown_report, "完整原文 Markdown ADR");
-  }
-  const zhAdrBtn = document.getElementById("copyZhAdrBtn");
-  if (zhAdrBtn && s.verdict && s.verdict.markdown_report_translated) {
-    zhAdrBtn.onclick = () => copyText(s.verdict.markdown_report_translated, "中文 Markdown ADR");
-  }
-
-  // Seats
-  const seatColors = ["var(--primary)", "var(--info)", "var(--purple)", "var(--warn)", "var(--success)"];
-  document.getElementById("seatsStrip").innerHTML = s.seats.map((seat, idx) => {
-    const color = seatColors[idx % seatColors.length];
-    const who = seat.model ? `${seat.seat} · ${seat.model}` : (seat.participant_id ? `${seat.seat} · ${seat.participant_id}` : seat.seat);
-    const sub = seat.stance ? `${seat.stance}${seat.role ? " · " + seat.role : ""}` : (seat.role || "匿名席位");
-    const scores = seat.blind_score != null
-      ? (seat.cross_exam_score != null ? `${seat.blind_score.toFixed(1)} → ${seat.cross_exam_score.toFixed(1)}` : `盲审 ${seat.blind_score.toFixed(1)}`)
-      : (seat.blind_committed ? "已提交" : "调研中...");
-    return `
-      <div class="seat-card">
-        <div class="row-between">
-          <span class="row-wrap" style="font-weight:650;"><span class="dot" style="background:${color}"></span>${esc(who)}</span>
-          <span class="mono" style="font-size:12px;font-weight:650;">${esc(scores)}</span>
-        </div>
-        <div class="row-between muted" style="font-size:11.5px;">
-          <span>${esc(sub)}</span>
-          <span>${seat.certified_clean ? "✅ Clean" : `${seat.claim_count} claims · ${seat.action_count} acts`}</span>
-        </div>
-      </div>
-    `;
-  }).join("");
-
-  // Blind locked / god-mode live-peek banner
-  const blindEl = document.getElementById("blindPanel");
-  const activeEl = document.getElementById("activeBoard");
-  if (s.phase === "blind") {
-    blindEl.classList.remove("hidden");
-    const pct = s.progress.participants_total ? Math.round((s.progress.blind_committed / s.progress.participants_total) * 100) : 0;
-    if (!s.claims_visible) {
-      activeEl.classList.add("hidden");
-      blindEl.innerHTML = `
-        <div class="row-between">
-          <strong>🔒 盲审封缄中（Commit-Reveal Active）</strong>
-          <span class="mono">${s.progress.blind_committed} / ${s.progress.participants_total} 已提交 (${pct}%)</span>
-        </div>
-        <div class="bar-track" style="height:8px;margin:10px 0;"><div class="bar-peer" style="width:${pct}%"></div></div>
-        <div class="muted" style="font-size:12.5px;">所有 Agent 调 <code class="mono">room_board</code> 均硬返回 <code class="mono">LOCKED</code>。人类可等待全员自动解锁，或点击右上角「上帝视角」只读旁观已提交进度。</div>
-      `;
-      renderPickerSummary();
-      return;
-    }
-    blindEl.innerHTML = `
-      <div class="row-between">
-        <strong>👁 盲审封缄中 · 上帝视角实时旁观（Commit-Reveal Active）</strong>
-        <span class="mono">${s.progress.blind_committed} / ${s.progress.participants_total} 已提交 (${pct}%)</span>
-      </div>
-      <div class="bar-track" style="height:8px;margin:10px 0;"><div class="bar-peer" style="width:${pct}%"></div></div>
-      <div class="muted" style="font-size:12.5px;">所有 Agent 调 <code class="mono">room_board</code> 仍硬返回 <code class="mono">LOCKED</code>（严格防泄漏）。当前为人类只读上帝视角，已提交席位与 Claim 将实时显示在下方；可点击右上角切换回匿名封缄视角。</div>
-    `;
+  const sealed = s.phase === "blind" && !s.claims_visible;
+  document.getElementById("vault").classList.toggle("hidden", !sealed);
+  document.getElementById("arena").classList.toggle("hidden", sealed);
+  if (sealed) {
+    renderVault(s);
   } else {
-    blindEl.classList.add("hidden");
+    renderDeck(s);
+    renderLog(s);
+    renderAftermath(s);
+  }
+  renderTray(s);
+  renderRoomMenu();
+  if (STATE.openId) {
+    const focused = document.activeElement;
+    if (!(focused && focused.classList && focused.classList.contains("note-in"))) renderDrawer();
   }
 
-  activeEl.classList.remove("hidden");
-  renderFilters(s);
-  renderClaims(s);
-  renderBottomPanels(s);
-  renderPickerSummary();
+  s.claims.forEach(c => { STATE.seenClaims.add(c.claim_id); STATE.prevStatus[c.claim_id] = statusKey(c); });
+  STATE.seenFeedSeq = Math.max(STATE.seenFeedSeq || 0, ...(s.recent_feed || []).map(f => f.seq), 0);
 }
 
-function renderFilters(s) {
-  const active = s.claims.filter(c => c.status !== "merged");
-  const tracks = [
-    ["all", `全部 (${active.length})`],
-    ["correctness", `Correctness (${active.filter(c => c.track === "correctness").length})`],
-    ["architecture", `Architecture (${active.filter(c => c.track === "architecture").length})`],
-    ["quick_win", `Quick Wins (${active.filter(c => c.track === "quick_win").length})`],
-  ];
-  document.getElementById("trackFilterBar").innerHTML = tracks.map(([k, lbl]) =>
-    `<button class="f-btn ${STATE.trackFilter === k ? "active" : ""}" data-track="${k}">${lbl}</button>`
-  ).join("");
-  document.querySelectorAll("#trackFilterBar .f-btn").forEach(b => {
-    b.onclick = () => { STATE.trackFilter = b.dataset.track; renderSnapshot(); };
-  });
+function renderControls(s) {
+  const badge = document.getElementById("sseBadge");
+  badge.className = s.phase === "finalized" ? "live" : "live on";
+  document.getElementById("sseText").textContent = `${s.phase === "finalized" ? "已定案" : "LIVE"} · seq #${s.seq}`;
 
-  const cons = [
-    ["all", "全部共识度"],
-    ["unanimous", `全票共识 (${active.filter(c => c.consensus_tier === "unanimous").length})`],
-    ["majority_plus", `≥多数 (${active.filter(c => c.consensus_tier === "unanimous" || c.consensus_tier === "majority").length})`],
-    ["minority", `独有少数派 (${active.filter(c => c.peer_review_count === 0 && c.status !== "retracted").length})`],
-    ["contested", `争议/熔断 (${active.filter(c => c.status === "contested" || c.stalemate).length})`],
-    ["live_repro", `仅 Live 实证 (${active.filter(c => c.highest_verification_tier === "live_repro").length})`],
-  ];
-  document.getElementById("consensusFilterBar").innerHTML = cons.map(([k, lbl]) =>
-    `<button class="f-btn ${STATE.consensusFilter === k ? "active" : ""}" data-cons="${k}">${lbl}</button>`
-  ).join("");
-  document.querySelectorAll("#consensusFilterBar .f-btn").forEach(b => {
-    b.onclick = () => { STATE.consensusFilter = b.dataset.cons; renderSnapshot(); };
-  });
+  const langSeg = document.getElementById("langSeg");
+  langSeg.classList.toggle("hidden", !s.translation_lang);
+  langSeg.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.lang === STATE.langMode));
+
+  const god = document.getElementById("godBtn");
+  god.classList.remove("hidden");
+  const finalized = s.phase === "finalized";
+  god.disabled = finalized;
+  god.classList.toggle("on", STATE.godMode || finalized);
+  god.textContent = finalized ? "👁 真名已揭晓" : (STATE.godMode ? "👁 上帝视角" : "🙈 匿名视角");
+  god.title = finalized ? "房间已定案，真名已公开" : "仅影响当前人类只读看板，不影响 Agent 侧盲审封缄与匿名";
 }
-
-function renderClaims(s) {
-  const picks = loadPicks(s.room_id);
-  const filtered = s.claims.filter(c => {
-    if (c.status === "merged" && STATE.trackFilter !== "all") return false;
-    if (STATE.trackFilter !== "all" && c.track !== STATE.trackFilter) return false;
-    if (STATE.consensusFilter === "unanimous" && c.consensus_tier !== "unanimous") return false;
-    if (STATE.consensusFilter === "majority_plus" && !["unanimous", "majority"].includes(c.consensus_tier)) return false;
-    if (STATE.consensusFilter === "minority" && !(c.peer_review_count === 0 && c.status !== "retracted" && c.status !== "merged")) return false;
-    if (STATE.consensusFilter === "contested" && !(c.status === "contested" || c.stalemate)) return false;
-    if (STATE.consensusFilter === "live_repro" && c.highest_verification_tier !== "live_repro") return false;
-    return true;
-  });
-
-  const el = document.getElementById("claimsList");
-  if (!filtered.length) {
-    const emptyMsg = s.claims.length === 0 && s.phase === "blind"
-      ? "盲审调研进行中，暂未收到席位提交的 Claim（提交后将实时推送至此）。"
-      : "当前筛选条件下无匹配 Claim。";
-    el.innerHTML = `<div class="card muted">${emptyMsg}</div>`;
-    return;
-  }
-
-  el.innerHTML = filtered.map(c => {
-    const isExp = STATE.expanded.has(c.claim_id);
-    const sevCls = c.severity === "P0" ? "t-danger" : (c.severity === "P1" ? "t-warn" : "t-info");
-    const trkCls = c.track === "quick_win" ? "t-info" : "";
-    const sevText = c.severity === c.original_severity ? c.severity : `${c.original_severity}→${c.severity}`;
-    const convHtml = c.independent_blind_convergers > 1
-      ? `<span class="tag t-primary">⚡ ${c.independent_blind_convergers}x 盲审命中 (${esc(c.merged_from_claims.join(","))})</span>`
-      : "";
-    const staleHtml = c.stalemate ? `<span class="tag t-danger">🛑 STALEMATE 熔断</span>` : "";
-    const tr = c.translation || null;
-    const trGrounding = tr && Array.isArray(tr.grounding_details) ? tr.grounding_details : null;
-    const trOptions = tr && Array.isArray(tr.options) ? tr.options : null;
-    const pick = picks[c.claim_id] || {};
-    const dimmed = c.status === "retracted" || c.status === "merged";
-
-    const bodyHtml = isExp ? `
-      <div class="claim-body">
-        <div class="muted" style="white-space:pre-wrap;">${renderText(c.statement, tr && tr.statement)}</div>
-        <div style="display:flex;flex-direction:column;gap:5px;">
-          ${c.grounding.map((g, gi) => `
-            <div class="g-item">
-              <span class="mono" style="color:var(--primary);font-weight:700;font-size:10.5px;">${esc(g.type)}</span>
-              ${tierBadge(g.tier || "static")}
-              <code class="mono">${esc(g.ref)}</code>
-              <span class="muted">— ${renderText(g.detail, trGrounding && trGrounding[gi], true)}</span>
-            </div>
-          `).join("")}
-          ${(c.corroborated_grounding || []).flatMap(mg => mg.grounding.map(g => `
-            <div class="g-item">
-              <span class="tag t-primary">并入 ${esc(mg.from_claim_id)} · ${esc(mg.from_label)}</span>
-              ${tierBadge(g.tier || "static")}
-              <code class="mono">${esc(g.ref)}</code>
-              <span class="muted">— ${esc(g.detail)}</span>
-            </div>
-          `)).join("")}
-        </div>
-        ${c.options && c.options.length ? `
-          <div style="display:flex;flex-direction:column;gap:4px;">
-            <strong style="font-size:12px;">方案对比：</strong>
-            ${c.options.map((o, oi) => {
-              const ot = trOptions && trOptions[oi];
-              return `<div class="g-item"><strong>${o.recommended ? "★ " : ""}${renderText(o.option, ot && ot.option, true)}</strong><span class="muted">+ ${renderText(o.pros || "-", ot && ot.pros, true)} / - ${renderText(o.cons || "-", ot && ot.cons, true)}</span></div>`;
-            }).join("")}
-          </div>
-        ` : ""}
-        ${c.actions && c.actions.length ? `
-          <div class="timeline">
-            ${c.actions.map(a => {
-              const rsn = a.challenge_reason ? `<span class="tag t-warn">${esc(a.challenge_reason)}</span>` : "";
-              const ref = a.refuted_by_action_id != null ? `<span class="tag">refuted_by=#${a.refuted_by_action_id}</span>` : "";
-              const aCls = a.action === "VERIFY" ? "t-success" : (a.action === "CHALLENGE" ? "t-danger" : (a.action === "MERGE_INTO" ? "t-primary" : "t-purple"));
-              return `<div class="act-row"><span class="mono muted">#${a.id}</span><span class="tag ${aCls}">${esc(a.action)}</span>${rsn}${ref}<strong>${esc(a.actor_label)}</strong><span>${renderText(a.note, a.note_translated, true)}</span></div>`;
-            }).join("")}
-          </div>
-        ` : ""}
-        ${c.mitigation ? `<div style="font-size:12.5px;"><strong>缓解 / 行动：</strong><span class="muted">${renderText(c.mitigation, tr && tr.mitigation)}</span></div>` : ""}
-      </div>
-    ` : "";
-
-    const pickerHtml = !dimmed ? `
-      <div class="picker-bar" data-cid="${esc(c.claim_id)}">
-        <span class="muted" style="font-size:11px;">人类拍板：</span>
-        <button class="pick-btn ${pick.decision === "adopt" ? "on-adopt" : ""}" data-dec="adopt">✓ 采纳</button>
-        <button class="pick-btn ${pick.decision === "modify" ? "on-modify" : ""}" data-dec="modify">✎ 改法采纳</button>
-        <button class="pick-btn ${pick.decision === "defer" ? "on-defer" : ""}" data-dec="defer">⏸ 暂缓</button>
-        <button class="pick-btn ${pick.decision === "reject" ? "on-reject" : ""}" data-dec="reject">✕ 否决</button>
-        <input class="pick-note ${pick.decision ? "" : "hidden"}" placeholder="可选批注（如：默认仍需 @ 机器人）" value="${esc(pick.note || "")}" />
-      </div>
-    ` : "";
-
-    return `
-      <div class="claim-card sev-${esc(c.severity)} ${dimmed ? "dimmed" : ""}">
-        <div class="claim-head" data-toggle="${esc(c.claim_id)}">
-          <div style="min-width:0;">
-            <div class="row-wrap">
-              <span class="tag mono">${esc(c.claim_id)}</span>
-              <span class="tag ${sevCls}">${esc(sevText)}</span>
-              <span class="tag">${esc(c.kind)}</span>
-              <span class="tag ${trkCls}">${esc(c.track)} · ${esc(c.effort)}</span>
-              ${statusBadge(c)}
-              ${tierBadge(c.highest_verification_tier)}
-              ${consensusBadge(c)}
-              ${convHtml}${staleHtml}
-            </div>
-            <div class="claim-title">${renderText(c.title, tr && tr.title)}</div>
-          </div>
-          <div style="text-align:right;font-size:11.5px;flex-shrink:0;" class="muted">
-            <div>${esc(c.author_label)}</div>
-            <div class="mono">conf ${Number(c.confidence).toFixed(2)} ${isExp ? "▾" : "▸"}</div>
-          </div>
-        </div>
-        ${bodyHtml}
-        ${pickerHtml}
-      </div>
-    `;
-  }).join("");
-
-  el.querySelectorAll("[data-toggle]").forEach(h => {
-    h.onclick = () => {
-      const id = h.dataset.toggle;
-      if (STATE.expanded.has(id)) STATE.expanded.delete(id);
-      else STATE.expanded.add(id);
-      renderClaims(s);
-    };
-  });
-
-  el.querySelectorAll(".picker-bar").forEach(bar => {
-    const cid = bar.dataset.cid;
-    bar.querySelectorAll(".pick-btn").forEach(btn => {
-      btn.onclick = () => {
-        const cur = loadPicks(s.room_id);
-        const dec = btn.dataset.dec;
-        if (cur[cid] && cur[cid].decision === dec) {
-          delete cur[cid];
-        } else {
-          cur[cid] = { decision: dec, note: (cur[cid] && cur[cid].note) || "" };
-        }
-        savePicks(s.room_id, cur);
-        renderClaims(s);
-        renderPickerSummary();
-      };
-    });
-    const input = bar.querySelector(".pick-note");
-    if (input) {
-      input.oninput = () => {
-        const cur = loadPicks(s.room_id);
-        if (cur[cid]) {
-          cur[cid].note = input.value;
-          savePicks(s.room_id, cur);
-          renderPickerSummary();
-        }
-      };
-    }
-  });
-}
-
-function renderPickerSummary() {
-  const bar = document.getElementById("pickerSummaryBar");
-  if (!STATE.currentRoomId || STATE.view !== "board") { bar.classList.add("hidden"); return; }
-  const picks = loadPicks(STATE.currentRoomId);
-  const entries = Object.entries(picks);
-  if (!entries.length) { bar.classList.add("hidden"); return; }
-  bar.classList.remove("hidden");
-  const counts = { adopt: 0, modify: 0, defer: 0, reject: 0 };
-  entries.forEach(([, v]) => { if (counts[v.decision] != null) counts[v.decision]++; });
-  document.getElementById("pickerSummaryText").innerHTML =
-    `<strong>已点选 ${entries.length} 条拍板：</strong> 采纳 ${counts.adopt} · 改法采纳 ${counts.modify} · 暂缓 ${counts.defer} · 否决 ${counts.reject}`;
-}
-
-document.getElementById("clearPicksBtn").onclick = () => {
-  if (!STATE.currentRoomId) return;
-  savePicks(STATE.currentRoomId, {});
-  renderSnapshot();
+document.querySelectorAll("#langSeg button").forEach(b => {
+  b.onclick = () => { STATE.langMode = b.dataset.lang; lsSet("delib_lang_mode", STATE.langMode); renderSnapshot(); };
+});
+document.getElementById("godBtn").onclick = () => {
+  if (STATE.snapshot && STATE.snapshot.phase === "finalized") return;
+  STATE.godMode = !STATE.godMode;
+  toast(STATE.godMode ? "👁 上帝视角：显示真名与封缄中的 Claim" : "🙈 匿名视角：与 Agent 所见一致");
+  connectStream();
 };
 
-document.getElementById("copyPicksBtn").onclick = () => {
-  if (!STATE.currentRoomId || !STATE.snapshot) return;
-  const picks = loadPicks(STATE.currentRoomId);
-  const byId = Object.fromEntries(STATE.snapshot.claims.map(c => [c.claim_id, c]));
-  const lines = [`[Human Sign-off for ${STATE.currentRoomId} — ${STATE.snapshot.title}]`];
+function renderQuest(s) {
+  const p = s.progress || {};
+  const idx = { blind: 0, cross_exam: 1, finalized: 2 }[s.phase] ?? 0;
+  const sg = s.verdict ? SIGN[s.verdict.signoff_status] : null;
+  const steps = [
+    ["🔒", "盲审封缄", `${p.blind_committed}/${p.participants_total} 已独立提交`],
+    ["⚔️", "交叉质询", idx >= 1 ? `${p.cross_exam_done}/${p.participants_total} 完成质询` : "等待解锁"],
+    ["⚖", "定案揭晓", sg ? `${sg.en} · 真名公开` : "等待裁定"],
+  ];
+  document.getElementById("quest").innerHTML = steps.map((st, i) => {
+    const done = i < idx || (s.phase === "finalized" && i === 2);
+    const now = i === idx;
+    return `<div class="q ${done ? "done" : ""} ${now ? "now" : ""}"><div class="orb">${st[0]}</div><div class="t"><b>${st[1]}</b><span>${esc(st[2])}</span></div></div>`;
+  }).join("");
+}
+
+function renderStatusCard(s) {
+  const el = document.getElementById("statusCard");
+  const p = s.progress || {};
+  const active = s.claims.filter(isActive);
+  if (s.verdict) {
+    const sg = SIGN[s.verdict.signoff_status] || SIGN.CONDITIONAL_GO;
+    const t = s.verdict.telemetry || {};
+    const p0 = active.filter(c => c.severity === "P0").length;
+    const hasZh = Boolean(s.verdict.markdown_report_translated);
+    el.innerHTML = `
+      <div class="status-main">
+        <div class="medal" style="--mc:${sg.c}"><div><em>${sg.icon}</em>${sg.zh}</div></div>
+        <div style="min-width:0;">
+          <h2 style="color:${sg.c}">${sg.en}</h2>
+          <p>${p0 ? `${p0} 个 P0 需优先处理` : "无 P0 阻断"} · ${t.independent_blind_merges ?? 0} 次盲审撞车 · ${t.grounded_retractions ?? 0} 次有据撤回</p>
+        </div>
+      </div>
+      <div class="btn-row">
+        ${hasZh ? `<button class="btn primary" id="copyZhAdrBtn">📋 复制中文 ADR</button><button class="btn" id="copyAdrBtn">原文 ADR</button>`
+                : `<button class="btn primary" id="copyAdrBtn">📋 复制 Markdown ADR</button>`}
+      </div>`;
+    document.getElementById("copyAdrBtn").onclick = () => copyText(s.verdict.markdown_report, "完整原文 Markdown ADR");
+    const zh = document.getElementById("copyZhAdrBtn");
+    if (zh) zh.onclick = () => copyText(s.verdict.markdown_report_translated, "中文 Markdown ADR");
+    return;
+  }
+  if (s.phase === "blind") {
+    const pct = p.participants_total ? p.blind_committed / p.participants_total : 0;
+    el.innerHTML = `
+      <div class="status-main">
+        <div style="position:relative;color:var(--fg);">${ring(pct, "var(--s0)", 92, `${p.blind_committed}/${p.participants_total}`)}</div>
+        <div style="min-width:0;">
+          <h2>🔒 盲审封缄中</h2>
+          <p>各选手独立调研、互不可见。Agent 调 <code>room_board</code> 硬返回 <code>LOCKED</code>，全员提交后自动解锁。</p>
+        </div>
+      </div>
+      ${s.claims_visible ? `<div class="badge gold" style="white-space:normal;">👁 上帝视角旁观中：下方实时显示已提交的封缄内容，Agent 侧仍然 LOCKED</div>` : ""}`;
+    return;
+  }
+  const pct = p.participants_total ? p.cross_exam_done / p.participants_total : 0;
+  el.innerHTML = `
+    <div class="status-main">
+      <div style="position:relative;color:var(--fg);">${ring(pct, "var(--gold)", 92, `${p.cross_exam_done}/${p.participants_total}`)}</div>
+      <div style="min-width:0;">
+        <h2>⚔️ 交叉质询中</h2>
+        <p>匿名席位逐条核实、挑战、调级。单条争议达 ${s.max_claim_rounds} 轮自动熔断升级人工裁决。</p>
+      </div>
+    </div>`;
+}
+
+function renderBriefCard(s) {
+  const el = document.getElementById("briefCard");
+  const rt = s.room_translation || null;
+  const active = s.claims.filter(isActive);
+  const st = s.translation_status;
+  let trPill = "";
+  if (s.translation_lang && st) {
+    const need = (st.translated_count || 0) + (st.pending_count || 0);
+    if (need === 0) trPill = `<span class="pill">译 ${esc(s.translation_lang)} · 原文即中文</span>`;
+    else if (st.pending_count > 0) trPill = `<span class="pill info">译 ${st.translated_count}/${need} · 翻译中</span>`;
+    else trPill = `<span class="pill ok">译 ${st.translated_count}/${need} ✓</span>`;
+  }
+  const scope = [];
+  if (s.threat_model) scope.push(`<div><b>🛡 威胁模型：</b>${renderText(s.threat_model, rt && rt.threat_model)}</div>`);
+  if (s.non_goals && s.non_goals.length) {
+    const ngTr = rt && Array.isArray(rt.non_goals) ? rt.non_goals : null;
+    scope.push(`<div><b>🚫 Non-Goals：</b>${s.non_goals.map((g, i) => renderText(g, ngTr && ngTr[i], true)).join(" · ")}</div>`);
+  }
+  scope.push(`<div class="mut">⏱ 拉锯熔断阈值：单条 Claim 争议达 ${s.max_claim_rounds} 轮自动升级人工裁决</div>`);
+  const kpis = s.claims_visible ? [
+    [active.length, "有效议题", ""],
+    [active.filter(c => c.consensus_tier === "unanimous").length, "🎯 全票共识", "var(--ok)"],
+    [active.filter(c => c.highest_verification_tier === "live_repro").length, "🔬 Live 实锤", "var(--s2)"],
+    [active.filter(c => c.severity === "P0").length, "🔥 P0", "var(--p0)"],
+  ] : [
+    [s.progress.blind_committed, "已封缄", "var(--s0)"],
+    [s.progress.participants_total - s.progress.blind_committed, "调研中", ""],
+    ["🔒", "Claim 不可见", ""],
+    [`#${s.seq}`, "事件序号", ""],
+  ];
+  el.innerHTML = `
+    <p class="room-title">${renderText(s.title, rt && rt.title, true)}</p>
+    <div class="meta-row"><span class="pill mono">${esc(s.room_id)}</span><span class="pill">${esc(s.mode)}</span>${trPill}</div>
+    <div class="topic ${STATE.topicOpen ? "" : "clamp"}">${renderText(s.topic, rt && rt.topic)}</div>
+    ${STATE.topicOpen ? `<div class="scope">${scope.join("")}</div>` : ""}
+    <button class="linkbtn" id="topicToggle" style="margin-top:6px;">${STATE.topicOpen ? "收起 ▴" : "展开议题与边界 ▾"}</button>
+    <div class="kpis">${kpis.map(k => `<div class="kpi"><b style="color:${k[2] || "inherit"}">${k[0]}</b><span>${k[1]}</span></div>`).join("")}</div>`;
+  document.getElementById("topicToggle").onclick = () => { STATE.topicOpen = !STATE.topicOpen; renderBriefCard(s); };
+}
+
+function renderSideCard(s) {
+  const el = document.getElementById("sideCard");
+  const byId = Object.fromEntries(s.claims.map(c => [c.claim_id, c]));
+  if (s.verdict && (s.verdict.borda_priority_ranking || []).length) {
+    const top = s.verdict.borda_priority_ranking.slice(0, 3);
+    const order = [1, 0, 2].filter(i => top[i]);
+    const medal = ["🥇", "🥈", "🥉"], hs = [74, 54, 40], cols = ["var(--gold)", "#c9cfdb", "#d9935a"];
+    el.innerHTML = `<h3>🏅 优先级领奖台 · Peer Borda</h3>
+      <div class="podium">${order.map(i => {
+        const b = top[i], c = byId[b.claim_id];
+        return `<button class="pod" data-open="${esc(b.claim_id)}" title="${esc(c ? claimTitle(c) : b.title)}">
+          <span class="md">${medal[i]}</span>
+          <span class="lbl">${esc(c ? claimTitle(c) : b.title)}</span>
+          <span class="bar" style="height:${hs[i]}px;background:${cols[i]}">${esc(b.claim_id)}<small>${b.peer_only_borda} pts</small></span>
+        </button>`;
+      }).join("")}</div>`;
+    return;
+  }
+  if (!s.claims_visible) {
+    el.innerHTML = `<h3>🛡 防泄漏封印</h3>
+      <div style="font-size:12.5px;" class="mut">人类当前处于<b style="color:var(--fg)">匿名视角</b>，与 Agent 所见一致。<br/>开启右上角「上帝视角」可只读旁观已提交的封缄内容，不影响 Agent 侧的盲审隔离。</div>`;
+    return;
+  }
+  const active = s.claims.filter(isActive);
+  const groups = [
+    ["已核实", active.filter(c => c.status === "verified").length, "var(--ok)"],
+    ["权衡", active.filter(c => c.status === "tradeoff").length, "var(--warn)"],
+    ["争议 / 熔断", active.filter(c => c.status === "contested" || c.stalemate).length, "var(--bad)"],
+    ["待质询", active.filter(c => !["verified", "tradeoff", "contested"].includes(c.status) && !c.stalemate).length, "var(--info)"],
+  ];
+  const total = Math.max(1, active.length);
+  const last = (s.recent_feed || [])[0];
+  el.innerHTML = `<h3>📊 战况</h3>
+    <div class="statbar">${groups.map(g => `<i style="width:${g[1] / total * 100}%;background:${g[2]}"></i>`).join("")}</div>
+    <div class="legend">${groups.map(g => `<span><i style="background:${g[2]}"></i>${g[0]}<b>${g[1]}</b></span>`).join("")}</div>
+    ${last ? `<div class="lastblow"><span class="mut">最近一击 · </span>${ava(seatOf(last.actor_label), "xs")} <b>${esc(seatName(s, seatOf(last.actor_label)))}</b>
+      <span class="act a-${esc(last.action)}">${ACT[last.action] || esc(last.action)}</span>
+      ${last.claim_id ? `<button class="clink" data-open="${esc(last.claim_id)}">${esc(last.claim_id)}</button>` : ""}</div>` : ""}`;
+}
+
+function renderFighters(s) {
+  const el = document.getElementById("fighters");
+  document.getElementById("fightersHint").textContent = s.phase === "blind" ? "封缄提交前互不可见" : "评分：盲审 → 质询后";
+  const actsAll = s.claims_visible ? s.claims.flatMap(c => c.actions || []) : [];
+  el.innerHTML = (s.seats || []).map(seat => {
+    const color = seatColor(seat.seat);
+    const named = Boolean(seat.participant_id);
+    const name = named ? seat.participant_id : `匿名选手 ${seatLetter(seat.seat)}`;
+    const model = seat.model || (named ? "" : "身份封缄中");
+    const mine = s.claims.filter(c => c.author_seat === seat.seat && c.status !== "merged");
+    const acts = actsAll.filter(a => seatOf(a.actor_label) === seat.seat);
+    const badges = [];
+    if (seat.certified_clean) badges.push(`<span class="badge ok">🧼 无缺陷认证</span>`);
+    if (s.claims_visible) {
+      if (mine.some(c => c.severity === "P0" && isActive(c))) badges.push(`<span class="badge gold">🔥 P0 发现者</span>`);
+      const live = mine.filter(c => c.highest_verification_tier === "live_repro").length;
+      if (live) badges.push(`<span class="badge gold">🔬 实锤 ×${live}</span>`);
+      const uni = mine.filter(c => c.consensus_tier === "unanimous" && isActive(c)).length;
+      if (uni) badges.push(`<span class="badge">🎯 全票命中 ×${uni}</span>`);
+      const conv = mine.filter(c => (c.independent_blind_convergers || 0) > 1).length;
+      if (conv) badges.push(`<span class="badge">⚡ 盲审撞车 ×${conv}</span>`);
+      const ch = acts.filter(a => a.action === "CHALLENGE").length;
+      if (ch) badges.push(`<span class="badge">🗡 挑战 ×${ch}</span>`);
+      const ret = mine.filter(c => c.status === "retracted").length;
+      if (ret) badges.push(`<span class="badge bad">💔 被击落 ×${ret}</span>`);
+    }
+    const b = seat.blind_score, x = seat.cross_exam_score;
+    const cur = x != null ? x : b;
+    const pct = cur != null ? Math.max(0, Math.min(10, cur)) * 10 : 0;
+    let state;
+    if (!seat.blind_committed) state = `<span class="badge">🔍 调研中 <span class="searching"><i></i><i></i><i></i></span></span>`;
+    else if (s.phase === "blind") state = `<span class="badge ok">✉ 已封缄</span>`;
+    else if (seat.cross_exam_done) state = `<span class="badge ok">✓ 质询完成</span>`;
+    else if (s.phase === "cross_exam") state = `<span class="badge">⚔️ 质询中</span>`;
+    else state = "";
+    const sumOpen = STATE.summaryOpen.has(seat.seat);
+    return `<div class="fighter ${seat.blind_committed ? "" : "waiting"}" style="--c:${color}">
+      ${seat.stance ? `<span class="stance">${STANCE[seat.stance] || esc(seat.stance)}</span>` : ""}
+      <div class="f-head">${ava(seat.seat)}<div style="min-width:0;">
+        <div class="f-name">${esc(name)} ${effortBadge(seat.reasoning_effort)}</div>
+        <div class="f-model">${esc(seat.seat)}${model ? " · " + esc(model) : ""}</div>
+      </div></div>
+      ${seat.role ? `<div class="f-role" title="${esc(seat.role)}">${esc(seat.role)}</div>` : ""}
+      <div class="rating"><div class="track"><div class="fill" style="width:${pct}%"></div>${b != null && x != null && b !== x ? `<div class="ghost" style="left:${Math.max(0, Math.min(10, b)) * 10}%" title="盲审评分 ${b}"></div>` : ""}</div>
+        <b>${b != null ? Number(b).toFixed(1) : "—"} → ${x != null ? Number(x).toFixed(1) : "—"}</b></div>
+      <div class="fstats"><span><b>${seat.claim_count}</b>议题</span><span><b>${seat.action_count}</b>出手</span>${s.claims_visible ? `<span><b>${acts.filter(a => a.action === "VERIFY").length}</b>核实</span>` : ""}</div>
+      <div class="badges">${state}${badges.join("")}</div>
+      ${seat.blind_summary ? `<div class="summary ${sumOpen ? "" : "clamp"}" data-sum="${esc(seat.seat)}" title="点击${sumOpen ? "收起" : "展开"}">💬 ${esc(seat.blind_summary)}</div>` : ""}
+    </div>`;
+  }).join("");
+  el.querySelectorAll("[data-sum]").forEach(d => {
+    d.onclick = () => {
+      const k = d.dataset.sum;
+      if (STATE.summaryOpen.has(k)) STATE.summaryOpen.delete(k); else STATE.summaryOpen.add(k);
+      renderFighters(s);
+    };
+  });
+}
+
+function renderVault(s) {
+  const el = document.getElementById("vault");
+  el.innerHTML = `<div class="panel vault" style="margin-top:20px;">
+    <div style="font-size:16px;font-weight:800;">🔒 封缄金库</div>
+    <div class="mut" style="font-size:12.5px;margin-top:4px;">所有 Claim 在全员提交前严格封存 · Commit-Reveal Active</div>
+    <div class="envelopes">${(s.seats || []).map(x => `
+      <div class="env ${x.blind_committed ? "sealed" : ""}" style="--c:${seatColor(x.seat)}">
+        ${x.blind_committed ? `<span class="wax">${esc(seatLetter(x.seat))}</span>` : `<span class="searching"><i></i><i></i><i></i></span>`}
+        <span class="who">${esc(x.seat)} · ${x.blind_committed ? "已封缄" : "调研中"}</span>
+      </div>`).join("")}</div>
+    <div class="mut" style="font-size:12px;margin-top:30px;">想提前旁观？点右上角「上帝视角」——仅人类只读，Agent 侧依然 LOCKED。</div>
+  </div>`;
+}
+
+/* ---------------- deck ---------------- */
+function filterDefs(s) {
+  return [
+    ["all", "全部", () => true],
+    ["hot", "🔥 必看", c => c.severity === "P0" || c.status === "contested" || c.stalemate || c.consensus_tier === "minority"],
+    ["contested", "⚔️ 争议 / 熔断", c => c.status === "contested" || c.stalemate, true],
+    ["uni", "🎯 全票", c => c.consensus_tier === "unanimous"],
+    ["minor", "🦄 少数派", c => c.consensus_tier === "minority"],
+    ["live", "🔬 实锤", c => c.highest_verification_tier === "live_repro"],
+    ["todo", "⏳ 待我裁决", c => !loadPicks(s.room_id)[c.claim_id]],
+  ];
+}
+function currentList(s) {
+  const defs = filterDefs(s);
+  const def = defs.find(f => f[0] === STATE.filter) || defs[0];
+  const active = s.claims.filter(isActive).filter(c => STATE.track === "all" || c.track === STATE.track);
+  return active.filter(def[2]).sort((a, b) =>
+    (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9)
+    || Number(Boolean(b.stalemate || b.status === "contested")) - Number(Boolean(a.stalemate || a.status === "contested"))
+    || (CONS_RANK[a.consensus_tier] ?? 9) - (CONS_RANK[b.consensus_tier] ?? 9)
+    || String(a.claim_id).localeCompare(String(b.claim_id), undefined, { numeric: true }));
+}
+function cardHtml(c, picks, i) {
+  const [n, d] = String(c.consensus_ratio || "0/0").split("/").map(x => parseInt(x, 10) || 0);
+  const pk = picks[c.claim_id];
+  const isNew = !STATE.seenClaims.has(c.claim_id);
+  const prev = STATE.prevStatus[c.claim_id];
+  const changed = prev && prev !== statusKey(c);
+  const sevText = c.original_severity && c.original_severity !== c.severity ? `${c.original_severity}→${c.severity}` : c.severity;
+  const pcol = pk ? { adopt: "var(--ok)", modify: "var(--s0)", defer: "var(--dim)", reject: "var(--bad)" }[pk.decision] : "";
+  return `<button class="card ${esc(c.severity)} ${isActive(c) ? "" : "ghost"} ${isNew ? "dealt" : ""} ${pk ? "picked" : ""}" data-open="${esc(c.claim_id)}"
+      style="${isNew ? `animation-delay:${Math.min(i, 12) * 40}ms;` : ""}${pk ? `--pc:${pcol};` : ""}">
+    <div class="c-row">
+      <span class="gem">${esc(sevText)}</span><span class="cid">${esc(c.claim_id)}</span>
+      ${(c.independent_blind_convergers || 0) > 1 ? `<span class="badge" style="padding:0 6px;" title="${c.independent_blind_convergers} 位选手盲审独立发现">⚡×${c.independent_blind_convergers}</span>` : ""}
+      <span class="stamp st-${statusKey(c)} ${changed ? "thunk" : ""}">${esc(statusLabel(c))}</span>
+    </div>
+    <div class="c-title">${esc(claimTitle(c))}</div>
+    <div class="c-foot">
+      <span class="pips" title="共识 ${esc(c.consensus_ratio)}">${Array.from({ length: Math.min(d, 8) }, (_, k) => `<span class="pip ${k < n ? "on" : ""}"></span>`).join("")}<span style="margin-left:5px;">${esc(c.consensus_ratio)}</span></span>
+      <span class="grow"></span>
+      ${pk ? `<span class="dchip d-${pk.decision}">${DEC[pk.decision][0]} ${DEC[pk.decision][1]}</span>` : ""}
+      <span title="${esc(c.highest_verification_tier)}">${tierIcon(c.highest_verification_tier)}</span>
+      ${ava(c.author_seat, "xs")}
+    </div>
+  </button>`;
+}
+function renderDeck(s) {
+  const picks = loadPicks(s.room_id);
+  const active = s.claims.filter(isActive);
+  const scoped = active.filter(c => STATE.track === "all" || c.track === STATE.track);
+  const defs = filterDefs(s).filter(f => !f[3] || scoped.some(f[2]) || STATE.filter === f[0]);
+  const trackCounts = Object.keys(TRACK).map(k => [k, active.filter(c => c.track === k).length]).filter(x => x[1]);
+  document.getElementById("filters").innerHTML =
+    defs.map(f => `<button class="f ${f[0] === STATE.filter ? "on" : ""} ${f[3] ? "alert" : ""}" data-f="${f[0]}">${f[1]}<small>${scoped.filter(f[2]).length}</small></button>`).join("")
+    + `<span class="spacer"></span>`
+    + (trackCounts.length > 1 ? `<div class="seg">${[["all", "全部赛道"], ...trackCounts.map(([k]) => [k, TRACK[k]])].map(([k, l]) =>
+        `<button data-track="${k}" class="${STATE.track === k ? "on" : ""}">${l}</button>`).join("")}</div>` : "");
+  document.querySelectorAll("#filters [data-f]").forEach(b => { b.onclick = () => { STATE.filter = b.dataset.f; renderDeck(s); }; });
+  document.querySelectorAll("#filters [data-track]").forEach(b => { b.onclick = () => { STATE.track = b.dataset.track; renderDeck(s); }; });
+
+  const list = currentList(s);
+  const archived = s.claims.filter(c => !isActive(c));
+  STATE.lastList = list.map(c => c.claim_id);
+  const shown = STATE.showArchive ? list.concat(archived) : list;
+  const deck = document.getElementById("deck");
+  if (!shown.length) {
+    const msg = s.claims.length === 0
+      ? (s.phase === "blind" ? ["🔍", "选手们还在调研，第一张卡提交后会实时发到这里"] : ["🫙", "这场审议还没有议题卡"])
+      : (STATE.filter === "todo" ? ["🏆", "全部裁决完毕！去底部复制拍板指令吧"] : ["🎉", "该筛选下空空如也"]);
+    deck.innerHTML = `<div class="empty"><em>${msg[0]}</em>${msg[1]}</div>`;
+  } else {
+    deck.innerHTML = shown.map((c, i) => cardHtml(c, picks, i)).join("");
+  }
+  const more = document.getElementById("moreBtn");
+  more.classList.toggle("hidden", !archived.length);
+  more.textContent = STATE.showArchive ? "收起归档 ▴" : `🗃 ${archived.length} 张已合并 / 撤回的卡已归档 — 展开 ▾`;
+}
+document.getElementById("moreBtn").onclick = () => { STATE.showArchive = !STATE.showArchive; if (STATE.snapshot) renderDeck(STATE.snapshot); };
+
+function renderLog(s) {
+  const feed = s.recent_feed || [];
+  const el = document.getElementById("log");
+  if (!feed.length) {
+    el.innerHTML = `<div class="mut" style="padding:14px 0;font-size:12.5px;">${s.phase === "finalized" ? "本场无质证动作" : "等待第一回合交锋…"}</div>`;
+    return;
+  }
+  const seen = STATE.seenFeedSeq;
+  el.innerHTML = feed.map(f => {
+    const seat = seatOf(f.actor_label);
+    const fresh = seen != null && f.seq > seen;
+    return `<div class="ev ${fresh ? "flash" : ""}">${ava(seat, "sm")}<div style="min-width:0;flex:1;">
+      <div class="ev-what"><b>${esc(seatName(s, seat))}</b><span class="act a-${esc(f.action)}">${ACT[f.action] || esc(f.action)}</span>
+        ${f.claim_id ? `<button class="clink" data-open="${esc(f.claim_id)}">${esc(f.claim_id)}</button>` : ""}
+        ${f.challenge_reason ? `<span class="mut" style="font-size:11px;">${esc(REASON[f.challenge_reason] || f.challenge_reason)}</span>` : ""}
+        <span class="mut mono" style="margin-left:auto;font-size:10.5px;">#${f.seq}</span></div>
+      <div class="ev-note">${esc(pickText(f.note, f.note_translated))}</div>
+    </div></div>`;
+  }).join("");
+}
+
+function renderAftermath(s) {
+  const box = document.getElementById("aftermath");
+  if (!s.verdict) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  const byId = Object.fromEntries(s.claims.map(c => [c.claim_id, c]));
+  const borda = s.verdict.borda_priority_ranking || [];
+  const maxPts = Math.max(1, ...borda.map(b => b.all_seat_borda || 0));
+  const bShown = STATE.bordaAll ? borda : borda.slice(0, 5);
+  document.getElementById("bordaPanel").innerHTML = `<h3>🏁 Borda 优先级排名</h3>${borda.length ? bShown.map((b, i) => {
+    const c = byId[b.claim_id];
+    return `<button class="borda-row" data-open="${esc(b.claim_id)}">
+      <span class="b-rank">${i < 3 ? ["🥇", "🥈", "🥉"][i] : i + 1}</span>
+      <span style="min-width:0;"><span class="b-title"><span class="mono mut">${esc(b.claim_id)}</span> ${esc(c ? claimTitle(c) : b.title)} ${b.self_only ? '<span class="badge bad" style="padding:0 6px;">仅自投</span>' : ""}</span>
+        <span class="b-track" style="display:block;"><span class="b-all" style="width:${(b.all_seat_borda / maxPts) * 100}%"></span><span class="b-peer" style="width:${(b.peer_only_borda / maxPts) * 100}%"></span></span></span>
+      <span class="b-pts"><b>${b.peer_only_borda}</b> <span class="mut">/ ${b.all_seat_borda}</span></span>
+    </button>`;
+  }).join("") + (borda.length > 5 ? `<button class="more" id="bordaMore" style="margin-top:8px;">${STATE.bordaAll ? "收起 ▴" : `查看全部 ${borda.length} 名 ▾`}</button>` : "")
+    : `<div class="mut" style="font-size:12.5px;">本房间未提交优先级排序投票。</div>`}`;
+  const bm = document.getElementById("bordaMore");
+  if (bm) bm.onclick = () => { STATE.bordaAll = !STATE.bordaAll; renderAftermath(s); };
+  const t = s.verdict.telemetry || {};
+  const tiles = [
+    ["⚡", t.independent_blind_merges, "盲审撞车合并", "var(--s0)"],
+    ["🔬", t.live_repro_verified_claims, "Live 实证议题", "var(--ok)"],
+    ["🎚", t.refined_severity_or_track_without_dropping, "保留事实调级", "var(--info)"],
+    ["🛑", t.stalemate_escalations, "拉锯熔断升级", "var(--bad)"],
+    ["🧯", t.over_engineering_or_scope_challenges, "过度防御反驳", "var(--warn)"],
+    ["🦄", t.preserved_minority_count, "少数派保留", "var(--s4)"],
+  ];
+  document.getElementById("telemetryPanel").innerHTML = `<h3>🧪 反从众成就</h3><div class="tiles">${tiles.map(x =>
+    `<div class="tile ${x[1] ? "" : "zero"}"><em>${x[0]}</em><b style="color:${x[1] ? x[3] : "inherit"}">${x[1] ?? 0}</b><span>${x[2]}</span></div>`).join("")}</div>`;
+}
+
+/* ---------------- tray ---------------- */
+function renderTray(s) {
+  const tray = document.getElementById("tray");
+  const active = s.claims_visible ? s.claims.filter(isActive) : [];
+  if (STATE.view !== "board" || !active.length || s.phase === "blind") { tray.classList.add("hidden"); return; }
+  tray.classList.remove("hidden");
+  const picks = loadPicks(s.room_id);
+  const done = active.filter(c => picks[c.claim_id]).length;
+  const total = active.length;
+  const cnt = k => active.filter(c => picks[c.claim_id] && picks[c.claim_id].decision === k).length;
+  const complete = done === total;
+  tray.classList.toggle("complete", complete);
+  tray.innerHTML = `<span style="color:var(--fg)">${ring(total ? done / total : 0, "var(--gold)", 42, `${Math.round((total ? done / total : 0) * 100)}%`)}</span>
+    <div class="txt"><b>${complete ? "🏆 全部裁决完成" : `人类裁决 ${done}/${total}`}</b><br/><span class="mut">✓ ${cnt("adopt")} · ✎ ${cnt("modify")} · ⏸ ${cnt("defer")} · ✕ ${cnt("reject")}</span></div>
+    ${done ? `<button class="ghostbtn" id="clearPicksBtn" title="清空本房间所有裁决">清空</button>` : ""}
+    <button class="go" id="copyPicksBtn" ${done ? "" : "disabled"}>📋 复制拍板指令回 T3</button>`;
+  const clr = document.getElementById("clearPicksBtn");
+  if (clr) clr.onclick = () => {
+    if (clr.dataset.armed) { savePicks(s.room_id, {}); STATE.completeToasted = false; renderSnapshot(); toast("已清空本房间裁决"); return; }
+    clr.dataset.armed = "1"; clr.textContent = "再点一次确认"; clr.style.color = "var(--bad)";
+    setTimeout(() => { if (clr.isConnected) { delete clr.dataset.armed; clr.textContent = "清空"; clr.style.color = ""; } }, 2500);
+  };
+  document.getElementById("copyPicksBtn").onclick = () => copyPicks(s);
+}
+function copyPicks(s) {
+  const picks = loadPicks(s.room_id);
+  const byId = Object.fromEntries(s.claims.map(c => [c.claim_id, c]));
+  const lines = [`[Human Sign-off for ${s.room_id} — ${s.title}]`];
   const groups = { adopt: [], modify: [], defer: [], reject: [] };
   Object.entries(picks).forEach(([cid, p]) => {
+    if (!groups[p.decision]) return;
     const claim = byId[cid];
-    const title = claim ? pickText(claim.title, claim.translation && claim.translation.title) : "";
+    const title = claim ? claimTitle(claim) : "";
     const note = p.note && p.note.trim() ? ` — ${p.note.trim()}` : "";
     groups[p.decision].push(`${cid} (${title})${note}`);
   });
@@ -1106,118 +1296,300 @@ document.getElementById("copyPicksBtn").onclick = () => {
   if (groups.modify.length) lines.push("- ADOPT WITH MODIFICATION:\n  - " + groups.modify.join("\n  - "));
   if (groups.defer.length) lines.push("- DEFER:\n  - " + groups.defer.join("\n  - "));
   if (groups.reject.length) lines.push("- REJECT:\n  - " + groups.reject.join("\n  - "));
-  copyText(lines.join("\n"), "人类点菜拍板指令");
-};
-
-function renderBottomPanels(s) {
-  const el = document.getElementById("bottomPanels");
-  if (s.verdict) {
-    const borda = s.verdict.borda_priority_ranking || [];
-    const maxPts = Math.max(1, ...borda.map(b => b.all_seat_borda));
-    const t = s.verdict.telemetry || {};
-    el.innerHTML = `
-      <div class="card">
-        <div class="row-between" style="margin-bottom:10px;">
-          <strong>📊 Borda 优先级（实心=Peer-Only 禁自投 / 浅条=全席位）</strong>
-        </div>
-        ${borda.length ? borda.map(b => `
-          <div style="margin-bottom:9px;font-size:12px;">
-            <div class="row-between">
-              <span><code class="mono">${esc(b.claim_id)}</code> ${esc(b.title)} ${b.self_only ? '<span class="tag t-warn">SELF-ONLY</span>' : ''}</span>
-              <span class="mono">Peer <strong>${b.peer_only_borda}</strong> / All ${b.all_seat_borda}</span>
-            </div>
-            <div class="bar-track">
-              <div class="bar-all" style="width:${(b.all_seat_borda / maxPts) * 100}%"></div>
-              <div class="bar-peer" style="width:${(b.peer_only_borda / maxPts) * 100}%"></div>
-            </div>
-          </div>
-        `).join("") : '<div class="muted">本房间未提交优先级排序投票。</div>'}
-      </div>
-      <div class="card">
-        <strong style="display:block;margin-bottom:10px;">🧪 反从众与实证遥测</strong>
-        <div class="stat-grid">
-          <div class="stat-box"><div class="stat-val" style="color:var(--primary);">${t.independent_blind_merges ?? 0}</div><div class="stat-lbl">盲审撞车合并</div></div>
-          <div class="stat-box"><div class="stat-val" style="color:var(--success);">${t.live_repro_verified_claims ?? 0}</div><div class="stat-lbl">Live 实证 Claim</div></div>
-          <div class="stat-box"><div class="stat-val" style="color:var(--info);">${t.refined_severity_or_track_without_dropping ?? 0}</div><div class="stat-lbl">保留事实调级</div></div>
-          <div class="stat-box"><div class="stat-val" style="color:var(--danger);">${t.stalemate_escalations ?? 0}</div><div class="stat-lbl">拉锯熔断升级</div></div>
-          <div class="stat-box"><div class="stat-val" style="color:var(--warn);">${t.over_engineering_or_scope_challenges ?? 0}</div><div class="stat-lbl">过度防御反驳</div></div>
-          <div class="stat-box"><div class="stat-val">${t.preserved_minority_count ?? 0}</div><div class="stat-lbl">少数派保留</div></div>
-        </div>
-      </div>
-    `;
-  } else {
-    const feed = s.recent_feed || [];
-    el.innerHTML = `
-      <div class="card">
-        <div class="row-between" style="margin-bottom:8px;">
-          <strong>⚡ 实时质证流（SSE）</strong>
-          <span class="mono muted">seq #${s.seq}</span>
-        </div>
-        ${feed.length ? feed.map(f => `
-          <div style="padding:5px 0;border-bottom:1px solid var(--border);font-size:12px;">
-            <code class="mono muted">#${f.seq}</code>
-            <strong>${esc(f.actor_label)}</strong>
-            <span class="tag">${esc(f.action)}</span>
-            <code class="mono">${esc(f.claim_id)}</code>
-            <span class="muted">${renderText(f.note, f.note_translated, true)}</span>
-          </div>
-        `).join("") : '<div class="muted">等待第一条质证动作...</div>'}
-      </div>
-      <div class="card">
-        <strong style="display:block;margin-bottom:8px;">🛡 当前黑板状态</strong>
-        <div class="stat-grid">
-          <div class="stat-box"><div class="stat-val">${s.claims.filter(c => c.status !== "merged").length}</div><div class="stat-lbl">有效 Claim</div></div>
-          <div class="stat-box"><div class="stat-val" style="color:var(--success);">${s.claims.filter(c => c.status === "verified").length}</div><div class="stat-lbl">已核实共识</div></div>
-          <div class="stat-box"><div class="stat-val" style="color:var(--danger);">${s.claims.filter(c => c.status === "contested").length}</div><div class="stat-lbl">争议中</div></div>
-          <div class="stat-box"><div class="stat-val" style="color:var(--info);">${s.claims.filter(c => c.highest_verification_tier === "live_repro").length}</div><div class="stat-lbl">Live 实证</div></div>
-        </div>
-      </div>
-    `;
-  }
+  copyText(lines.join("\n"), "人类拍板指令");
 }
 
-async function loadStats() {
-  const res = await fetch("/api/stats");
-  const data = await res.json();
-  document.getElementById("statsHeadline").innerHTML = `
-    <div class="stat-box"><div class="stat-val">${data.rooms_scanned}</div><div class="stat-lbl">统计房间数</div></div>
-    <div class="stat-box"><div class="stat-val">${data.total_reviewed_claims}</div><div class="stat-lbl">已交叉复核 Claim</div></div>
-    <div class="stat-box"><div class="stat-val" style="color:var(--danger);">${data.total_retracted_claims}</div><div class="stat-lbl">事实被否决撤回</div></div>
-    <div class="stat-box"><div class="stat-val" style="color:var(--primary);">${data.overall_rejection_rate_pct}%</div><div class="stat-lbl">综合事实否决率</div></div>
-  `;
+/* ---------------- drawer ---------------- */
+const drawer = document.getElementById("drawer");
+const scrim = document.getElementById("scrim");
+function openClaim(id) {
+  if (!STATE.snapshot || !STATE.snapshot.claims.some(c => c.claim_id === id)) return;
+  STATE.openId = id;
+  renderDrawer(true);
+  drawer.classList.add("on");
+  drawer.setAttribute("aria-hidden", "false");
+  scrim.classList.add("on");
+}
+function closeDrawer() {
+  STATE.openId = null;
+  drawer.classList.remove("on");
+  drawer.setAttribute("aria-hidden", "true");
+  scrim.classList.remove("on");
+}
+function stepClaim(dir) {
+  const list = STATE.lastList;
+  const i = list.indexOf(STATE.openId);
+  if (i < 0) return;
+  const j = i + dir;
+  if (j >= 0 && j < list.length) openClaim(list[j]);
+}
+function renderDrawer(resetScroll) {
+  const s = STATE.snapshot;
+  const c = s && s.claims.find(x => x.claim_id === STATE.openId);
+  if (!c) { closeDrawer(); return; }
+  const prevBody = drawer.querySelector(".d-body");
+  const keepScroll = !resetScroll && prevBody ? prevBody.scrollTop : 0;
+  const tr = c.translation || null;
+  const trG = tr && Array.isArray(tr.grounding_details) ? tr.grounding_details : null;
+  const trO = tr && Array.isArray(tr.options) ? tr.options : null;
+  const picks = loadPicks(s.room_id);
+  const pk = picks[c.claim_id];
+  const idx = STATE.lastList.indexOf(c.claim_id);
+  const votes = s.verdict && s.verdict.decision_votes ? s.verdict.decision_votes[c.claim_id] : null;
+  drawer.style.setProperty("--r", sevColor(c.severity));
+  const sevText = c.original_severity && c.original_severity !== c.severity ? `${c.original_severity}→${c.severity}` : c.severity;
+
+  const grounding = (c.grounding || []).map((g, gi) => `
+    <div class="evi">${tierTag(g.tier || "static")}<div style="min-width:0;">
+      <code>${esc(g.ref)}</code>
+      <div class="ed"><span class="mono" style="font-size:10.5px;color:var(--s0);">${esc(g.type)}</span> ${renderText(g.detail, trG && trG[gi], true)}</div>
+    </div></div>`).join("");
+  const corroborated = (c.corroborated_grounding || []).flatMap(mg => (mg.grounding || []).map(g => `
+    <div class="evi">${tierTag(g.tier || "static")}<div style="min-width:0;">
+      <span class="badge" style="padding:0 6px;margin-bottom:3px;">⚡ 并入自 ${esc(mg.from_claim_id)} · ${esc(seatOf(mg.from_label) || mg.from_label)}</span><br/>
+      <code>${esc(g.ref)}</code><div class="ed">${esc(g.detail)}</div>
+    </div></div>`)).join("");
+  const options = (c.options || []).map((o, oi) => {
+    const ot = trO && trO[oi];
+    const optName = o.option;
+    let voteHtml = "";
+    if (votes) {
+      const key = Object.keys(votes).find(k => k === optName);
+      const voters = key ? votes[key] : [];
+      if (voters && voters.length) voteHtml = `<div class="votes">🗳 ${voters.map(v => ava(seatOf(v), "xs")).join("")} <span>${voters.length} 票</span></div>`;
+    }
+    return `<div class="opt ${o.recommended ? "rec" : ""}"><b>${o.recommended ? "★ " : ""}${renderText(o.option, ot && ot.option, true)}</b>
+      <div class="pc"><span>👍 ${renderText(o.pros || "—", ot && ot.pros, true)}</span><span>👎 ${renderText(o.cons || "—", ot && ot.cons, true)}</span></div>${voteHtml}</div>`;
+  }).join("");
+  let extraVotes = "";
+  if (votes && !(c.options || []).length) {
+    extraVotes = Object.entries(votes).map(([opt, voters]) =>
+      `<div class="opt"><b>${esc(opt)}</b><div class="votes">🗳 ${voters.map(v => ava(seatOf(v), "xs")).join("")} <span>${voters.length} 票</span></div></div>`).join("");
+  }
+  const actions = (c.actions || []).map(a => {
+    const seat = seatOf(a.actor_label);
+    return `<div class="bubble ${esc(a.action)}">${ava(seat, "sm")}<div class="bd">
+      <div class="hd"><b>${esc(seatName(s, seat))}</b><span class="act a-${esc(a.action)}">${ACT[a.action] || esc(a.action)}</span>
+        ${a.challenge_reason ? `<span class="badge bad" style="padding:0 6px;">${esc(REASON[a.challenge_reason] || a.challenge_reason)}</span>` : ""}
+        ${a.refuted_by_action_id != null ? `<span class="badge" style="padding:0 6px;">据 #${a.refuted_by_action_id}</span>` : ""}
+        ${(a.grounding || []).length ? `<span>${(a.grounding || []).map(g => tierIcon(g.tier)).join("")}</span>` : ""}
+        <span class="mono" style="margin-left:auto;font-size:10.5px;">#${a.id}</span></div>
+      ${renderText(a.note, a.note_translated, true)}
+    </div></div>`;
+  }).join("");
+
+  drawer.innerHTML = `
+    <div class="d-head">
+      <div class="d-nav">
+        <button id="dPrev" ${idx > 0 ? "" : "disabled"} title="上一张 (←)" aria-label="上一张">‹</button>
+        <button id="dNext" ${idx >= 0 && idx < STATE.lastList.length - 1 ? "" : "disabled"} title="下一张 (→)" aria-label="下一张">›</button>
+        <button id="dClose" title="关闭 (Esc)" aria-label="关闭">✕</button>
+      </div>
+      <div class="d-tags">
+        <span class="gem" style="--r:${sevColor(c.severity)}">${esc(sevText)}</span>
+        <span class="cid">${esc(c.claim_id)} · ${esc(c.kind)} · ${TRACK[c.track] || esc(c.track)} · ${esc(c.effort)}</span>
+        <span class="stamp st-${statusKey(c)}">${esc(statusLabel(c))}</span>
+      </div>
+      <h2>${renderText(c.title, tr && tr.title)}</h2>
+      <div class="d-meta">${ava(c.author_seat, "xs")} <span><b style="color:var(--fg)">${esc(seatName(s, c.author_seat))}</b> 提出</span>
+        <span>· 共识 ${esc(c.consensus_ratio)}</span><span>· 置信 ${Math.round(Number(c.confidence || 0) * 100)}%</span>
+        <span>· ${c.peer_review_count || 0} 位同行复核</span>${tierTag(c.highest_verification_tier)}
+        ${idx >= 0 ? `<span class="mono" style="margin-left:auto;">${idx + 1} / ${STATE.lastList.length}</span>` : ""}</div>
+    </div>
+    <div class="d-body">
+      ${c.stalemate ? `<div class="evi" style="border-color:var(--bad);"><span class="tier" style="background:var(--bad);color:#fff;">🛑 熔断</span><div>该议题拉锯达到 ${s.max_claim_rounds} 轮，已升级为人工裁决，请你拍板。</div></div>` : ""}
+      <div><h4>📜 陈述</h4><p>${renderText(c.statement, tr && tr.statement)}</p></div>
+      ${(c.merged_from_claims || []).length > 1 ? `<div><h4>⚡ 盲审撞车</h4><div class="mut" style="font-size:12.5px;">${c.independent_blind_convergers} 位选手独立发现，合并自 ${c.merged_from_claims.map(x => `<span class="mono">${esc(x)}</span>`).join("、")}</div></div>` : ""}
+      ${grounding || corroborated ? `<div><h4>🧾 证据（${(c.grounding || []).length + (c.corroborated_grounding || []).reduce((n, m) => n + (m.grounding || []).length, 0)}）</h4>${grounding}${corroborated}</div>` : ""}
+      ${options || extraVotes ? `<div><h4>🧭 方案对比${votes ? " · 决策投票" : ""}</h4>${options}${extraVotes}</div>` : ""}
+      ${actions ? `<div><h4>⚔️ 交锋（${c.actions.length} 回合）</h4>${actions}</div>` : `<div><h4>⚔️ 交锋</h4><div class="mut" style="font-size:12.5px;">尚无同行出手</div></div>`}
+      ${c.mitigation ? `<div><h4>🛠 建议行动</h4><p>${renderText(c.mitigation, tr && tr.mitigation)}</p></div>` : ""}
+    </div>
+    ${isActive(c) && s.phase !== "blind" ? `<div class="d-foot">
+      <div class="lbl"><span>你的裁决 — 出一张牌</span><span class="mono">1-4 快捷键</span></div>
+      <div class="choices">${DEC_KEYS.map((k, i) => `<button class="ch ${k} ${pk && pk.decision === k ? "on" : ""}" data-dec="${k}"><em>${DEC[k][0]}</em>${DEC[k][1]}<kbd>${i + 1}</kbd></button>`).join("")}</div>
+      ${pk ? `<input class="note-in" id="noteIn" placeholder="可选批注（如：默认仍需 @ 机器人）" value="${esc(pk.note || "")}" />` : ""}
+    </div>` : ""}`;
+
+  const body = drawer.querySelector(".d-body");
+  if (body) body.scrollTop = keepScroll;
+  document.getElementById("dClose").onclick = closeDrawer;
+  document.getElementById("dPrev").onclick = () => stepClaim(-1);
+  document.getElementById("dNext").onclick = () => stepClaim(1);
+  drawer.querySelectorAll("[data-dec]").forEach(b => { b.onclick = (e) => pickDecision(b.dataset.dec, e); });
+  const note = document.getElementById("noteIn");
+  if (note) note.oninput = () => {
+    const cur = loadPicks(s.room_id);
+    if (cur[c.claim_id]) { cur[c.claim_id].note = note.value; savePicks(s.room_id, cur); }
+  };
+}
+function pickDecision(dec, ev) {
+  const s = STATE.snapshot;
+  if (!s || !STATE.openId) return;
+  const cid = STATE.openId;
+  const c = s.claims.find(x => x.claim_id === cid);
+  if (!c || !isActive(c) || s.phase === "blind") return;
+  const cur = loadPicks(s.room_id);
+  if (cur[cid] && cur[cid].decision === dec) {
+    delete cur[cid];
+  } else {
+    cur[cid] = { decision: dec, note: (cur[cid] && cur[cid].note) || "" };
+    if (ev && ev.clientX) xp(ev, `${DEC[dec][0]} ${DEC[dec][1]}`);
+  }
+  savePicks(s.room_id, cur);
+  const active = s.claims.filter(isActive);
+  const allDone = active.every(x => cur[x.claim_id]);
+  if (allDone && !STATE.completeToasted) { STATE.completeToasted = true; toast("🏆 全部议题裁决完成！可以复制拍板指令了"); }
+  if (!allDone) STATE.completeToasted = false;
+  renderDeck(s);
+  renderTray(s);
+  renderDrawer();
+}
+scrim.onclick = closeDrawer;
+document.addEventListener("keydown", (e) => {
+  const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA");
+  if (e.key === "Escape") { if (typing) e.target.blur(); closeDrawer(); toggleRoomMenu(false); return; }
+  if (!STATE.openId || typing || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "ArrowLeft") { e.preventDefault(); stepClaim(-1); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); stepClaim(1); }
+  else if (["1", "2", "3", "4"].includes(e.key)) { e.preventDefault(); pickDecision(DEC_KEYS[Number(e.key) - 1]); }
+});
+document.body.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-open]");
+  if (t && !drawer.contains(t)) openClaim(t.dataset.open);
+});
+
+/* ---------------- leaderboard ---------------- */
+function crownSets(models) {
+  const eligible = models.filter(m => (m.reviewed_claims || 0) > 0);
+  const out = {};
+  if (eligible.length < 2) return out;
+  const spec = { reviewed_claims: "max", rejection_rate: "min", blind_convergence_hits: "max", live_repro_groundings: "max", challenges_upheld: "max" };
+  Object.entries(spec).forEach(([k, dir]) => {
+    const vals = eligible.map(m => Number(m[k] || 0));
+    const best = dir === "max" ? Math.max(...vals) : Math.min(...vals);
+    if (dir === "max" && best <= 0) return;
+    if (vals.every(v => v === best)) return;
+    out[k] = new Set(eligible.filter(m => Number(m[k] || 0) === best).map(m => m.model));
+  });
+  return out;
+}
+function modelColor(name) {
+  let h = 0;
+  for (const ch of String(name)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return `var(--s${h % 6})`;
+}
+function renderStats() {
+  const data = STATE.statsData;
+  if (!data) return;
+  document.getElementById("statsHeadline").innerHTML = [
+    [data.rooms_scanned, "统计房间", ""],
+    [data.total_reviewed_claims, "已交叉复核议题", ""],
+    [data.total_retracted_claims, "事实被否决撤回", "var(--bad)"],
+    [`${data.overall_rejection_rate_pct}%`, "综合事实否决率", "var(--s0)"],
+  ].map(k => `<div class="kpi"><b style="color:${k[2] || "inherit"}">${k[0]}</b><span>${k[1]}</span></div>`).join("");
   const tbody = document.getElementById("statsBody");
-  if (!data.models.length) {
-    tbody.innerHTML = `<tr><td colspan="11" class="muted">暂无已复核历史数据。</td></tr>`;
+  const toggleAllBtn = document.getElementById("toggleAllStatsBtn");
+  const models = Array.isArray(data.models) ? data.models : [];
+  if (!models.length) {
+    toggleAllBtn.classList.add("hidden");
+    tbody.innerHTML = `<tr><td colspan="11" class="mut" style="text-align:center;padding:30px;">暂无已复核历史数据 — 完成第一场审议后这里会出现选手战绩。</td></tr>`;
     return;
   }
-  tbody.innerHTML = data.models.map(m => `
-    <tr>
-      <td><strong>${esc(m.model)}</strong></td>
-      <td class="num">${m.rooms_participated}</td>
-      <td class="num">${m.reviewed_claims}</td>
-      <td class="num">${m.retracted_claims}</td>
-      <td class="num"><strong>${m.rejection_rate}%</strong></td>
-      <td class="num">${m.refined_only_claims}</td>
-      <td class="num">${m.blind_convergence_hits}</td>
-      <td class="num">${m.live_repro_groundings}</td>
-      <td class="num">${m.challenges_upheld}/${m.challenges_issued}</td>
-      <td class="num">${m.over_engineering_flagged}</td>
-      <td class="num">${m.clean_override_misses}/${m.clean_overrides}</td>
-    </tr>
-  `).join("");
+  const crowns = crownSets(models);
+  const cr = (k, m, v) => crowns[k] && crowns[k].has(m.model) ? `<span class="crown">${v}</span>` : v;
+  const expandableModels = models.filter(m => Array.isArray(m.reasoning_efforts) && m.reasoning_efforts.length > 1).map(m => m.model);
+  const hasAnyExpandable = expandableModels.length > 0;
+  const allExpanded = hasAnyExpandable && expandableModels.every(name => STATE.statsExpanded.has(name));
+  toggleAllBtn.classList.toggle("hidden", !hasAnyExpandable);
+  toggleAllBtn.textContent = allExpanded ? "− 全部收起" : "＋ 全部展开";
+  const maxRate = Math.max(10, ...models.map(m => Number(m.rejection_rate || 0)));
+
+  tbody.innerHTML = models.map(m => {
+    const efforts = Array.isArray(m.reasoning_efforts) ? m.reasoning_efforts : [];
+    const canExpand = efforts.length > 1;
+    const isExp = canExpand && STATE.statsExpanded.has(m.model);
+    const effortNames = efforts.map(e => effortLabel(e.reasoning_effort)).join("、");
+    const lead = canExpand
+      ? `<button type="button" class="expand-btn ${isExp ? "expanded" : ""}" aria-expanded="${isExp}" title="${isExp ? "收起" : "展开"}不同思考强度">${isExp ? "−" : "+"}</button>`
+      : (hasAnyExpandable ? `<span class="expand-spacer"></span>` : "");
+    const suffix = canExpand
+      ? `<span class="pill" title="包含思考强度：${esc(effortNames)}">${efforts.length} 档</span>`
+      : (efforts.length === 1 ? effortBadge(efforts[0].reasoning_effort) : "");
+    const initial = String(m.model || "?").replace(/^[^a-zA-Z0-9]+/, "").charAt(0).toUpperCase() || "?";
+    const parent = `
+      <tr class="model-row ${canExpand ? "expandable" : ""}" ${canExpand ? `data-model="${esc(m.model)}"` : ""}>
+        <td><div class="model-cell">${lead}<span class="ava sm" style="--c:${modelColor(m.model)}">${esc(initial)}</span><b>${esc(m.model)}</b>${suffix}</div></td>
+        <td class="num">${m.rooms_participated}</td>
+        <td class="num">${cr("reviewed_claims", m, m.reviewed_claims)}</td>
+        <td class="num">${m.retracted_claims}</td>
+        <td class="num"><span class="rate"><i style="--w:${Math.min(100, (Number(m.rejection_rate || 0) / maxRate) * 100)}%"></i>${cr("rejection_rate", m, `<b>${m.rejection_rate}%</b>`)}</span></td>
+        <td class="num">${m.refined_only_claims}</td>
+        <td class="num">${cr("blind_convergence_hits", m, m.blind_convergence_hits)}</td>
+        <td class="num">${cr("live_repro_groundings", m, m.live_repro_groundings)}</td>
+        <td class="num">${cr("challenges_upheld", m, `${m.challenges_upheld}/${m.challenges_issued}`)}</td>
+        <td class="num">${m.over_engineering_flagged}</td>
+        <td class="num">${m.clean_override_misses}/${m.clean_overrides}</td>
+      </tr>`;
+    if (!isExp) return parent;
+    const children = efforts.map((e, i) => {
+      const last = i === efforts.length - 1;
+      const raw = Array.isArray(e.raw_models) && e.raw_models.length ? e.raw_models.join(", ") : "";
+      return `
+        <tr class="effort-row ${last ? "effort-last" : ""}">
+          <td class="effort-cell"${raw ? ` title="原始标识：${esc(raw)}"` : ""}><span class="effort-branch">${last ? "└" : "├"}</span>${effortBadge(e.reasoning_effort) || `<span class="eff">默认</span>`}</td>
+          <td class="num">${e.rooms_participated}</td>
+          <td class="num">${e.reviewed_claims}</td>
+          <td class="num">${e.retracted_claims}</td>
+          <td class="num">${e.rejection_rate}%</td>
+          <td class="num">${e.refined_only_claims}</td>
+          <td class="num">${e.blind_convergence_hits}</td>
+          <td class="num">${e.live_repro_groundings}</td>
+          <td class="num">${e.challenges_upheld}/${e.challenges_issued}</td>
+          <td class="num">${e.over_engineering_flagged}</td>
+          <td class="num">${e.clean_override_misses}/${e.clean_overrides}</td>
+        </tr>`;
+    }).join("");
+    return parent + children;
+  }).join("");
+
+  tbody.querySelectorAll(".model-row.expandable").forEach(row => {
+    row.onclick = () => {
+      if (window.getSelection && window.getSelection().toString()) return;
+      const name = row.dataset.model;
+      if (!name) return;
+      if (STATE.statsExpanded.has(name)) STATE.statsExpanded.delete(name); else STATE.statsExpanded.add(name);
+      renderStats();
+    };
+  });
 }
+async function loadStats() {
+  try {
+    const res = await fetch("/api/stats");
+    STATE.statsData = await res.json();
+    renderStats();
+  } catch (e) { toast("排行榜加载失败"); }
+}
+document.getElementById("toggleAllStatsBtn").onclick = () => {
+  const models = (STATE.statsData && STATE.statsData.models) || [];
+  const expandable = models.filter(m => Array.isArray(m.reasoning_efforts) && m.reasoning_efforts.length > 1).map(m => m.model);
+  const allExpanded = expandable.length > 0 && expandable.every(name => STATE.statsExpanded.has(name));
+  if (allExpanded) STATE.statsExpanded.clear(); else expandable.forEach(name => STATE.statsExpanded.add(name));
+  renderStats();
+};
+document.getElementById("refreshStatsBtn").onclick = loadStats;
 
 document.querySelectorAll(".tab-btn").forEach(btn => {
   btn.onclick = () => {
     STATE.view = btn.dataset.view;
-    document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("on", b === btn));
     document.getElementById("boardView").classList.toggle("hidden", STATE.view !== "board");
     document.getElementById("statsView").classList.toggle("hidden", STATE.view !== "stats");
-    renderPickerSummary();
+    if (STATE.view !== "board") closeDrawer();
+    if (STATE.snapshot) renderTray(STATE.snapshot);
     if (STATE.view === "stats") loadStats();
   };
 });
-document.getElementById("refreshStatsBtn").onclick = loadStats;
 
 initTheme();
 fetchRooms();

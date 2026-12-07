@@ -17,7 +17,11 @@ from deliberation_mcp.models import (
     ParticipantSpec,
     TranslationItemInput,
 )
-from deliberation_mcp.store import DeliberationStore
+from deliberation_mcp.store import (
+    DeliberationStore,
+    normalize_reasoning_effort,
+    split_model_reasoning_effort,
+)
 
 
 def _anchor(ref: str = "src/app.py:42", detail: str = "verified in source") -> list[Grounding]:
@@ -1023,6 +1027,228 @@ def test_cross_room_model_stats_strict_denominator_and_metrics(tmp_path: Path) -
     assert neon["reviewed_claims"] == 0  # C3 had zero peer examination!
 
 
+def test_split_model_reasoning_effort_parsing_and_preservation() -> None:
+    assert normalize_reasoning_effort("  Extra High ") == "xhigh"
+    assert normalize_reasoning_effort("MED") == "medium"
+
+    assert split_model_reasoning_effort("gpt-6.2-astra-max") == ("gpt-6.2-astra", "max")
+    assert split_model_reasoning_effort("gpt-6.2-astra") == ("gpt-6.2-astra", "default")
+    assert split_model_reasoning_effort("claude-opus-5-5-max") == ("claude-opus-5-5", "max")
+    assert split_model_reasoning_effort("gemini-4-neon-xhigh") == ("gemini-4-neon", "xhigh")
+    assert split_model_reasoning_effort("gemini-4-neon-extra-high") == ("gemini-4-neon", "xhigh")
+    assert split_model_reasoning_effort("o3-mini-high") == ("o3-mini", "high")
+    assert split_model_reasoning_effort("claude-3-7-sonnet-thinking") == (
+        "claude-3-7-sonnet",
+        "thinking",
+    )
+
+    # Non-effort model tier names must NOT be stripped
+    assert split_model_reasoning_effort("o3-mini") == ("o3-mini", "default")
+    assert split_model_reasoning_effort("gpt-4o-mini") == ("gpt-4o-mini", "default")
+    assert split_model_reasoning_effort("gemini-2.5-pro") == ("gemini-2.5-pro", "default")
+    assert split_model_reasoning_effort("qwen-max") == ("qwen-max", "default")
+    assert split_model_reasoning_effort("qwen3-max") == ("qwen3-max", "default")
+    assert split_model_reasoning_effort("mistral-medium") == ("mistral-medium", "default")
+
+    # Explicit effort or suffix on preserved tier names works cleanly
+    assert split_model_reasoning_effort("qwen3-max-high") == ("qwen3-max", "high")
+    assert split_model_reasoning_effort("qwen3-max", "high") == ("qwen3-max", "high")
+
+    # Bracketed / delimited formats & explicit reasoning_effort deduplication
+    assert split_model_reasoning_effort("Gemini 4 Neon (XHigh)") == ("Gemini 4 Neon", "xhigh")
+    assert split_model_reasoning_effort("claude-opus-5-5 [effort: max]") == (
+        "claude-opus-5-5",
+        "max",
+    )
+    assert split_model_reasoning_effort("gpt-6.2-astra@xhigh") == ("gpt-6.2-astra", "xhigh")
+    assert split_model_reasoning_effort("openai/gpt-5/high") == ("openai/gpt-5", "high")
+    assert split_model_reasoning_effort("openai/gpt-5") == ("openai/gpt-5", "default")
+    assert split_model_reasoning_effort("claude-opus-5-5-max", "max") == (
+        "claude-opus-5-5",
+        "max",
+    )
+    assert split_model_reasoning_effort("claude-opus-5-5", "Extra High") == (
+        "claude-opus-5-5",
+        "xhigh",
+    )
+
+
+def test_model_stats_consolidate_same_model_id_with_effort_breakdown(tmp_path: Path) -> None:
+    store = DeliberationStore(tmp_path / "rooms.db")
+
+    # Room 1: suffix-encoded thinking intensities (-max / -xhigh)
+    r1 = store.create_room(
+        title="Effort Stats Room 1",
+        topic="Suffix-encoded efforts.",
+        participants=[
+            ParticipantSpec(id="astra-1", model="gpt-6.2-astra-max"),
+            ParticipantSpec(id="neon-1", model="gemini-4-neon-xhigh"),
+        ],
+    )["room_id"]
+    store.commit_blind_review(
+        room_id=r1,
+        participant_id="astra-1",
+        summary="Astra max finding",
+        claims=[
+            _claim(title="Astra max verified claim", severity="P1"),
+            _claim(title="Astra max retracted claim", severity="P1"),
+        ],
+    )
+    store.commit_blind_review(
+        room_id=r1,
+        participant_id="neon-1",
+        summary="Neon xhigh finding",
+        claims=[
+            ClaimInput(
+                kind="RISK",
+                severity="P0",
+                track="correctness",
+                title="Neon live repro claim",
+                statement="Verified on live service.",
+                grounding=[
+                    Grounding(
+                        type="cmd_output",
+                        ref="repro.sh",
+                        detail="reproduced live",
+                        tier="live_repro",
+                    )
+                ],
+            )
+        ],
+    )
+    store.act_on_claim(
+        room_id=r1,
+        participant_id="neon-1",
+        claim_id="C1",
+        action="VERIFY",
+        note="Verified.",
+        grounding=_anchor("a.py:1", "verified"),
+    )
+    store.act_on_claim(
+        room_id=r1,
+        participant_id="neon-1",
+        claim_id="C2",
+        action="CHALLENGE",
+        challenge_reason="factual_error",
+        note="Refuted.",
+        grounding=_anchor("a.py:2", "false"),
+    )
+    c2_challenge_id = store.get_claim_details(room_id=r1, claim_ids=["C2"])["claims"][0]["actions"][
+        0
+    ]["id"]
+    store.act_on_claim(
+        room_id=r1,
+        participant_id="astra-1",
+        claim_id="C2",
+        action="CONCEDE",
+        note="Retracting C2.",
+        refuted_by_action_id=c2_challenge_id,
+    )
+    store.act_on_claim(
+        room_id=r1,
+        participant_id="astra-1",
+        claim_id="C3",
+        action="VERIFY",
+        note="Confirmed live bug.",
+        grounding=_anchor("b.py:5", "confirmed"),
+    )
+
+    # Room 2: same base model IDs (one default, one explicit reasoning_effort="low")
+    # PLUS same base model appearing at TWO efforts inside ONE room (rooms_participated must count distinct rooms!)
+    # PLUS a participant without `model` whose id ends with `-max` (must NOT be stripped!)
+    r2 = store.create_room(
+        title="Effort Stats Room 2",
+        topic="Explicit effort + default + same-room multi-effort.",
+        participants=[
+            ParticipantSpec(id="astra-default", model="gpt-6.2-astra"),
+            ParticipantSpec(id="astra-low", model="gpt-6.2-astra", reasoning_effort="low"),
+            ParticipantSpec(id="mad-max"),
+        ],
+    )["room_id"]
+    store.commit_blind_review(
+        room_id=r2,
+        participant_id="astra-default",
+        summary="Astra default finding",
+        claims=[_claim(title="Astra default claim 1", severity="P1")],
+    )
+    store.commit_blind_review(
+        room_id=r2,
+        participant_id="astra-low",
+        summary="Astra low finding",
+        claims=[_claim(title="Astra low claim 1", severity="P2")],
+    )
+    store.commit_blind_review(
+        room_id=r2,
+        participant_id="mad-max",
+        summary="Unlabeled participant finding",
+        claims=[_claim(title="Mad max claim", severity="P2")],
+    )
+    store.act_on_claim(
+        room_id=r2,
+        participant_id="mad-max",
+        claim_id="C1",
+        action="VERIFY",
+        note="Verified default claim.",
+        grounding=_anchor("c.py:1", "verified"),
+    )
+    store.act_on_claim(
+        room_id=r2,
+        participant_id="mad-max",
+        claim_id="C2",
+        action="VERIFY",
+        note="Verified low claim.",
+        grounding=_anchor("c.py:2", "verified"),
+    )
+    store.act_on_claim(
+        room_id=r2,
+        participant_id="astra-default",
+        claim_id="C3",
+        action="VERIFY",
+        note="Verified mad-max claim.",
+        grounding=_anchor("c.py:3", "verified"),
+    )
+
+    stats = store.get_model_stats()
+    assert stats["rooms_scanned"] == 2
+    by_model = {m["model"]: m for m in stats["models"]}
+    assert set(by_model) == {"gpt-6.2-astra", "gemini-4-neon", "mad-max"}
+
+    # gpt-6.2-astra consolidated across max (r1) + low (r2) + default (r2) -> 2 distinct rooms (NOT 3!)
+    astra = by_model["gpt-6.2-astra"]
+    assert astra["rooms_participated"] == 2
+    assert astra["reviewed_claims"] == 4  # 2 (max) + 1 (low) + 1 (default)
+    assert astra["retracted_claims"] == 1
+    assert astra["rejection_rate"] == 25.0  # 1/4 = 25% (properly weighted, NOT average of 50/0/0!)
+    assert [e["reasoning_effort"] for e in astra["reasoning_efforts"]] == ["max", "low", "default"]
+
+    efforts = {e["reasoning_effort"]: e for e in astra["reasoning_efforts"]}
+    assert efforts["max"]["rooms_participated"] == 1
+    assert efforts["max"]["reviewed_claims"] == 2
+    assert efforts["max"]["retracted_claims"] == 1
+    assert efforts["max"]["rejection_rate"] == 50.0
+    assert efforts["max"]["raw_models"] == ["gpt-6.2-astra-max"]
+
+    assert efforts["low"]["rooms_participated"] == 1
+    assert efforts["low"]["reviewed_claims"] == 1
+    assert efforts["low"]["rejection_rate"] == 0.0
+
+    assert efforts["default"]["rooms_participated"] == 1
+    assert efforts["default"]["reviewed_claims"] == 1
+    assert efforts["default"]["raw_models"] == ["gpt-6.2-astra"]
+
+    # gemini-4-neon has single effort "xhigh"
+    neon = by_model["gemini-4-neon"]
+    assert neon["rooms_participated"] == 1
+    assert neon["live_repro_groundings"] == 1
+    assert len(neon["reasoning_efforts"]) == 1
+    assert neon["reasoning_efforts"][0]["reasoning_effort"] == "xhigh"
+
+    # Participant without `model` keeps raw participant_id ("mad-max") untouched
+    mad_max = by_model["mad-max"]
+    assert mad_max["reviewed_claims"] == 1
+    assert mad_max["reasoning_efforts"][0]["reasoning_effort"] == "default"
+
+
 def test_free_exploration_brief_and_side_channel_translation_overlay(tmp_path: Path) -> None:
     store = DeliberationStore(tmp_path / "rooms.db")
     specs = _participants()[:2]
@@ -1039,6 +1265,8 @@ def test_free_exploration_brief_and_side_channel_translation_overlay(tmp_path: P
     assert created["translator_brief"] is not None
     assert "room_translation_pull" in created["translator_brief"]
     assert "room_translation_push" in created["translator_brief"]
+    assert "尽量说人话" in created["translator_brief"]
+    assert "translationese" in created["translator_brief"]
 
     brief_with_hints = store.get_brief(room_id=room_id, participant_id="opus")
     assert "NEVER an exploration boundary" in brief_with_hints["context_paths_note"]

@@ -40,7 +40,7 @@ Standard workflow for an orchestrator agent:
    `threat_model` & `non_goals` (to prevent defensive over-engineering), optional `context_paths`
    (non-binding starting hints ONLY — omit for open-ended audits), optional `translation_lang`
    (default "zh-CN", "" to disable), and dynamic `participants` (id, optional role/lens, optional
-   stance "neutral"|"skeptic"|"red_team"|"advocate", optional model).
+   stance "neutral"|"skeptic"|"red_team"|"advocate", optional model, optional reasoning_effort).
    - NEUTRAL FRAMING RULE: Never dump the orchestrator's own hypotheses, long summaries, suspected
      root causes, or preferred solutions into `topic` or participant prompts (causes anchoring bias).
    - FREE EXPLORATION RULE: Never restrict reviewers to a fixed file allowlist; let each agent
@@ -154,7 +154,8 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         """Aggregate empirical per-model accuracy and review metrics across historical rooms.
 
         Strict denominator: only claims that received substantive peer examination are counted;
-        severity/track-only REFINE updates are never counted as factual rejections.
+        severity/track-only REFINE updates are never counted as factual rejections. Same base
+        model IDs are consolidated with a nested `reasoning_efforts` breakdown.
         """
         return ledger.get_model_stats(limit_rooms=limit_rooms)
 

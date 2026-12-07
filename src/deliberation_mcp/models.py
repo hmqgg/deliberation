@@ -115,13 +115,20 @@ class ParticipantSpec(BaseModel):
         default="",
         description="Optional model label revealed only on room_finalize (e.g. claude-opus-5-5).",
     )
+    reasoning_effort: str = Field(
+        default="",
+        description=(
+            "Optional thinking/reasoning intensity label revealed on room_finalize "
+            "(e.g. 'low', 'medium', 'high', 'xhigh', 'max')."
+        ),
+    )
 
     @field_validator("id")
     @classmethod
     def _validate_id(cls, value: str) -> str:
         return _strip_non_empty(value, "participant.id", min_len=1)
 
-    @field_validator("role", "model")
+    @field_validator("role", "model", "reasoning_effort")
     @classmethod
     def _trim_optional(cls, value: str) -> str:
         return value.strip()
