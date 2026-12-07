@@ -32,9 +32,10 @@ async def test_mcp_schema_token_footprint_slimming(tmp_path: Path) -> None:
     tools = await mcp.list_tools()
 
     tool_names = {t.name for t in tools}
-    assert len(tools) == 14
+    assert len(tools) == 15
     assert "room_act_batch" not in tool_names
     assert "room_act" in tool_names
+    assert "room_signoff" in tool_names
 
     create_schema = next(t for t in tools if t.name == "room_create").input_schema
     assert "max_rounds" not in create_schema.get("properties", {})

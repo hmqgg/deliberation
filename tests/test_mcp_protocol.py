@@ -54,6 +54,7 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
                 "room_add_claim",
                 "room_complete_cross_exam",
                 "room_finalize",
+                "room_signoff",
                 "room_translation_pull",
                 "room_translation_push",
             }
@@ -321,6 +322,60 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
             for m in stats["models"]:
                 assert m["sufficient_sample"] is False
                 assert isinstance(m["rejection_rate_ci"], list) and len(m["rejection_rate_ci"]) == 2
+
+            # Stage 3 (C28): room_signoff read/write round-trip over stdio MCP
+            empty_signoff = _extract_json(
+                await session.call_tool("room_signoff", {"room_id": room_id})
+            )
+            assert empty_signoff["signed_off"] is False
+            assert empty_signoff["decisions"] == {}
+
+            saved_signoff = _extract_json(
+                await session.call_tool(
+                    "room_signoff",
+                    {
+                        "room_id": room_id,
+                        "decisions": {
+                            "C1": "adopt",
+                            "C2": {"decision": "modify", "note": "Keep TTL cap at 5m"},
+                        },
+                        "summary": "Proceed with versioned keys and bounded TTL.",
+                    },
+                )
+            )
+            assert saved_signoff["signed_off"] is True
+            assert saved_signoff["decision_count"] == 2
+            assert saved_signoff["counts"]["adopt"] == 1
+            assert saved_signoff["counts"]["modify"] == 1
+            assert saved_signoff["decisions"]["C2"]["note"] == "Keep TTL cap at 5m"
+            assert "ADOPT WITH MODIFICATION" in saved_signoff["markdown_checklist"]
+
+            read_back = _extract_json(
+                await session.call_tool("room_signoff", {"room_id": room_id})
+            )
+            assert read_back["signed_off"] is True
+            assert read_back["summary"] == "Proceed with versioned keys and bounded TTL."
+            assert set(read_back["decisions"].keys()) == {"C1", "C2"}
+
+            # Finalized room_board surfaces persisted human_signoff for downstream agents
+            post_signoff_board = _extract_json(
+                await session.call_tool("room_board", {"room_id": room_id})
+            )
+            assert post_signoff_board["human_signoff"]["signed_off"] is True
+            assert post_signoff_board["human_signoff"]["decision_count"] == 2
+
+            # Explicit clear removes a pick cleanly
+            updated_signoff = _extract_json(
+                await session.call_tool(
+                    "room_signoff",
+                    {
+                        "room_id": room_id,
+                        "decisions": {"C1": "adopt", "C2": "clear"},
+                    },
+                )
+            )
+            assert set(updated_signoff["decisions"].keys()) == {"C1"}
+            assert updated_signoff["summary"] == "Proceed with versioned keys and bounded TTL."
 
 
 def _extract_error_text(result: object) -> str:

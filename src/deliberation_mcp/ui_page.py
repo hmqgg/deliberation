@@ -359,7 +359,18 @@ UI_HTML = r"""<!doctype html>
   .bubble.VERIFY .bd { border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); }
   .bubble .hd { display: flex; gap: 6px; align-items: center; margin-bottom: 3px; font-size: 11.5px; color: var(--mut); flex-wrap: wrap; }
   .bubble .hd b { color: var(--fg); }
+  .act-evi-list { margin-top: 7px; display: flex; flex-direction: column; gap: 5px; }
+  .act-evi { display: flex; gap: 7px; align-items: flex-start; padding: 6px 8px; border-radius: 8px; background: var(--bg2); border: 1px dashed var(--line); font-size: 11.5px; }
+  .act-evi code { font-size: 11px; word-break: break-all; color: var(--fg); }
+  .act-evi .ed { color: var(--mut); margin-top: 2px; }
+  .vote-notes { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .vote-note { display: flex; gap: 8px; align-items: flex-start; padding: 7px 9px; border-radius: 9px; background: var(--card); border: 1px dashed var(--line); font-size: 12px; }
+  .vote-note .vn-body { flex: 1; min-width: 0; }
+  .adr-box { margin-top: 14px; }
+  .adr-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .adr-pre { margin: 10px 0 0; padding: 14px; border-radius: 12px; background: var(--bg2); border: 1px solid var(--line); font: 12px/1.55 var(--mono); white-space: pre-wrap; word-break: break-word; max-height: 460px; overflow: auto; }
   .d-foot { padding: 14px 20px calc(14px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--line); background: var(--card); }
+  .d-foot.inactive { color: var(--mut); font-size: 12.5px; text-align: center; }
   .d-foot .lbl { font-size: 12px; color: var(--mut); margin-bottom: 8px; display: flex; justify-content: space-between; gap: 8px; }
   .choices { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
   .ch { border: 1.5px solid var(--line); background: var(--bg2); border-radius: 12px; padding: 9px 4px; font-weight: 700; font-size: 13px;
@@ -375,11 +386,16 @@ UI_HTML = r"""<!doctype html>
 
   /* ---------- tray ---------- */
   .tray { position: sticky; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); width: fit-content; max-width: 100%; margin: 26px auto 0; z-index: 20;
-    display: flex; align-items: center; gap: 14px; background: color-mix(in srgb, var(--card) 90%, transparent); backdrop-filter: blur(12px);
-    border: 1px solid var(--line); border-radius: 18px; padding: 9px 10px 9px 12px; box-shadow: var(--shadow); }
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap; background: color-mix(in srgb, var(--card) 92%, transparent); backdrop-filter: blur(12px);
+    border: 1px solid var(--line); border-radius: 18px; padding: 9px 12px; box-shadow: var(--shadow); }
   .tray.complete { border-color: color-mix(in srgb, var(--gold) 60%, var(--line)); box-shadow: var(--shadow), 0 0 0 4px color-mix(in srgb, var(--gold) 14%, transparent); }
   .tray .txt { font-size: 12.5px; line-height: 1.35; white-space: nowrap; }
   .tray .txt b { font-size: 13.5px; }
+  .tray-summary-in { border: 1px solid var(--line); background: var(--bg2); border-radius: 10px; padding: 6px 10px; font-size: 12px; width: 200px; max-width: 100%; }
+  .save-state { font-size: 11px; font-family: var(--mono); color: var(--mut); white-space: nowrap; }
+  .save-state.saved { color: var(--ok); }
+  .save-state.saving { color: var(--info); }
+  .save-state.err { color: var(--bad); }
   .go { border: none; border-radius: 12px; padding: 9px 14px; font-weight: 800; background: linear-gradient(135deg, var(--gold), #ff9f43); color: #1a1205; white-space: nowrap; }
   .go:disabled { opacity: .4; cursor: not-allowed; }
   .ghostbtn { border: none; background: none; color: var(--mut); font-size: 12px; padding: 4px 6px; }
@@ -409,6 +425,8 @@ UI_HTML = r"""<!doctype html>
   .rate { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; }
   .rate i { width: 54px; height: 6px; border-radius: 99px; background: var(--bg2); position: relative; overflow: hidden; display: inline-block; }
   .rate i::after { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--w); background: var(--bad); border-radius: 99px; }
+  .ci-sub { display: block; font-size: 10.5px; font-family: var(--mono); color: var(--dim); margin-top: 2px; }
+  .low-sample { font-size: 10px; padding: 1px 6px; border-radius: 6px; border: 1px dashed color-mix(in srgb, var(--warn) 60%, var(--line)); color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); white-space: nowrap; }
 
   /* ---------- misc ---------- */
   .toast { position: fixed; top: calc(18px + env(safe-area-inset-top, 0px)); left: 50%; transform: translate(-50%, -90px); background: var(--fg); color: var(--bg);
@@ -526,6 +544,8 @@ UI_HTML = r"""<!doctype html>
             <div class="panel" id="bordaPanel"></div>
             <div class="panel" id="telemetryPanel"></div>
           </div>
+          <div class="panel hidden" id="decisionVotesPanel" style="margin-top:14px;"></div>
+          <div class="panel adr-box" id="adrPreviewPanel"></div>
         </div>
       </div>
 
@@ -592,6 +612,7 @@ const STATE = {
   track: "all",
   showArchive: false,
   bordaAll: false,
+  adrPreviewOpen: false,
   topicOpen: false,
   summaryOpen: new Set(),
   openId: null,
@@ -600,6 +621,15 @@ const STATE = {
   prevStatus: {},
   seenFeedSeq: null,
   completeToasted: false,
+  signoffByRoom: {},
+  signoffDirty: false,
+  signoffSaveTimer: null,
+  signoffStatus: "idle",
+  signoffStatusText: "",
+  migratedRooms: new Set(),
+  pendingDrawerRender: false,
+  pendingTrayRender: false,
+  streamSettled: false,
   statsData: null,
   statsExpanded: new Set(),
   sse: null,
@@ -618,7 +648,7 @@ const SIGN = {
 };
 const DEC = { adopt: ["✓", "采纳"], modify: ["✎", "改法采纳"], defer: ["⏸", "暂缓"], reject: ["✕", "否决"] };
 const DEC_KEYS = ["adopt", "modify", "defer", "reject"];
-const SEV_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 };
+const SEV_RANK = { P0: 0, P1: 1, P2: 2, INFO: 3, P3: 3 };
 const CONS_RANK = { unanimous: 0, majority: 1, minority: 2 };
 
 /* ---------------- helpers ---------------- */
@@ -720,12 +750,161 @@ function statusLabel(c) {
   return STATUS[c.status] || c.status;
 }
 
-/* ---------------- picks (human sign-off) ---------------- */
+/* ---------------- picks (SQLite-backed human sign-off) ---------------- */
 function picksKey(roomId) { return `delib_picks_${roomId}`; }
-function loadPicks(roomId) {
-  try { return JSON.parse(lsGet(picksKey(roomId), "{}") || "{}"); } catch (e) { return {}; }
+function loadLegacyPicks(roomId) {
+  try {
+    const raw = JSON.parse(lsGet(picksKey(roomId), "{}") || "{}");
+    return raw && typeof raw === "object" ? raw : {};
+  } catch (e) { return {}; }
 }
-function savePicks(roomId, picks) { lsSet(picksKey(roomId), JSON.stringify(picks)); }
+function saveLegacyPicks(roomId, picks) { lsSet(picksKey(roomId), JSON.stringify(picks || {})); }
+function isEditingInside(el) {
+  const active = document.activeElement;
+  if (!active || !el) return false;
+  return el.contains(active) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA");
+}
+function fmtClock(tsSec) {
+  if (!tsSec) return "";
+  const d = new Date(Number(tsSec) * 1000);
+  const pad = n => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function prunePicksForSnapshot(s, rawPicks) {
+  const out = {};
+  if (!rawPicks || typeof rawPicks !== "object") return out;
+  const activeIds = new Set((s && s.claims ? s.claims : []).filter(isActive).map(c => c.claim_id));
+  Object.entries(rawPicks).forEach(([cid, val]) => {
+    if (!activeIds.has(cid) || !val || !DEC[val.decision]) return;
+    out[cid] = { decision: val.decision, note: String(val.note || "") };
+  });
+  return out;
+}
+function ensureRoomSignoffState(roomId) {
+  if (!STATE.signoffByRoom[roomId]) {
+    STATE.signoffByRoom[roomId] = { decisions: {}, summary: "", updated_at: null, signed_off: false, markdown_checklist: "" };
+  }
+  return STATE.signoffByRoom[roomId];
+}
+function loadPicks(roomId) {
+  const st = ensureRoomSignoffState(roomId);
+  if (STATE.snapshot && STATE.snapshot.room_id === roomId) {
+    return prunePicksForSnapshot(STATE.snapshot, st.decisions);
+  }
+  return { ...(st.decisions || {}) };
+}
+function updateSaveStatusBadge() {
+  const el = document.getElementById("signoffSaveState");
+  if (!el) return;
+  el.className = "save-state" + (STATE.signoffStatus === "saved" ? " saved" : (STATE.signoffStatus === "saving" ? " saving" : (STATE.signoffStatus === "error" ? " err" : "")));
+  el.textContent = STATE.signoffStatusText || "";
+}
+function hydrateSignoffFromSnapshot(s) {
+  if (!s || !s.room_id) return;
+  const roomId = s.room_id;
+  if (STATE.signoffDirty) {
+    const st = ensureRoomSignoffState(roomId);
+    st.decisions = prunePicksForSnapshot(s, st.decisions);
+    return;
+  }
+  const hs = s.human_signoff || null;
+  if (hs && hs.signed_off) {
+    const clean = prunePicksForSnapshot(s, hs.decisions || {});
+    STATE.signoffByRoom[roomId] = {
+      decisions: clean,
+      summary: String(hs.summary || ""),
+      updated_at: hs.updated_at || null,
+      signed_off: true,
+      markdown_checklist: String(hs.markdown_checklist || ""),
+    };
+    saveLegacyPicks(roomId, clean);
+    STATE.signoffStatus = "saved";
+    STATE.signoffStatusText = hs.updated_at ? `已保存到 SQLite ${fmtClock(hs.updated_at)}` : "已保存到 SQLite";
+    return;
+  }
+  if (!STATE.migratedRooms.has(roomId) && s.claims_visible && s.phase !== "blind") {
+    STATE.migratedRooms.add(roomId);
+    const legacy = prunePicksForSnapshot(s, loadLegacyPicks(roomId));
+    if (Object.keys(legacy).length > 0) {
+      STATE.signoffByRoom[roomId] = {
+        decisions: legacy,
+        summary: "",
+        updated_at: null,
+        signed_off: true,
+        markdown_checklist: "",
+      };
+      scheduleSignoffSave(roomId, false);
+      return;
+    }
+  }
+  STATE.signoffByRoom[roomId] = { decisions: {}, summary: "", updated_at: null, signed_off: false, markdown_checklist: "" };
+  STATE.signoffStatus = "idle";
+  STATE.signoffStatusText = "";
+}
+function scheduleSignoffSave(roomId, immediate = false) {
+  if (!roomId) return;
+  STATE.signoffDirty = true;
+  STATE.signoffStatus = "saving";
+  STATE.signoffStatusText = "保存中…";
+  updateSaveStatusBadge();
+  if (STATE.signoffSaveTimer) { clearTimeout(STATE.signoffSaveTimer); STATE.signoffSaveTimer = null; }
+  if (immediate) {
+    persistSignoffNow(roomId);
+  } else {
+    STATE.signoffSaveTimer = setTimeout(() => {
+      STATE.signoffSaveTimer = null;
+      persistSignoffNow(roomId);
+    }, 420);
+  }
+}
+async function persistSignoffNow(roomId) {
+  const s = STATE.snapshot;
+  const st = ensureRoomSignoffState(roomId);
+  const pruned = s && s.room_id === roomId ? prunePicksForSnapshot(s, st.decisions) : { ...(st.decisions || {}) };
+  st.decisions = pruned;
+  saveLegacyPicks(roomId, pruned);
+  STATE.signoffStatus = "saving";
+  STATE.signoffStatusText = "保存中…";
+  updateSaveStatusBadge();
+  try {
+    const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/signoff`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decisions: pruned, summary: String(st.summary || "") }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || data.error || `HTTP ${res.status}`);
+    STATE.signoffByRoom[roomId] = {
+      decisions: data.decisions || {},
+      summary: String(data.summary || ""),
+      updated_at: data.updated_at || null,
+      signed_off: Boolean(data.signed_off),
+      markdown_checklist: String(data.markdown_checklist || ""),
+    };
+    saveLegacyPicks(roomId, data.decisions || {});
+    if (STATE.snapshot && STATE.snapshot.room_id === roomId) {
+      STATE.snapshot.human_signoff = data;
+      if (data.seq != null) STATE.snapshot.seq = data.seq;
+    }
+    STATE.signoffDirty = false;
+    STATE.signoffStatus = data.signed_off ? "saved" : "idle";
+    STATE.signoffStatusText = data.signed_off
+      ? (data.updated_at ? `已保存到 SQLite ${fmtClock(data.updated_at)}` : "已保存到 SQLite")
+      : "已清空";
+    updateSaveStatusBadge();
+    if (STATE.snapshot && STATE.snapshot.room_id === roomId) {
+      renderControls(STATE.snapshot);
+      if (!isEditingInside(document.getElementById("tray"))) renderTray(STATE.snapshot);
+      renderDeck(STATE.snapshot);
+    }
+    fetch("/api/rooms").then(r => r.json()).then(list => { STATE.rooms = list; renderRoomMenu(); }).catch(() => {});
+  } catch (e) {
+    STATE.signoffStatus = "error";
+    STATE.signoffStatusText = "保存失败";
+    updateSaveStatusBadge();
+    toast(`⚠️ SQLite 保存失败：${e && e.message ? e.message : "网络错误"}`);
+  }
+}
 
 /* ---------------- theme ---------------- */
 function initTheme() {
@@ -780,12 +959,21 @@ function renderRoomMenu() {
   menu.innerHTML = STATE.rooms.map(r => `
     <button class="room-opt ${r.room_id === STATE.currentRoomId ? "on" : ""}" data-rid="${esc(r.room_id)}" role="option">
       <span class="ro-icon">${phaseIcon(r)}</span>
-      <span class="ro-main"><b>${esc(r.title)}</b><span>${esc(r.room_id)} · ${esc(r.mode)} · ${r.claim_count} 议题</span></span>
+      <span class="ro-main"><b>${esc(r.title)}</b><span>${esc(r.room_id)} · ${esc(r.mode)} · ${r.claim_count} 议题${r.human_signed_off ? ` · ✍ ${r.human_signoff_count} 已裁决` : ""}</span></span>
       <span class="pill">${esc(roomStatusText(r))}</span>
     </button>`).join("");
   menu.querySelectorAll(".room-opt").forEach(b => {
     b.onclick = () => { toggleRoomMenu(false); selectRoom(b.dataset.rid, true); };
   });
+}
+function setView(view) {
+  STATE.view = view;
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("on", b.dataset.view === view));
+  document.getElementById("boardView").classList.toggle("hidden", view !== "board");
+  document.getElementById("statsView").classList.toggle("hidden", view !== "stats");
+  if (view !== "board") closeDrawer();
+  if (STATE.snapshot) renderTray(STATE.snapshot);
+  if (view === "stats") loadStats();
 }
 function toggleRoomMenu(force) {
   const menu = document.getElementById("roomMenu");
@@ -800,6 +988,7 @@ document.addEventListener("click", (e) => {
 
 function connectStream() {
   if (STATE.sse) { STATE.sse.close(); STATE.sse = null; }
+  STATE.streamSettled = false;
   if (!STATE.currentRoomId) return;
   const url = `/api/rooms/${encodeURIComponent(STATE.currentRoomId)}/stream?god_mode=${STATE.godMode ? 1 : 0}`;
   const es = new EventSource(url);
@@ -808,23 +997,54 @@ function connectStream() {
     renderSnapshot();
     fetch("/api/rooms").then(r => r.json()).then(list => { STATE.rooms = list; renderRoomMenu(); }).catch(() => {});
   });
-  es.onerror = () => {
+  es.addEventListener("settled", e => {
+    STATE.streamSettled = true;
+    es.close();
+    if (STATE.sse === es) STATE.sse = null;
+    if (STATE.snapshot) renderControls(STATE.snapshot);
+  });
+  es.addEventListener("error", e => {
+    if (typeof e.data === "string" && e.data.trim()) {
+      let info = {};
+      try { info = JSON.parse(e.data); } catch (err) {}
+      es.close();
+      if (STATE.sse === es) STATE.sse = null;
+      const b = document.getElementById("sseBadge");
+      b.className = "live err";
+      document.getElementById("sseText").textContent = info.error === "ROOM_NOT_FOUND" ? "房间不存在" : (info.error || "连接错误");
+      document.getElementById("roomContent").classList.add("hidden");
+      const empty = document.getElementById("emptyState");
+      empty.classList.remove("hidden");
+      empty.innerHTML = `<em>⚠️</em><div style="font-size:16px;font-weight:700;">无法加载房间 <code>${esc(STATE.currentRoomId)}</code></div><div class="mut" style="margin-top:6px;font-size:13px;">${info.error === "ROOM_NOT_FOUND" ? "该房间不存在或已被删除，请在左上角切换其他房间。" : esc(info.error || "流已关闭")}</div>`;
+      return;
+    }
+    if (STATE.sse !== es) return;
     const b = document.getElementById("sseBadge");
     b.className = "live err";
     document.getElementById("sseText").textContent = "重连中…";
-  };
+  });
   STATE.sse = es;
 }
 function selectRoom(roomId, pushUrl) {
+  if (STATE.signoffSaveTimer) { clearTimeout(STATE.signoffSaveTimer); STATE.signoffSaveTimer = null; }
+  if (STATE.view !== "board") setView("board");
   STATE.currentRoomId = roomId;
   STATE.snapshot = null;
   STATE.openId = null;
+  STATE.filter = "all";
+  STATE.track = "all";
   STATE.seenClaims = null;
   STATE.prevStatus = {};
   STATE.seenFeedSeq = null;
   STATE.showArchive = false;
+  STATE.adrPreviewOpen = false;
   STATE.topicOpen = false;
   STATE.completeToasted = false;
+  STATE.signoffDirty = false;
+  STATE.signoffStatus = "idle";
+  STATE.signoffStatusText = "";
+  STATE.pendingDrawerRender = false;
+  STATE.pendingTrayRender = false;
   STATE.summaryOpen = new Set();
   closeDrawer();
   if (pushUrl) history.replaceState(null, "", `/rooms/${encodeURIComponent(roomId)}`);
@@ -844,6 +1064,8 @@ function renderSnapshot() {
   if (!s) return;
   document.getElementById("emptyState").classList.add("hidden");
   document.getElementById("roomContent").classList.remove("hidden");
+
+  hydrateSignoffFromSnapshot(s);
 
   const firstLoad = STATE.seenClaims === null;
   if (firstLoad) STATE.seenClaims = new Set(s.claims.map(c => c.claim_id));
@@ -865,11 +1087,22 @@ function renderSnapshot() {
     renderLog(s);
     renderAftermath(s);
   }
-  renderTray(s);
+  const trayEl = document.getElementById("tray");
+  if (isEditingInside(trayEl)) {
+    STATE.pendingTrayRender = true;
+    updateSaveStatusBadge();
+  } else {
+    STATE.pendingTrayRender = false;
+    renderTray(s);
+  }
   renderRoomMenu();
   if (STATE.openId) {
-    const focused = document.activeElement;
-    if (!(focused && focused.classList && focused.classList.contains("note-in"))) renderDrawer();
+    if (isEditingInside(drawer)) {
+      STATE.pendingDrawerRender = true;
+    } else {
+      STATE.pendingDrawerRender = false;
+      renderDrawer();
+    }
   }
 
   s.claims.forEach(c => { STATE.seenClaims.add(c.claim_id); STATE.prevStatus[c.claim_id] = statusKey(c); });
@@ -1124,14 +1357,17 @@ function renderVault(s) {
 
 /* ---------------- deck ---------------- */
 function filterDefs(s) {
+  const picks = loadPicks(s.room_id);
   return [
     ["all", "全部", () => true],
     ["hot", "🔥 必看", c => c.severity === "P0" || c.status === "contested" || c.stalemate || c.consensus_tier === "minority"],
     ["contested", "⚔️ 争议 / 熔断", c => c.status === "contested" || c.stalemate, true],
-    ["uni", "🎯 全票", c => c.consensus_tier === "unanimous"],
-    ["minor", "🦄 少数派", c => c.consensus_tier === "minority"],
+    ["unanimous", "🎯 全票", c => c.consensus_tier === "unanimous"],
+    ["majority", "🤝 多数", c => c.consensus_tier === "majority"],
+    ["minority", "🦄 少数派", c => c.consensus_tier === "minority"],
+    ["tradeoff", "⚖ 权衡", c => c.status === "tradeoff"],
     ["live", "🔬 实锤", c => c.highest_verification_tier === "live_repro"],
-    ["todo", "⏳ 待我裁决", c => !loadPicks(s.room_id)[c.claim_id]],
+    ["todo", "⏳ 待我裁决", c => !picks[c.claim_id]],
   ];
 }
 function currentList(s) {
@@ -1146,7 +1382,7 @@ function currentList(s) {
 }
 function cardHtml(c, picks, i) {
   const [n, d] = String(c.consensus_ratio || "0/0").split("/").map(x => parseInt(x, 10) || 0);
-  const pk = picks[c.claim_id];
+  const pk = isActive(c) ? picks[c.claim_id] : null;
   const isNew = !STATE.seenClaims.has(c.claim_id);
   const prev = STATE.prevStatus[c.claim_id];
   const changed = prev && prev !== statusKey(c);
@@ -1254,6 +1490,51 @@ function renderAftermath(s) {
   ];
   document.getElementById("telemetryPanel").innerHTML = `<h3>🧪 反从众成就</h3><div class="tiles">${tiles.map(x =>
     `<div class="tile ${x[1] ? "" : "zero"}"><em>${x[0]}</em><b style="color:${x[1] ? x[3] : "inherit"}">${x[1] ?? 0}</b><span>${x[2]}</span></div>`).join("")}</div>`;
+
+  const dvPanel = document.getElementById("decisionVotesPanel");
+  const dVotes = s.verdict.decision_votes || {};
+  const dNotes = s.verdict.decision_vote_notes || {};
+  const dvKeys = Object.keys(dVotes);
+  if (dvKeys.length) {
+    dvPanel.classList.remove("hidden");
+    dvPanel.innerHTML = `<h3>🗳 决策投票汇总</h3>${dvKeys.map(cid => {
+      const c = byId[cid];
+      const tallies = Object.entries(dVotes[cid] || {}).sort((a, b) => b[1].length - a[1].length);
+      const notes = Array.isArray(dNotes[cid]) ? dNotes[cid] : [];
+      return `<div class="opt" style="margin-bottom:8px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button class="clink" data-open="${esc(cid)}">${esc(cid)}</button>
+          <b>${esc(c ? claimTitle(c) : cid)}</b>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+          ${tallies.map(([opt, voters], idx) => `<span class="badge ${idx === 0 ? "gold" : ""}">${esc(opt)} · ${voters.length} 票 (${voters.map(v => esc(seatOf(v) || v)).join(", ")})</span>`).join("")}
+        </div>
+        ${notes.length ? `<div class="vote-notes">${notes.map(n => `<div class="vote-note">${ava(seatOf(n.actor), "xs")}<div class="vn-body"><b>${esc(seatName(s, seatOf(n.actor)))}</b> <span class="pill">${esc(n.option)}</span><div class="mut" style="margin-top:2px;">${esc(n.note)}</div></div></div>`).join("")}</div>` : ""}
+      </div>`;
+    }).join("")}`;
+  } else {
+    dvPanel.classList.add("hidden");
+    dvPanel.innerHTML = "";
+  }
+
+  const adrPanel = document.getElementById("adrPreviewPanel");
+  const mdOrig = String(s.verdict.markdown_report || "");
+  const mdZh = String(s.verdict.markdown_report_translated || "");
+  let mdShown = mdOrig;
+  let mdModeLabel = "原文";
+  if (STATE.langMode === "zh" && mdZh) {
+    mdShown = mdZh;
+    mdModeLabel = "中文";
+  } else if (STATE.langMode === "bilingual" && mdZh) {
+    mdShown = `${mdZh}\n\n---\n\n${mdOrig}`;
+    mdModeLabel = "双语";
+  }
+  adrPanel.innerHTML = `<div class="adr-head">
+      <h3 style="margin:0;">📄 Markdown ADR 预览 <span class="pill">${mdModeLabel}</span></h3>
+      <button class="btn" id="adrPreviewToggle">${STATE.adrPreviewOpen ? "收起 ADR ▴" : "展开 ADR 预览 ▾"}</button>
+    </div>
+    ${STATE.adrPreviewOpen ? `<pre class="adr-pre">${esc(mdShown)}</pre>` : ""}`;
+  document.getElementById("adrPreviewToggle").onclick = () => { STATE.adrPreviewOpen = !STATE.adrPreviewOpen; renderAftermath(s); };
 }
 
 /* ---------------- tray ---------------- */
@@ -1262,35 +1543,65 @@ function renderTray(s) {
   const active = s.claims_visible ? s.claims.filter(isActive) : [];
   if (STATE.view !== "board" || !active.length || s.phase === "blind") { tray.classList.add("hidden"); return; }
   tray.classList.remove("hidden");
+  const st = ensureRoomSignoffState(s.room_id);
   const picks = loadPicks(s.room_id);
   const done = active.filter(c => picks[c.claim_id]).length;
   const total = active.length;
   const cnt = k => active.filter(c => picks[c.claim_id] && picks[c.claim_id].decision === k).length;
   const complete = done === total;
+  const hasAny = done > 0 || Boolean((st.summary || "").trim());
   tray.classList.toggle("complete", complete);
+  const saveCls = STATE.signoffStatus === "saved" ? " saved" : (STATE.signoffStatus === "saving" ? " saving" : (STATE.signoffStatus === "error" ? " err" : ""));
   tray.innerHTML = `<span style="color:var(--fg)">${ring(total ? done / total : 0, "var(--gold)", 42, `${Math.round((total ? done / total : 0) * 100)}%`)}</span>
     <div class="txt"><b>${complete ? "🏆 全部裁决完成" : `人类裁决 ${done}/${total}`}</b><br/><span class="mut">✓ ${cnt("adopt")} · ✎ ${cnt("modify")} · ⏸ ${cnt("defer")} · ✕ ${cnt("reject")}</span></div>
-    ${done ? `<button class="ghostbtn" id="clearPicksBtn" title="清空本房间所有裁决">清空</button>` : ""}
-    <button class="go" id="copyPicksBtn" ${done ? "" : "disabled"}>📋 复制拍板指令回 T3</button>`;
+    <input class="tray-summary-in" id="signoffSummaryIn" placeholder="房间总评/拍板备注（写入 SQLite）" value="${esc(st.summary || "")}" />
+    <span class="save-state${saveCls}" id="signoffSaveState">${esc(STATE.signoffStatusText || "")}</span>
+    <button class="btn" id="saveSignoffBtn" title="立即保存到 SQLite">💾 保存</button>
+    ${hasAny ? `<button class="ghostbtn" id="clearPicksBtn" title="清空本房间所有裁决">清空</button>` : ""}
+    <button class="go" id="copyPicksBtn" ${hasAny ? "" : "disabled"}>📋 复制拍板指令回 T3</button>`;
+  const sumIn = document.getElementById("signoffSummaryIn");
+  sumIn.oninput = () => {
+    const curSt = ensureRoomSignoffState(s.room_id);
+    curSt.summary = sumIn.value;
+    scheduleSignoffSave(s.room_id, false);
+  };
+  sumIn.onblur = () => {
+    if (STATE.pendingTrayRender && STATE.snapshot) {
+      STATE.pendingTrayRender = false;
+      renderTray(STATE.snapshot);
+    }
+  };
+  document.getElementById("saveSignoffBtn").onclick = () => scheduleSignoffSave(s.room_id, true);
   const clr = document.getElementById("clearPicksBtn");
   if (clr) clr.onclick = () => {
-    if (clr.dataset.armed) { savePicks(s.room_id, {}); STATE.completeToasted = false; renderSnapshot(); toast("已清空本房间裁决"); return; }
+    if (clr.dataset.armed) {
+      STATE.migratedRooms.add(s.room_id);
+      saveLegacyPicks(s.room_id, {});
+      STATE.signoffByRoom[s.room_id] = { decisions: {}, summary: "", updated_at: null, signed_off: false, markdown_checklist: "" };
+      STATE.completeToasted = false;
+      scheduleSignoffSave(s.room_id, true);
+      renderSnapshot();
+      toast("已清空本房间裁决");
+      return;
+    }
     clr.dataset.armed = "1"; clr.textContent = "再点一次确认"; clr.style.color = "var(--bad)";
     setTimeout(() => { if (clr.isConnected) { delete clr.dataset.armed; clr.textContent = "清空"; clr.style.color = ""; } }, 2500);
   };
   document.getElementById("copyPicksBtn").onclick = () => copyPicks(s);
 }
 function copyPicks(s) {
+  const st = ensureRoomSignoffState(s.room_id);
   const picks = loadPicks(s.room_id);
-  const byId = Object.fromEntries(s.claims.map(c => [c.claim_id, c]));
+  const byId = Object.fromEntries(s.claims.filter(isActive).map(c => [c.claim_id, c]));
   const lines = [`[Human Sign-off for ${s.room_id} — ${s.title}]`];
+  if (st.summary && st.summary.trim()) lines.push(`Summary: ${st.summary.trim()}`);
   const groups = { adopt: [], modify: [], defer: [], reject: [] };
   Object.entries(picks).forEach(([cid, p]) => {
-    if (!groups[p.decision]) return;
     const claim = byId[cid];
-    const title = claim ? claimTitle(claim) : "";
+    if (!claim || !groups[p.decision]) return;
+    const title = claimTitle(claim);
     const note = p.note && p.note.trim() ? ` — ${p.note.trim()}` : "";
-    groups[p.decision].push(`${cid} (${title})${note}`);
+    groups[p.decision].push(`[ ] ${cid} [${claim.severity}] (${title})${note}`);
   });
   if (groups.adopt.length) lines.push("- ADOPT:\n  - " + groups.adopt.join("\n  - "));
   if (groups.modify.length) lines.push("- ADOPT WITH MODIFICATION:\n  - " + groups.modify.join("\n  - "));
@@ -1333,9 +1644,11 @@ function renderDrawer(resetScroll) {
   const trG = tr && Array.isArray(tr.grounding_details) ? tr.grounding_details : null;
   const trO = tr && Array.isArray(tr.options) ? tr.options : null;
   const picks = loadPicks(s.room_id);
-  const pk = picks[c.claim_id];
+  const pk = isActive(c) ? picks[c.claim_id] : null;
   const idx = STATE.lastList.indexOf(c.claim_id);
   const votes = s.verdict && s.verdict.decision_votes ? s.verdict.decision_votes[c.claim_id] : null;
+  const voteNotes = s.verdict && s.verdict.decision_vote_notes && Array.isArray(s.verdict.decision_vote_notes[c.claim_id])
+    ? s.verdict.decision_vote_notes[c.claim_id] : [];
   drawer.style.setProperty("--r", sevColor(c.severity));
   const sevText = c.original_severity && c.original_severity !== c.severity ? `${c.original_severity}→${c.severity}` : c.severity;
 
@@ -1346,15 +1659,15 @@ function renderDrawer(resetScroll) {
     </div></div>`).join("");
   const corroborated = (c.corroborated_grounding || []).flatMap(mg => (mg.grounding || []).map(g => `
     <div class="evi">${tierTag(g.tier || "static")}<div style="min-width:0;">
-      <span class="badge" style="padding:0 6px;margin-bottom:3px;">⚡ 并入自 ${esc(mg.from_claim_id)} · ${esc(seatOf(mg.from_label) || mg.from_label)}</span><br/>
-      <code>${esc(g.ref)}</code><div class="ed">${esc(g.detail)}</div>
+      <span class="badge" style="padding:0 6px;margin-bottom:3px;">⚡ 并入自 ${esc(mg.from_claim_id)} · ${esc(mg.from_label || "")}</span><br/>
+      <code>${esc(g.ref)}</code><div class="ed"><span class="mono" style="font-size:10.5px;color:var(--s0);">${esc(g.type || "")}</span> ${esc(g.detail)}</div>
     </div></div>`)).join("");
   const options = (c.options || []).map((o, oi) => {
     const ot = trO && trO[oi];
-    const optName = o.option;
+    const optName = String(o.option || "").trim();
     let voteHtml = "";
     if (votes) {
-      const key = Object.keys(votes).find(k => k === optName);
+      const key = Object.keys(votes).find(k => k.trim().toLowerCase() === optName.toLowerCase());
       const voters = key ? votes[key] : [];
       if (voters && voters.length) voteHtml = `<div class="votes">🗳 ${voters.map(v => ava(seatOf(v), "xs")).join("")} <span>${voters.length} 票</span></div>`;
     }
@@ -1366,15 +1679,24 @@ function renderDrawer(resetScroll) {
     extraVotes = Object.entries(votes).map(([opt, voters]) =>
       `<div class="opt"><b>${esc(opt)}</b><div class="votes">🗳 ${voters.map(v => ava(seatOf(v), "xs")).join("")} <span>${voters.length} 票</span></div></div>`).join("");
   }
+  const voteNotesHtml = voteNotes.length ? `<div class="vote-notes">${voteNotes.map(n =>
+    `<div class="vote-note">${ava(seatOf(n.actor), "xs")}<div class="vn-body"><b>${esc(seatName(s, seatOf(n.actor)))}</b> <span class="pill">${esc(n.option)}</span><div class="mut" style="margin-top:2px;">${esc(n.note)}</div></div></div>`).join("")}</div>` : "";
   const actions = (c.actions || []).map(a => {
     const seat = seatOf(a.actor_label);
+    const actGrounding = (a.grounding || []).length ? `<div class="act-evi-list">${(a.grounding || []).map(g => `
+      <div class="act-evi">${tierTag(g.tier || "static")}<div style="min-width:0;">
+        <code>${esc(g.ref)}</code>
+        <div class="ed"><span class="mono" style="font-size:10px;color:var(--s0);">${esc(g.type || "")}</span> ${esc(g.detail)}</div>
+      </div></div>`).join("")}</div>` : "";
     return `<div class="bubble ${esc(a.action)}">${ava(seat, "sm")}<div class="bd">
       <div class="hd"><b>${esc(seatName(s, seat))}</b><span class="act a-${esc(a.action)}">${ACT[a.action] || esc(a.action)}</span>
         ${a.challenge_reason ? `<span class="badge bad" style="padding:0 6px;">${esc(REASON[a.challenge_reason] || a.challenge_reason)}</span>` : ""}
+        ${a.proposed_severity ? `<span class="badge" style="padding:0 6px;">→ ${esc(a.proposed_severity)}</span>` : ""}
+        ${a.proposed_track ? `<span class="badge" style="padding:0 6px;">${esc(TRACK[a.proposed_track] || a.proposed_track)}</span>` : ""}
         ${a.refuted_by_action_id != null ? `<span class="badge" style="padding:0 6px;">据 #${a.refuted_by_action_id}</span>` : ""}
-        ${(a.grounding || []).length ? `<span>${(a.grounding || []).map(g => tierIcon(g.tier)).join("")}</span>` : ""}
         <span class="mono" style="margin-left:auto;font-size:10.5px;">#${a.id}</span></div>
-      ${renderText(a.note, a.note_translated, true)}
+      <div>${renderText(a.note, a.note_translated, true)}</div>
+      ${actGrounding}
     </div></div>`;
   }).join("");
 
@@ -1401,15 +1723,15 @@ function renderDrawer(resetScroll) {
       <div><h4>📜 陈述</h4><p>${renderText(c.statement, tr && tr.statement)}</p></div>
       ${(c.merged_from_claims || []).length > 1 ? `<div><h4>⚡ 盲审撞车</h4><div class="mut" style="font-size:12.5px;">${c.independent_blind_convergers} 位选手独立发现，合并自 ${c.merged_from_claims.map(x => `<span class="mono">${esc(x)}</span>`).join("、")}</div></div>` : ""}
       ${grounding || corroborated ? `<div><h4>🧾 证据（${(c.grounding || []).length + (c.corroborated_grounding || []).reduce((n, m) => n + (m.grounding || []).length, 0)}）</h4>${grounding}${corroborated}</div>` : ""}
-      ${options || extraVotes ? `<div><h4>🧭 方案对比${votes ? " · 决策投票" : ""}</h4>${options}${extraVotes}</div>` : ""}
+      ${options || extraVotes || voteNotesHtml ? `<div><h4>🧭 方案对比${votes ? " · 决策投票" : ""}</h4>${options}${extraVotes}${voteNotesHtml}</div>` : ""}
       ${actions ? `<div><h4>⚔️ 交锋（${c.actions.length} 回合）</h4>${actions}</div>` : `<div><h4>⚔️ 交锋</h4><div class="mut" style="font-size:12.5px;">尚无同行出手</div></div>`}
       ${c.mitigation ? `<div><h4>🛠 建议行动</h4><p>${renderText(c.mitigation, tr && tr.mitigation)}</p></div>` : ""}
     </div>
     ${isActive(c) && s.phase !== "blind" ? `<div class="d-foot">
-      <div class="lbl"><span>你的裁决 — 出一张牌</span><span class="mono">1-4 快捷键</span></div>
+      <div class="lbl"><span>你的裁决 — 自动持久化到 SQLite</span><span class="mono">1-4 快捷键</span></div>
       <div class="choices">${DEC_KEYS.map((k, i) => `<button class="ch ${k} ${pk && pk.decision === k ? "on" : ""}" data-dec="${k}"><em>${DEC[k][0]}</em>${DEC[k][1]}<kbd>${i + 1}</kbd></button>`).join("")}</div>
       ${pk ? `<input class="note-in" id="noteIn" placeholder="可选批注（如：默认仍需 @ 机器人）" value="${esc(pk.note || "")}" />` : ""}
-    </div>` : ""}`;
+    </div>` : (!isActive(c) ? `<div class="d-foot inactive">🗃 该议题已${c.status === "merged" ? "合并" : "撤回"}，不参与人类裁决与拍板导出</div>` : "")}`;
 
   const body = drawer.querySelector(".d-body");
   if (body) body.scrollTop = keepScroll;
@@ -1418,10 +1740,21 @@ function renderDrawer(resetScroll) {
   document.getElementById("dNext").onclick = () => stepClaim(1);
   drawer.querySelectorAll("[data-dec]").forEach(b => { b.onclick = (e) => pickDecision(b.dataset.dec, e); });
   const note = document.getElementById("noteIn");
-  if (note) note.oninput = () => {
-    const cur = loadPicks(s.room_id);
-    if (cur[c.claim_id]) { cur[c.claim_id].note = note.value; savePicks(s.room_id, cur); }
-  };
+  if (note) {
+    note.oninput = () => {
+      const st = ensureRoomSignoffState(s.room_id);
+      if (st.decisions[c.claim_id]) {
+        st.decisions[c.claim_id].note = note.value;
+        scheduleSignoffSave(s.room_id, false);
+      }
+    };
+    note.onblur = () => {
+      if (STATE.pendingDrawerRender && STATE.openId) {
+        STATE.pendingDrawerRender = false;
+        renderDrawer();
+      }
+    };
+  }
 }
 function pickDecision(dec, ev) {
   const s = STATE.snapshot;
@@ -1429,20 +1762,22 @@ function pickDecision(dec, ev) {
   const cid = STATE.openId;
   const c = s.claims.find(x => x.claim_id === cid);
   if (!c || !isActive(c) || s.phase === "blind") return;
-  const cur = loadPicks(s.room_id);
+  const st = ensureRoomSignoffState(s.room_id);
+  const cur = prunePicksForSnapshot(s, st.decisions);
   if (cur[cid] && cur[cid].decision === dec) {
     delete cur[cid];
   } else {
     cur[cid] = { decision: dec, note: (cur[cid] && cur[cid].note) || "" };
     if (ev && ev.clientX) xp(ev, `${DEC[dec][0]} ${DEC[dec][1]}`);
   }
-  savePicks(s.room_id, cur);
+  st.decisions = cur;
+  scheduleSignoffSave(s.room_id, false);
   const active = s.claims.filter(isActive);
   const allDone = active.every(x => cur[x.claim_id]);
-  if (allDone && !STATE.completeToasted) { STATE.completeToasted = true; toast("🏆 全部议题裁决完成！可以复制拍板指令了"); }
+  if (allDone && !STATE.completeToasted) { STATE.completeToasted = true; toast("🏆 全部议题裁决完成！已自动保存到 SQLite"); }
   if (!allDone) STATE.completeToasted = false;
   renderDeck(s);
-  renderTray(s);
+  if (!isEditingInside(document.getElementById("tray"))) renderTray(s);
   renderDrawer();
 }
 scrim.onclick = closeDrawer;
@@ -1466,11 +1801,15 @@ function crownSets(models) {
   if (eligible.length < 2) return out;
   const spec = { reviewed_claims: "max", rejection_rate: "min", blind_convergence_hits: "max", live_repro_groundings: "max", challenges_upheld: "max" };
   Object.entries(spec).forEach(([k, dir]) => {
-    const vals = eligible.map(m => Number(m[k] || 0));
+    const pool = k === "rejection_rate"
+      ? eligible.filter(m => m.rejection_rate != null && m.sufficient_sample !== false)
+      : eligible;
+    if (pool.length < 2) return;
+    const vals = pool.map(m => Number(m[k] || 0));
     const best = dir === "max" ? Math.max(...vals) : Math.min(...vals);
     if (dir === "max" && best <= 0) return;
     if (vals.every(v => v === best)) return;
-    out[k] = new Set(eligible.filter(m => Number(m[k] || 0) === best).map(m => m.model));
+    out[k] = new Set(pool.filter(m => Number(m[k] || 0) === best).map(m => m.model));
   });
   return out;
 }
@@ -1479,9 +1818,18 @@ function modelColor(name) {
   for (const ch of String(name)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
   return `var(--s${h % 6})`;
 }
+function fmtCi(ci) {
+  if (!Array.isArray(ci) || ci.length !== 2) return "";
+  return `<span class="ci-sub" title="Wilson 95% 置信区间">95% CI [${ci[0]}%, ${ci[1]}%]</span>`;
+}
+function lowSampleTag(sufficient, threshold) {
+  if (sufficient !== false) return "";
+  return `<span class="low-sample" title="已复核样本数低于阈值 ${threshold}，比率仅供参考">样本不足</span>`;
+}
 function renderStats() {
   const data = STATE.statsData;
   if (!data) return;
+  const minSample = data.min_sample_threshold || 5;
   document.getElementById("statsHeadline").innerHTML = [
     [data.rooms_scanned, "统计房间", ""],
     [data.total_reviewed_claims, "已交叉复核议题", ""],
@@ -1517,17 +1865,19 @@ function renderStats() {
       ? `<span class="pill" title="包含思考强度：${esc(effortNames)}">${efforts.length} 档</span>`
       : (efforts.length === 1 ? effortBadge(efforts[0].reasoning_effort) : "");
     const initial = String(m.model || "?").replace(/^[^a-zA-Z0-9]+/, "").charAt(0).toUpperCase() || "?";
+    const rejText = m.rejection_rate != null ? `${m.rejection_rate}%` : "—";
+    const chalText = `${m.challenges_upheld}/${m.challenges_issued}` + (m.challenge_upheld_rate != null ? ` (${m.challenge_upheld_rate}%)` : "");
     const parent = `
       <tr class="model-row ${canExpand ? "expandable" : ""}" ${canExpand ? `data-model="${esc(m.model)}"` : ""}>
-        <td><div class="model-cell">${lead}<span class="ava sm" style="--c:${modelColor(m.model)}">${esc(initial)}</span><b>${esc(m.model)}</b>${suffix}</div></td>
+        <td><div class="model-cell">${lead}<span class="ava sm" style="--c:${modelColor(m.model)}">${esc(initial)}</span><b>${esc(m.model)}</b>${suffix}${lowSampleTag(m.sufficient_sample, minSample)}</div></td>
         <td class="num">${m.rooms_participated}</td>
         <td class="num">${cr("reviewed_claims", m, m.reviewed_claims)}</td>
         <td class="num">${m.retracted_claims}</td>
-        <td class="num"><span class="rate"><i style="--w:${Math.min(100, (Number(m.rejection_rate || 0) / maxRate) * 100)}%"></i>${cr("rejection_rate", m, `<b>${m.rejection_rate}%</b>`)}</span></td>
+        <td class="num"><span class="rate"><i style="--w:${Math.min(100, (Number(m.rejection_rate || 0) / maxRate) * 100)}%"></i>${cr("rejection_rate", m, `<b>${rejText}</b>`)}</span>${fmtCi(m.rejection_rate_ci)}</td>
         <td class="num">${m.refined_only_claims}</td>
         <td class="num">${cr("blind_convergence_hits", m, m.blind_convergence_hits)}</td>
         <td class="num">${cr("live_repro_groundings", m, m.live_repro_groundings)}</td>
-        <td class="num">${cr("challenges_upheld", m, `${m.challenges_upheld}/${m.challenges_issued}`)}</td>
+        <td class="num">${cr("challenges_upheld", m, chalText)}${fmtCi(m.challenge_upheld_rate_ci)}</td>
         <td class="num">${m.over_engineering_flagged}</td>
         <td class="num">${m.clean_override_misses}/${m.clean_overrides}</td>
       </tr>`;
@@ -1535,17 +1885,19 @@ function renderStats() {
     const children = efforts.map((e, i) => {
       const last = i === efforts.length - 1;
       const raw = Array.isArray(e.raw_models) && e.raw_models.length ? e.raw_models.join(", ") : "";
+      const eRej = e.rejection_rate != null ? `${e.rejection_rate}%` : "—";
+      const eChal = `${e.challenges_upheld}/${e.challenges_issued}` + (e.challenge_upheld_rate != null ? ` (${e.challenge_upheld_rate}%)` : "");
       return `
         <tr class="effort-row ${last ? "effort-last" : ""}">
-          <td class="effort-cell"${raw ? ` title="原始标识：${esc(raw)}"` : ""}><span class="effort-branch">${last ? "└" : "├"}</span>${effortBadge(e.reasoning_effort) || `<span class="eff">默认</span>`}</td>
+          <td class="effort-cell"${raw ? ` title="原始标识：${esc(raw)}"` : ""}><span class="effort-branch">${last ? "└" : "├"}</span>${effortBadge(e.reasoning_effort) || `<span class="eff">默认</span>`} ${lowSampleTag(e.sufficient_sample, minSample)}</td>
           <td class="num">${e.rooms_participated}</td>
           <td class="num">${e.reviewed_claims}</td>
           <td class="num">${e.retracted_claims}</td>
-          <td class="num">${e.rejection_rate}%</td>
+          <td class="num">${eRej}${fmtCi(e.rejection_rate_ci)}</td>
           <td class="num">${e.refined_only_claims}</td>
           <td class="num">${e.blind_convergence_hits}</td>
           <td class="num">${e.live_repro_groundings}</td>
-          <td class="num">${e.challenges_upheld}/${e.challenges_issued}</td>
+          <td class="num">${eChal}${fmtCi(e.challenge_upheld_rate_ci)}</td>
           <td class="num">${e.over_engineering_flagged}</td>
           <td class="num">${e.clean_override_misses}/${e.clean_overrides}</td>
         </tr>`;
@@ -1580,15 +1932,7 @@ document.getElementById("toggleAllStatsBtn").onclick = () => {
 document.getElementById("refreshStatsBtn").onclick = loadStats;
 
 document.querySelectorAll(".tab-btn").forEach(btn => {
-  btn.onclick = () => {
-    STATE.view = btn.dataset.view;
-    document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("on", b === btn));
-    document.getElementById("boardView").classList.toggle("hidden", STATE.view !== "board");
-    document.getElementById("statsView").classList.toggle("hidden", STATE.view !== "stats");
-    if (STATE.view !== "board") closeDrawer();
-    if (STATE.snapshot) renderTray(STATE.snapshot);
-    if (STATE.view === "stats") loadStats();
-  };
+  btn.onclick = () => setView(btn.dataset.view);
 });
 
 initTheme();

@@ -28,6 +28,7 @@ from deliberation_mcp.models import (
     SEVERITY_ORDER,
     STANCE_GUIDANCE,
     TRACK_ORDER,
+    VALID_HUMAN_DECISIONS,
     ActionType,
     BatchActionInput,
     BoardDetailLevel,
@@ -38,6 +39,7 @@ from deliberation_mcp.models import (
     DecisionVoteInput,
     DeliberationError,
     Grounding,
+    HumanDecisionInput,
     ParticipantSpec,
     RoomMode,
     RoomPhase,
@@ -491,6 +493,19 @@ class DeliberationStore:
                     "SELECT COUNT(*) AS cnt FROM claims WHERE room_id = ?",
                     (room["id"],),
                 ).fetchone()
+                signoff_cnt_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM human_signoffs hs
+                    JOIN claims c ON c.room_id = hs.room_id AND c.claim_id = hs.claim_id
+                    WHERE hs.room_id = ?
+                      AND c.status NOT IN ('retracted', 'merged')
+                      AND c.merged_into_claim_id IS NULL
+                    """,
+                    (room["id"],),
+                ).fetchone()
+                signoff_count = int(signoff_cnt_row["cnt"]) if signoff_cnt_row else 0
+                signoff_summary = str(room["human_signoff_summary"] or "").strip()
                 verdict = json.loads(room["verdict_json"]) if room["verdict_json"] else None
                 results.append(
                     {
@@ -505,6 +520,8 @@ class DeliberationStore:
                         "cross_exam_done": int(counts["exam_done"] or 0),
                         "claim_count": int(claim_cnt["cnt"]),
                         "signoff_status": verdict["signoff_status"] if verdict else None,
+                        "human_signoff_count": signoff_count,
+                        "human_signed_off": bool(signoff_count > 0 or signoff_summary),
                         "created_at": float(room["created_at"]),
                     }
                 )
@@ -1094,6 +1111,9 @@ class DeliberationStore:
             }
             if participant_id is not None:
                 result["peer_claims_unexamined_by_you"] = unexamined_for_viewer
+            human_signoff = self._build_human_signoff_payload(conn, room)
+            if human_signoff["signed_off"]:
+                result["human_signoff"] = human_signoff
             return result
 
     def get_claim_details(
@@ -2573,6 +2593,247 @@ class DeliberationStore:
                 "status": status,
             }
 
+    def _build_human_signoff_payload(
+        self,
+        conn: sqlite3.Connection,
+        room: sqlite3.Row,
+        *,
+        pruned_claim_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        room_id = str(room["id"])
+        claim_rows = conn.execute(
+            """
+            SELECT claim_id, severity, kind, title, status, merged_into_claim_id, created_seq
+            FROM claims WHERE room_id = ? ORDER BY created_seq
+            """,
+            (room_id,),
+        ).fetchall()
+        claims_by_id = {str(r["claim_id"]): r for r in claim_rows}
+        active_claims = [
+            r
+            for r in claim_rows
+            if str(r["status"]) not in ("retracted", "merged")
+            and r["merged_into_claim_id"] is None
+        ]
+        active_ids = {str(r["claim_id"]) for r in active_claims}
+
+        signoff_rows = conn.execute(
+            """
+            SELECT claim_id, decision, note, updated_at, updated_by
+            FROM human_signoffs
+            WHERE room_id = ?
+            ORDER BY claim_id
+            """,
+            (room_id,),
+        ).fetchall()
+
+        decisions_out: dict[str, dict[str, Any]] = {}
+        counts: dict[str, int] = {"adopt": 0, "modify": 0, "defer": 0, "reject": 0}
+        pruned: list[str] = list(pruned_claim_ids or [])
+        latest_row_ts: float | None = None
+
+        for sr in signoff_rows:
+            cid = str(sr["claim_id"])
+            dec = str(sr["decision"])
+            if cid not in active_ids or dec not in VALID_HUMAN_DECISIONS:
+                if cid not in pruned:
+                    pruned.append(cid)
+                continue
+            ts = float(sr["updated_at"])
+            if latest_row_ts is None or ts > latest_row_ts:
+                latest_row_ts = ts
+            counts[dec] += 1
+            decisions_out[cid] = {
+                "decision": dec,
+                "note": str(sr["note"] or ""),
+                "updated_at": ts,
+                "updated_by": str(sr["updated_by"] or "human"),
+            }
+
+        summary_text = str(room["human_signoff_summary"] or "").strip()
+        room_signed_at = (
+            float(room["human_signed_off_at"]) if room["human_signed_off_at"] is not None else None
+        )
+        updated_at = room_signed_at if room_signed_at is not None else latest_row_ts
+        signed_off = bool(decisions_out or summary_text)
+
+        checklist_lines: list[str] = []
+        if signed_off:
+            checklist_lines.append(f"[Human Sign-off for {room_id} — {room['title']}]")
+            if summary_text:
+                checklist_lines.append(f"Summary: {summary_text}")
+            group_labels = (
+                ("adopt", "ADOPT"),
+                ("modify", "ADOPT WITH MODIFICATION"),
+                ("defer", "DEFER"),
+                ("reject", "REJECT"),
+            )
+            ordered_cids = [str(r["claim_id"]) for r in active_claims if str(r["claim_id"]) in decisions_out]
+            for dec_key, heading in group_labels:
+                group_items: list[str] = []
+                for cid in ordered_cids:
+                    entry = decisions_out[cid]
+                    if entry["decision"] != dec_key:
+                        continue
+                    crow = claims_by_id[cid]
+                    note_suffix = f" — {entry['note']}" if entry["note"] else ""
+                    group_items.append(
+                        f"  - [ ] {cid} [{crow['severity']}] {crow['title']}{note_suffix}"
+                    )
+                if group_items:
+                    checklist_lines.append(f"- {heading}:")
+                    checklist_lines.extend(group_items)
+
+        return {
+            "room_id": room_id,
+            "signed_off": signed_off,
+            "decision_count": len(decisions_out),
+            "active_claim_count": len(active_claims),
+            "counts": counts,
+            "decisions": decisions_out,
+            "summary": summary_text,
+            "updated_at": updated_at,
+            "pruned_claim_ids": pruned,
+            "markdown_checklist": "\n".join(checklist_lines),
+        }
+
+    def get_human_signoff(self, room_id: str) -> dict[str, Any]:
+        """Read persisted human sign-off decisions and checklist for a room."""
+        with self._transaction(write=False) as conn:
+            room = self._get_room(conn, room_id)
+            return self._build_human_signoff_payload(conn, room)
+
+    def save_human_signoff(
+        self,
+        room_id: str,
+        decisions: Mapping[str, Any] | None = None,
+        summary: str | None = None,
+        *,
+        updated_by: str = "human",
+    ) -> dict[str, Any]:
+        """Persist human sign-off decisions (pruning retracted/merged claims) and bump room seq."""
+        if decisions is None and summary is None:
+            raise DeliberationError(
+                "INVALID_INPUT",
+                "Provide 'decisions' and/or 'summary' to update human sign-off.",
+            )
+        if decisions is not None and not isinstance(decisions, Mapping):
+            raise DeliberationError(
+                "INVALID_INPUT",
+                "decisions must be an object mapping claim_id to decision.",
+            )
+
+        clean_actor = updated_by.strip() or "human"
+        now = time.time()
+
+        with self._transaction(write=True) as conn:
+            room = self._get_room(conn, room_id)
+            claim_rows = conn.execute(
+                """
+                SELECT claim_id, status, merged_into_claim_id
+                FROM claims WHERE room_id = ?
+                """,
+                (room_id,),
+            ).fetchall()
+            claims_by_id = {str(r["claim_id"]): r for r in claim_rows}
+            inactive_ids = {
+                str(r["claim_id"])
+                for r in claim_rows
+                if str(r["status"]) in ("retracted", "merged")
+                or r["merged_into_claim_id"] is not None
+            }
+
+            pruned: list[str] = []
+            if decisions is not None:
+                validated: list[tuple[str, str, str]] = []
+                for raw_cid, raw_val in decisions.items():
+                    cid = str(raw_cid).strip()
+                    if not cid:
+                        continue
+                    if raw_val is None:
+                        dec, note = "", ""
+                    elif isinstance(raw_val, HumanDecisionInput):
+                        dec, note = raw_val.decision.strip().lower(), raw_val.note.strip()
+                    elif isinstance(raw_val, str):
+                        dec, note = raw_val.strip().lower(), ""
+                    elif isinstance(raw_val, Mapping):
+                        dec = str(raw_val.get("decision", "") or "").strip().lower()
+                        note = str(raw_val.get("note", "") or "").strip()
+                    else:
+                        raise DeliberationError(
+                            "INVALID_INPUT",
+                            f"Sign-off entry for '{cid}' must be a decision string or "
+                            "{'decision': ..., 'note': ...}.",
+                        )
+
+                    if dec in ("", "clear"):
+                        continue
+                    if dec not in VALID_HUMAN_DECISIONS:
+                        raise DeliberationError(
+                            "INVALID_SIGNOFF_DECISION",
+                            f"Invalid decision '{dec}' for claim '{cid}'; expected one of "
+                            "adopt, modify, defer, reject, clear.",
+                        )
+                    if cid not in claims_by_id:
+                        raise DeliberationError(
+                            "CLAIM_NOT_FOUND",
+                            f"Claim '{cid}' does not exist in room '{room_id}'.",
+                        )
+                    if cid in inactive_ids:
+                        pruned.append(cid)
+                        continue
+                    validated.append((cid, dec, note))
+
+                conn.execute("DELETE FROM human_signoffs WHERE room_id = ?", (room_id,))
+                for cid, dec, note in validated:
+                    conn.execute(
+                        """
+                        INSERT INTO human_signoffs (
+                            room_id, claim_id, decision, note, updated_at, updated_by
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (room_id, cid, dec, note, now, clean_actor),
+                    )
+            else:
+                # Even on summary-only updates, prune any rows whose claim became retracted/merged.
+                for cid in sorted(inactive_ids):
+                    cur = conn.execute(
+                        "DELETE FROM human_signoffs WHERE room_id = ? AND claim_id = ?",
+                        (room_id, cid),
+                    )
+                    if cur.rowcount > 0:
+                        pruned.append(cid)
+
+            new_summary = (
+                str(summary).strip()
+                if summary is not None
+                else str(room["human_signoff_summary"] or "").strip()
+            )
+            remaining_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM human_signoffs WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            has_any = (int(remaining_row["cnt"]) if remaining_row else 0) > 0 or bool(new_summary)
+            new_signed_at = now if has_any else None
+            new_seq = int(room["seq"]) + 1
+
+            conn.execute(
+                """
+                UPDATE rooms
+                SET human_signoff_summary = ?,
+                    human_signed_off_at = ?,
+                    seq = ?
+                WHERE id = ?
+                """,
+                (new_summary, new_signed_at, new_seq, room_id),
+            )
+            updated_room = self._get_room(conn, room_id)
+            payload = self._build_human_signoff_payload(
+                conn, updated_room, pruned_claim_ids=pruned
+            )
+            payload["seq"] = new_seq
+            return payload
+
     def get_viewer_snapshot(self, *, room_id: str, god_mode: bool = True) -> dict[str, Any]:
         """Read-only snapshot tailored for the human Live Blackboard Web UI."""
         with self._transaction(write=False) as conn:
@@ -2724,6 +2985,9 @@ class DeliberationStore:
                                 "grounding": a["grounding"],
                                 "refuted_by_action_id": a["refuted_by_action_id"],
                                 "target_claim_id": a["target_claim_id"],
+                                "proposed_severity": a["proposed_severity"],
+                                "proposed_track": a["proposed_track"],
+                                "updated_mitigation": a["updated_mitigation"],
                                 "created_at": float(a["created_at"]),
                             }
                         )
@@ -2831,12 +3095,21 @@ class DeliberationStore:
                 )
                 verdict_out = {
                     "signoff_status": verdict["signoff_status"],
+                    "chair_notes": verdict.get("chair_notes", ""),
+                    "chair_notes_translated": (
+                        str(v_tr["chair_notes"])
+                        if v_tr and isinstance(v_tr.get("chair_notes"), str)
+                        else None
+                    ),
                     "borda_priority_ranking": verdict.get("borda_priority_ranking", []),
                     "decision_votes": verdict.get("decision_votes", {}),
+                    "decision_vote_notes": verdict.get("decision_vote_notes", {}),
                     "telemetry": verdict.get("telemetry", {}),
                     "markdown_report": verdict.get("markdown_report", ""),
                     "markdown_report_translated": md_translated,
                 }
+
+            human_signoff = self._build_human_signoff_payload(conn, room)
 
             return {
                 "room_id": room_id,
@@ -2870,6 +3143,7 @@ class DeliberationStore:
                 "claims": claims_out,
                 "recent_feed": feed_out,
                 "verdict": verdict_out,
+                "human_signoff": human_signoff,
             }
 
 

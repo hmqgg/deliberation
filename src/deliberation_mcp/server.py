@@ -25,6 +25,7 @@ from deliberation_mcp.models import (
     DecisionVoteInput,
     DeliberationError,
     Grounding,
+    HumanDecisionInput,
     ParticipantSpec,
     RoomMode,
     Severity,
@@ -70,7 +71,7 @@ Orchestrator workflow:
 1. `room_create`: share `board_url` with the human, review any `setup_warnings`, and forward `dispatch_briefs[participant_id]` verbatim to each independent reviewer (no seat mappings or hypotheses).
 2. Phase 1 (blind): each reviewer calls `room_brief` -> explores freely -> `room_commit_blind` (honest grounding `tier`; empirical types required for `mock_test`/`live_repro`; empty claims require >=2 `clean_attestation` anchors). Peer claims stay sealed until all commit.
 3. Phase 2 (cross-exam): seats are anonymized (`Seat-A/B/C`) with Latin-square claim order. Reviewers read `room_board` (compact default) + `room_claim_detail`, submit single or atomic-batch actions via `room_act`, add second-order findings via `room_add_claim`, and finish via `room_complete_cross_exam`.
-4. Phase 3: call `room_finalize` for claim-conservation checks, reveal map, Peer-Only vs All-Seat Borda ranking, decision votes, and GO/CONDITIONAL_GO/NO_GO Markdown ADR. Use `room_stats` for calibrated cross-room model metrics.
+4. Phase 3: call `room_finalize` for claim-conservation checks, reveal map, Peer-Only vs All-Seat Borda ranking, decision votes, and GO/CONDITIONAL_GO/NO_GO Markdown ADR. Use `room_signoff` to read/persist human decisions from SQLite/Web UI, and `room_stats` for calibrated cross-room model metrics.
 5. Side-channel translation (optional): run one isolated translator sub-agent (caller's own model) with `translator_brief` — recommended in checkpoint-burst mode (post-unlock + post-finalize) via `room_translation_pull`/`room_translation_push`. Never alters peer views.
 
 Core invariants enforced by server:
@@ -329,7 +330,8 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         clamped_wait = max(0.0, min(float(wait_seconds), 30.0))
         deadline = time.monotonic() + clamped_wait
         while True:
-            result = ledger.pull_pending_translations(
+            result = await asyncio.to_thread(
+                ledger.pull_pending_translations,
                 room_id=room_id,
                 target_lang=target_lang,
                 include_blind=include_blind,
@@ -353,6 +355,22 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             items=items,
             target_lang=target_lang,
             translator_model=translator_model,
+        )
+
+    @_tool(annotations=WRITE_OP)
+    def room_signoff(
+        room_id: str,
+        decisions: dict[str, str | HumanDecisionInput] | None = None,
+        summary: str | None = None,
+    ) -> dict[str, Any]:
+        """Read or persist human sign-off decisions (`adopt`/`modify`/`defer`/`reject`/`clear`) and optional summary."""
+        if decisions is None and summary is None:
+            return ledger.get_human_signoff(room_id=room_id)
+        return ledger.save_human_signoff(
+            room_id=room_id,
+            decisions=decisions,
+            summary=summary,
+            updated_by="mcp",
         )
 
     return mcp

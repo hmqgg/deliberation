@@ -8,15 +8,20 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 from starlette.testclient import TestClient
 
+from deliberation_mcp import __version__
+from deliberation_mcp import viewer as viewer_mod
 from deliberation_mcp.models import (
     ClaimInput,
+    DecisionOption,
     Grounding,
     ParticipantSpec,
     TranslationItemInput,
@@ -79,6 +84,22 @@ def test_viewer_rest_endpoints_and_blind_god_mode_isolation(tmp_path: Path) -> N
         assert "_godModeParam == null ? true" in html
         assert "toggleAllStatsBtn" in html
         assert "reasoning_efforts" in html
+        assert "rejection_rate_ci" in html
+        assert "challenge_upheld_rate_ci" in html
+        assert "sufficient_sample" in html
+        assert "isEditingInside" in html
+        assert "pendingDrawerRender" in html
+        assert "pendingTrayRender" in html
+        assert "act-evi-list" in html
+        assert "decision_vote_notes" in html
+        assert "adrPreviewToggle" in html
+        assert 'addEventListener("error"' in html
+        assert 'addEventListener("settled"' in html
+        assert "es.close()" in html
+        assert 'if (STATE.view !== "board") setView("board")' in html
+        assert "/signoff" in html
+        for expected_filter in ('"unanimous"', '"majority"', '"minority"', '"tradeoff"'):
+            assert expected_filter in html
         if shutil.which("node"):
             match = re.search(r"<script>(.*)</script>", html, re.S)
             assert match is not None
@@ -260,3 +281,303 @@ def test_lazy_single_instance_viewer_and_live_sse_push(tmp_path: Path, monkeypat
             except PermissionError:
                 break
             time.sleep(0.05)
+
+
+def test_human_signoff_api_persistence_pruning_and_seq_bump(tmp_path: Path) -> None:
+    """C28: Writable SQLite sign-off API persists decisions, prunes retracted/merged, bumps seq."""
+    store = DeliberationStore(tmp_path / "signoff.db")
+    room_id = _setup_room(store)
+
+    store.commit_blind_review(
+        room_id=room_id,
+        participant_id="opus",
+        summary="Found active risk, false positive, and decision.",
+        claims=[
+            ClaimInput(
+                kind="RISK",
+                severity="P0",
+                title="Active P0 race",
+                statement="Concrete concurrent race.",
+                grounding=[Grounding(type="code_ref", ref="src/a.py:10", detail="race site")],
+                mitigation="Add lock.",
+            ),
+            ClaimInput(
+                kind="RISK",
+                severity="P1",
+                title="False positive to retract",
+                statement="Mistakenly thought null was unchecked.",
+                grounding=[Grounding(type="code_ref", ref="src/b.py:20", detail="initial read")],
+            ),
+            ClaimInput(
+                kind="DECISION",
+                severity="P1",
+                title="Storage layout choice",
+                statement="Choose table layout.",
+                grounding=[Grounding(type="constraint_ref", ref="sqlite", detail="WAL mode")],
+                options=[
+                    DecisionOption(option="Normalized", pros="Clean", cons="Extra join"),
+                    DecisionOption(option="JSON blob", pros="Fast", cons="Hard to query"),
+                ],
+            ),
+        ],
+    )
+    store.commit_blind_review(
+        room_id=room_id,
+        participant_id="astra",
+        summary="Found duplicate of C1.",
+        claims=[
+            ClaimInput(
+                kind="RISK",
+                severity="P0",
+                title="Duplicate of active P0 race",
+                statement="Same race from caller side.",
+                grounding=[Grounding(type="code_ref", ref="src/a.py:42", detail="caller race")],
+            ),
+        ],
+    )
+
+    # Retract C2 and merge C4 into C1
+    store.act_on_claim(
+        room_id=room_id,
+        participant_id="astra",
+        claim_id="C2",
+        action="CHALLENGE",
+        note="Null check already exists at line 18.",
+        grounding=[Grounding(type="code_ref", ref="src/b.py:18", detail="if x is None: return")],
+    )
+    chal_id = store.get_claim_details(room_id=room_id, claim_ids=["C2"])["claims"][0]["actions"][0][
+        "id"
+    ]
+    store.act_on_claim(
+        room_id=room_id,
+        participant_id="opus",
+        claim_id="C2",
+        action="CONCEDE",
+        note="Confirmed guard at line 18.",
+        refuted_by_action_id=chal_id,
+    )
+    store.act_on_claim(
+        room_id=room_id,
+        participant_id="astra",
+        claim_id="C4",
+        action="MERGE_INTO",
+        target_claim_id="C1",
+        note="Same root cause as C1.",
+    )
+    store.act_on_claim(
+        room_id=room_id,
+        participant_id="astra",
+        claim_id="C3",
+        action="VERIFY",
+        note="Confirmed layout trade-off.",
+        grounding=[Grounding(type="constraint_ref", ref="sqlite", detail="verified")],
+    )
+    store.complete_cross_exam(
+        room_id=room_id,
+        participant_id="opus",
+        summary="Done.",
+        decision_votes={"C3": {"option": "Normalized", "note": "Easier indexing."}},
+    )
+    store.complete_cross_exam(
+        room_id=room_id,
+        participant_id="astra",
+        summary="Done.",
+        decision_votes={"C3": {"option": "Normalized", "note": "Clean schema upgrades."}},
+    )
+    store.finalize_room(room_id=room_id, chair_notes="Ready for human sign-off.")
+
+    app = create_viewer_app(store, idle_seconds=0)
+    with TestClient(app) as client:
+        # 404 on unknown room
+        assert client.get("/api/rooms/rm_missing/signoff").status_code == 404
+        assert client.post("/api/rooms/rm_missing/signoff", json={"decisions": {}}).status_code == 404
+
+        # 400 on invalid JSON / payload / decision
+        assert client.post(
+            f"/api/rooms/{room_id}/signoff",
+            content="{not-json",
+            headers={"Content-Type": "application/json"},
+        ).status_code == 400
+        assert client.post(f"/api/rooms/{room_id}/signoff", json={}).status_code == 400
+        assert (
+            client.post(
+                f"/api/rooms/{room_id}/signoff",
+                json={"decisions": {"C1": {"decision": "bogus"}}},
+            ).status_code
+            == 400
+        )
+
+        seq_before = store.get_room_seq(room_id)
+        assert seq_before is not None
+
+        # Save picks including stale retracted (C2) & merged (C4) -> both MUST be auto-pruned!
+        resp = client.post(
+            f"/api/rooms/{room_id}/signoff",
+            json={
+                "decisions": {
+                    "C1": {"decision": "adopt", "note": "Ship lock fix first"},
+                    "C2": {"decision": "adopt", "note": "Should be pruned (retracted)"},
+                    "C3": {"decision": "modify", "note": "Use normalized table"},
+                    "C4": {"decision": "defer", "note": "Should be pruned (merged)"},
+                },
+                "summary": "Fix C1 before release, proceed with normalized table.",
+            },
+        )
+        assert resp.status_code == 200
+        saved = resp.json()
+        assert saved["signed_off"] is True
+        assert set(saved["decisions"].keys()) == {"C1", "C3"}
+        assert set(saved["pruned_claim_ids"]) == {"C2", "C4"}
+        assert saved["counts"] == {"adopt": 1, "modify": 1, "defer": 0, "reject": 0}
+        assert saved["summary"] == "Fix C1 before release, proceed with normalized table."
+        assert "C2" not in saved["markdown_checklist"]
+        assert "C4" not in saved["markdown_checklist"]
+        assert "C1" in saved["markdown_checklist"]
+        assert "C3" in saved["markdown_checklist"]
+
+        # rooms.seq MUST advance so SSE tabs push the updated sign-off!
+        seq_after = store.get_room_seq(room_id)
+        assert seq_after is not None and seq_after[0] == seq_before[0] + 1
+
+        # GET /signoff, snapshot hydration, list_rooms, and get_board all reflect persisted state
+        got = client.get(f"/api/rooms/{room_id}/signoff").json()
+        assert got["signed_off"] is True
+        assert set(got["decisions"].keys()) == {"C1", "C3"}
+
+        snap = client.get(f"/api/rooms/{room_id}").json()
+        assert snap["human_signoff"]["signed_off"] is True
+        assert set(snap["human_signoff"]["decisions"].keys()) == {"C1", "C3"}
+        assert len(snap["verdict"]["decision_vote_notes"]["C3"]) == 2
+        assert snap["verdict"]["chair_notes"] == "Ready for human sign-off."
+
+        rooms_list = client.get("/api/rooms").json()
+        assert rooms_list[0]["human_signed_off"] is True
+        assert rooms_list[0]["human_signoff_count"] == 2
+
+        board = store.get_board(room_id=room_id)
+        assert board["human_signoff"]["signed_off"] is True
+        assert board["human_signoff"]["decision_count"] == 2
+
+        # Clearing all picks & summary marks signed_off=False
+        cleared = client.post(
+            f"/api/rooms/{room_id}/signoff",
+            json={"decisions": {}, "summary": ""},
+        ).json()
+        assert cleared["signed_off"] is False
+        assert cleared["decisions"] == {}
+
+
+def test_viewer_lifecycle_default_port_probe_and_orphan_cleanup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """C25: Probe default port before spawning, and terminate spawned child on startup timeout."""
+    monkeypatch.delenv("DELIBERATION_DISABLE_VIEWER", raising=False)
+    db_path = (tmp_path / "probe.db").resolve()
+    DeliberationStore(db_path)
+
+    # 1) When viewer.json is missing, ensure_viewer_running probes DEFAULT_VIEWER_PORT and reuses it
+    spawn_called = False
+
+    def _fail_if_spawned(*_args, **_kwargs):
+        nonlocal spawn_called
+        spawn_called = True
+        raise AssertionError("Should not spawn when default port already serves the same DB!")
+
+    monkeypatch.setattr(
+        viewer_mod,
+        "_fetch_health",
+        lambda port: {
+            "ok": True,
+            "pid": os.getpid(),
+            "version": __version__,
+            "db_path": str(db_path),
+        }
+        if port == viewer_mod.DEFAULT_VIEWER_PORT
+        else None,
+    )
+    monkeypatch.setattr(viewer_mod.subprocess, "run", _fail_if_spawned)
+
+    reused_url = ensure_viewer_running(db_path)
+    assert reused_url == f"http://127.0.0.1:{viewer_mod.DEFAULT_VIEWER_PORT}"
+    assert spawn_called is False
+    assert _viewer_state_path(db_path).exists()
+
+    # 2) Startup timeout MUST terminate the spawned child process so no orphan leaks!
+    timeout_db = (tmp_path / "timeout.db").resolve()
+    DeliberationStore(timeout_db)
+
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        monkeypatch.setattr(viewer_mod, "_fetch_health", lambda _port: None)
+        monkeypatch.setattr(viewer_mod, "_probe_health", lambda _port, _db: False)
+        monkeypatch.setattr(
+            viewer_mod.subprocess,
+            "run",
+            lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout=str(sleeper.pid)),
+        )
+
+        result = ensure_viewer_running(timeout_db, startup_timeout=0.15)
+        assert result is None
+        # Child process MUST have been terminated cleanly!
+        exit_code = sleeper.wait(timeout=2.0)
+        assert exit_code != 0
+    finally:
+        if sleeper.poll() is None:
+            sleeper.kill()
+            sleeper.wait(timeout=2.0)
+
+
+def test_viewer_sse_finalized_settle_and_invalid_room_error(tmp_path: Path) -> None:
+    """C25: Finalized SSE emits `event: settled` & closes cleanly; invalid room emits `event: error`."""
+    store = DeliberationStore(tmp_path / "sse_settle.db")
+    created = store.create_room(
+        title="SSE Settle Room",
+        topic="Verify clean SSE lifecycle for finalized and missing rooms.",
+        participants=[
+            ParticipantSpec(id="p1", model="m1"),
+            ParticipantSpec(id="p2", model="m2"),
+        ],
+        translation_lang="",
+    )
+    room_id = str(created["room_id"])
+    for pid in ("p1", "p2"):
+        store.commit_blind_review(
+            room_id=room_id,
+            participant_id=pid,
+            summary="No issues found.",
+            claims=[],
+            clean_attestation=[
+                Grounding(type="code_ref", ref=f"{pid}.py:1", detail="checked invariant 1"),
+                Grounding(type="code_ref", ref=f"{pid}.py:2", detail="checked invariant 2"),
+            ],
+        )
+    for pid in ("p1", "p2"):
+        store.complete_cross_exam(room_id=room_id, participant_id=pid, summary="Confirmed clean.")
+    store.finalize_room(room_id=room_id)
+
+    app = create_viewer_app(
+        store,
+        idle_seconds=0,
+        poll_interval=0.05,
+        settled_grace_seconds=0.18,
+        settled_poll_interval=0.05,
+    )
+    with TestClient(app) as client:
+        # Finalized room stream emits snapshot, then settled, and closes cleanly without hanging!
+        with client.stream("GET", f"/api/rooms/{room_id}/stream") as resp:
+            assert resp.status_code == 200
+            body = "".join(resp.iter_text())
+        assert "event: snapshot" in body
+        assert "event: settled" in body
+
+        # Missing room stream emits event: error and closes cleanly!
+        with client.stream("GET", "/api/rooms/rm_does_not_exist/stream") as resp:
+            assert resp.status_code == 200
+            err_body = "".join(resp.iter_text())
+        assert "event: error" in err_body
+        assert "ROOM_NOT_FOUND" in err_body

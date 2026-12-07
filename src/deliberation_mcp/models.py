@@ -45,6 +45,8 @@ GroundingType = Literal[
     "architecture_ref",
 ]
 SignoffStatus = Literal["GO", "CONDITIONAL_GO", "NO_GO"]
+HumanDecision = Literal["adopt", "modify", "defer", "reject"]
+VALID_HUMAN_DECISIONS: frozenset[str] = frozenset({"adopt", "modify", "defer", "reject"})
 TranslationEntityType = Literal["room", "claim", "action", "verdict"]
 
 SEVERITY_ORDER: dict[Severity, int] = {"P0": 0, "P1": 1, "P2": 2, "INFO": 3}
@@ -290,6 +292,20 @@ class BatchActionInput(BaseModel):
         default_factory=list, description="Added/updated options (DECISION REFINE)."
     )
     idempotency_key: str | None = Field(default=None, description="Optional retry idempotency key.")
+
+
+class HumanDecisionInput(BaseModel):
+    """Per-claim human sign-off decision."""
+
+    decision: Literal["adopt", "modify", "defer", "reject", "clear", ""] = Field(
+        description="adopt | modify | defer | reject | clear."
+    )
+    note: str = Field(default="", description="Optional note.")
+
+    @field_validator("note")
+    @classmethod
+    def _trim_note(cls, value: str) -> str:
+        return value.strip()
 
 
 class TranslationItemInput(BaseModel):

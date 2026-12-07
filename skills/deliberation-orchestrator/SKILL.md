@@ -51,11 +51,13 @@ Use this procedure whenever you coordinate a multi-model review via `deliberatio
    - Optionally call `room_add_claim` for second-order issues discovered during cross-exam.
    - Finish with `room_complete_cross_exam(..., priority_claim_ids=[...], decision_votes={...})`.
 
-## 4. Phase 3 — Finalize & Human Sign-Off
+## 4. Phase 3 — Finalize & Closed-Loop Human Sign-Off
 
 1. Once all active seats complete cross-exam, call `room_finalize(room_id=..., chair_notes=...)`.
 2. Present the `signoff_status` (`GO` | `CONDITIONAL_GO` | `NO_GO`), key blocking/tradeoff items, Borda ranking, decision vote tallies, and `board_url` to the human.
-3. Use `room_stats` anytime to review calibrated per-model accuracy metrics (with `sufficient_sample` flags and Wilson 95% confidence intervals).
+3. The human can pick `Adopt` / `Modify+Note` / `Defer` / `Reject` and add an optional room summary directly in the Live Blackboard Web UI (auto-persisted to SQLite via `/api/rooms/{room_id}/signoff`, automatically pruning retracted/merged claims).
+4. Any downstream implementing agent can read the persisted sign-off checklist directly via `room_signoff(room_id=...)` (or from `room_board` once signed off), or record human decisions programmatically via `room_signoff(room_id=..., decisions={...}, summary=...)`.
+5. Use `room_stats` anytime to review calibrated per-model accuracy metrics (with `sufficient_sample` flags, Wilson 95% confidence intervals, and `reasoning_efforts` breakdowns).
 
 ## 5. Side-Channel Translation (Checkpoint-Burst Mode)
 

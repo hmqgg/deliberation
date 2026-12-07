@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS rooms (
     unlocked_seq INTEGER,
     unlock_reason TEXT,
     finalized_at REAL,
-    verdict_json TEXT
+    verdict_json TEXT,
+    human_signoff_summary TEXT NOT NULL DEFAULT '',
+    human_signed_off_at REAL
 );
 
 CREATE TABLE IF NOT EXISTS participants (
@@ -132,10 +134,22 @@ CREATE TABLE IF NOT EXISTS translations (
     FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS human_signoffs (
+    room_id TEXT NOT NULL,
+    claim_id TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT 'human',
+    PRIMARY KEY (room_id, claim_id),
+    FOREIGN KEY (room_id, claim_id) REFERENCES claims(room_id, claim_id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_claims_room_seq ON claims(room_id, updated_seq);
 CREATE INDEX IF NOT EXISTS idx_actions_room_claim ON actions(room_id, claim_id, id);
 CREATE INDEX IF NOT EXISTS idx_actions_room_seq ON actions(room_id, seq);
 CREATE INDEX IF NOT EXISTS idx_translations_room_lang ON translations(room_id, target_lang);
+CREATE INDEX IF NOT EXISTS idx_human_signoffs_room ON human_signoffs(room_id);
 """
 
 # Forward-compatible column upgrades for existing local DBs created with earlier schemas.
@@ -146,6 +160,8 @@ COLUMN_UPGRADES: list[tuple[str, str, str]] = [
     ("rooms", "translation_lang", "TEXT NOT NULL DEFAULT 'zh-CN'"),
     ("rooms", "translation_seq", "INTEGER NOT NULL DEFAULT 0"),
     ("rooms", "unlocked_seq", "INTEGER"),
+    ("rooms", "human_signoff_summary", "TEXT NOT NULL DEFAULT ''"),
+    ("rooms", "human_signed_off_at", "REAL"),
     ("participants", "stance", "TEXT NOT NULL DEFAULT 'neutral'"),
     ("participants", "reasoning_effort", "TEXT NOT NULL DEFAULT ''"),
     ("participants", "clean_attestation_json", "TEXT NOT NULL DEFAULT '[]'"),
