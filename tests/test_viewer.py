@@ -31,7 +31,9 @@ def test_viewer_readonly_api_and_live_presence_snapshot(tmp_path: Path) -> None:
         health = client.get("/healthz").json()
         assert health["ok"] is True
         assert health["mcp_path"] == "/mcp"
-        assert "黑板讨论室" in client.get("/").text
+        home_html = client.get("/").text
+        assert "黑板讨论室" in home_html
+        assert "radar-svg" in home_html
         assert "黑板讨论室" in client.get(f"/rooms/{rid}").text
         assert client.get("/api/rooms/missing").status_code == 404
         # Strictly read-only: no sign-off write endpoint
