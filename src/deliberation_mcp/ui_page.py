@@ -135,6 +135,16 @@ UI_HTML = r"""<!doctype html>
   .tool-btn:hover { border-color: var(--cy); color: #ffffff; }
   .tool-btn.anon { border-color: var(--vio); color: #dec9ff; background: rgba(169, 112, 255, 0.16); }
   .tool-btn.ok { border-color: var(--ok); color: var(--ok); }
+  .nav-tabs { display: inline-flex; gap: 4px; flex-shrink: 0; }
+  .ntab {
+    font-family: var(--mono); font-size: 11px; font-weight: 700; letter-spacing: .6px;
+    padding: 5px 11px; background: #081a2b; border: 1px solid #1b5674; color: var(--mut);
+    white-space: nowrap; transition: .15s;
+    clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+  }
+  .ntab:hover { border-color: var(--cy); color: var(--fg); }
+  .ntab.on { background: var(--cy); color: #021019; border-color: var(--cy); box-shadow: 0 0 13px rgba(0,229,255,0.45); }
+  .hidden { display: none !important; }
   .live-pill {
     display: inline-flex; align-items: center; gap: 6px;
     font-family: var(--mono); font-size: 11px; letter-spacing: 1px; color: var(--mut);
@@ -479,8 +489,77 @@ UI_HTML = r"""<!doctype html>
   .standby h2 { margin: 0; font-family: var(--mono); font-size: 16px; letter-spacing: 2px; color: var(--cy); }
   .standby p { margin: 0; font-size: 13px; color: var(--mut); max-width: 440px; }
 
+  /* FLEET LEADERBOARD (STATS VIEW) */
+  .lb-top { display: grid; grid-template-columns: minmax(0, 1fr) 500px; gap: 14px; margin-bottom: 14px; }
+  .lb-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .podium { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+  .ace { display: flex; flex-direction: column; gap: 10px; }
+  .ace-head { display: flex; align-items: center; gap: 12px; }
+  .ace-rank { font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: 1.5px; color: var(--ac); }
+  .ace-name { font-family: var(--mono); font-size: 15px; font-weight: 800; color: #f7fcff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ace-sub { font-family: var(--mono); font-size: 11px; color: var(--mut); margin-top: 2px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .ace-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .ace-stat { background: #081828; border: 1px solid #154059; padding: 6px 8px; }
+  .ace-stat b { display: block; font-family: var(--mono); font-size: 15px; font-weight: 800; color: var(--fg); line-height: 1.2; }
+  .ace-stat span { display: block; font-size: 10.5px; color: var(--mut); margin-top: 2px; }
+
+  .tbl-wrap { overflow-x: auto; }
+  .lb-tbl { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 820px; }
+  .lb-tbl th {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: 1.2px;
+    color: var(--cy); text-transform: uppercase; text-align: right;
+    padding: 9px 10px; border-bottom: 1px solid #1c5b78; white-space: nowrap;
+  }
+  .lb-tbl th:first-child, .lb-tbl th:nth-child(2) { text-align: left; }
+  .lb-tbl td {
+    padding: 10px 10px; border-bottom: 1px dashed #133f57; text-align: right;
+    vertical-align: middle; font-variant-numeric: tabular-nums;
+  }
+  .lb-tbl td:first-child, .lb-tbl td:nth-child(2) { text-align: left; }
+  .lb-tbl tr.m-row:hover { background: rgba(0, 229, 255, 0.06); }
+  .lb-tbl tr.m-row.exp { cursor: pointer; }
+  .lb-tbl tr.e-row { background: #061423; font-size: 12.5px; color: var(--fg2); }
+  .lb-tbl tr.e-row td { border-bottom-color: #103247; padding-top: 7px; padding-bottom: 7px; }
+  .rk-num { font-family: var(--mono); font-weight: 800; font-size: 13px; color: var(--mut); }
+  .m-cell { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+  .m-hex {
+    width: 26px; height: 30px; flex-shrink: 0;
+    clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%);
+    display: grid; place-items: center;
+    font-family: var(--mono); font-size: 12px; font-weight: 900; color: #031018;
+  }
+  .exp-btn {
+    width: 20px; height: 20px; padding: 0; display: inline-grid; place-items: center; flex-shrink: 0;
+    font-family: var(--mono); font-size: 13px; font-weight: 800; line-height: 1;
+    background: #0a2034; border: 1px solid #246c8f; color: var(--cy);
+  }
+  .exp-btn:hover { background: var(--cy); color: #021019; }
+  .exp-sp { display: inline-block; width: 20px; flex-shrink: 0; }
+  .eff-tag {
+    font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .6px;
+    padding: 1px 6px; border: 1px solid #296b8c; background: #091d30; color: #9fd8f0;
+    text-transform: uppercase; white-space: nowrap;
+  }
+  .eff-tag.max { color: #ff69e0; border-color: #ff2bd6; }
+  .eff-tag.xhigh { color: #a992ff; border-color: #7c8cff; }
+  .eff-tag.high { color: #36eeff; border-color: #00e5ff; }
+  .eff-tag.medium { color: #ffc65c; border-color: #ffb020; }
+  .low-tag {
+    font-family: var(--mono); font-size: 10px; padding: 1px 6px;
+    border: 1px solid rgba(255, 176, 32, 0.55); color: var(--am); background: rgba(255, 176, 32, 0.08);
+    white-space: nowrap;
+  }
+  .crown { color: #ffd166; font-weight: 800; }
+  .crown::before { content: "👑 "; font-size: 11px; }
+  .ci-txt { display: block; font-family: var(--mono); font-size: 10px; color: var(--dim); margin-top: 2px; }
+  .mbar { display: inline-block; width: 54px; height: 5px; background: #0c2b3d; vertical-align: middle; margin-right: 6px; overflow: hidden; }
+  .mbar i { display: block; height: 100%; background: var(--bc, var(--ok)); box-shadow: 0 0 6px var(--bc, var(--ok)); }
+  .branch { font-family: var(--mono); color: var(--dim); margin: 0 8px 0 28px; }
+
   @media (max-width: 1180px) {
-    .top { grid-template-columns: minmax(0, 1fr) 190px; }
+    .top, .lb-top { grid-template-columns: minmax(0, 1fr) 190px; }
+    .lb-top { grid-template-columns: 1fr; }
+    .podium { grid-template-columns: 1fr; }
     .mission { grid-column: 1 / -1; }
     .status-box { min-width: 0; padding-right: 14px; }
     .clock-box { min-width: 0; }
@@ -497,6 +576,7 @@ UI_HTML = r"""<!doctype html>
     .stage { grid-template-columns: 1fr; }
     .radar-shell { width: 320px; height: 300px; }
     .kpis { grid-template-columns: repeat(2, 1fr); }
+    .ace-grid { grid-template-columns: repeat(2, 1fr); }
     .sync-grid { grid-template-columns: 1fr; }
   }
 </style>
@@ -506,6 +586,10 @@ UI_HTML = r"""<!doctype html>
   <div class="rail">
     <div class="rail-left">
       <div class="brand"><i></i>DELIBERATION <small>黑板讨论室</small></div>
+      <div class="nav-tabs">
+        <button class="ntab on" data-view="board">◆ 指挥舱</button>
+        <button class="ntab" data-view="stats">🏆 战绩排行</button>
+      </div>
       <select id="roomSel" class="room-sel" aria-label="选择讨论室"></select>
     </div>
     <div class="rail-right">
@@ -519,7 +603,7 @@ UI_HTML = r"""<!doctype html>
 
 <script>
 const $ = id => document.getElementById(id);
-const BASE = location.pathname.replace(/\/rooms\/[^/]*\/?$/, '').replace(/\/$/, '');
+const BASE = location.pathname.replace(/(\/rooms\/[^/]*|\/stats)\/?$/, '').replace(/\/$/, '');
 const SEAT_PALETTE = ['#7c8cff', '#ff4fa3', '#26ffa0', '#00e5ff', '#ffb020', '#c084fc', '#fb7185', '#38bdf8'];
 const STC = { contested: '#ff2bd6', open: '#00e5ff', agreed: '#26ffa0', withdrawn: '#526f82', merged: '#526f82' };
 const STL = { contested: '争议中', open: '开放中', agreed: '已达成', withdrawn: '已撤回', merged: '已合并' };
@@ -544,9 +628,12 @@ const OP_META = {
 };
 
 const state = {
+  view: /\/stats\/?$/.test(location.pathname) ? 'stats' : 'board',
   rooms: [],
   roomId: null,
   snap: null,
+  stats: null,
+  statsExpanded: new Set(),
   selId: null,
   filter: 'all',
   focusSeat: null,
@@ -644,7 +731,229 @@ function renderStandby() {
     </div>`;
 }
 
+function modelColor(name) {
+  const s = String(name || '').toLowerCase();
+  if (s.includes('claude') || s.includes('opus') || s.includes('sonnet')) return '#9b7cff';
+  if (s.includes('gpt') || s.includes('codex') || s.includes('astra')) return '#26ffa0';
+  if (s.includes('gemini') && s.includes('neon')) return '#ff4fa3';
+  if (s.includes('gemini')) return '#00e5ff';
+  let h = 2166136261;
+  for (const c of s) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+  return SEAT_PALETTE[(h >>> 0) % SEAT_PALETTE.length];
+}
+
+function fmtCi(ci) {
+  return Array.isArray(ci) && ci.length === 2 ? `<span class="ci-txt">95% CI ${ci[0]}%–${ci[1]}%</span>` : '';
+}
+
+function crownSets(models) {
+  const pool = models.filter(m => m.sufficient_sample);
+  const src = pool.length ? pool : models;
+  const best = (fn, pickMax = true, allowZero = false) => {
+    let target = null;
+    for (const m of src) {
+      const v = fn(m);
+      if (v === null || v === undefined || Number.isNaN(v)) continue;
+      if (!allowZero && v <= 0) continue;
+      if (target === null || (pickMax ? v > target : v < target)) target = v;
+    }
+    if (target === null) return new Set();
+    return new Set(src.filter(m => fn(m) === target).map(m => m.model));
+  };
+  return {
+    agreement: best(m => m.agreement_rate, true, false),
+    withdrawal: best(m => m.reviewed_points > 0 ? m.withdrawal_rate : null, false, true),
+    blind: best(m => m.blind_hits, true, false),
+    challenge: best(m => m.challenges_issued > 0 ? m.challenge_upheld_rate : null, true, false),
+  };
+}
+
+function renderStatsView() {
+  const d = state.stats;
+  if (!d) {
+    $('root').innerHTML = `<div class="frame standby"><h2>LOADING FLEET TELEMETRY…</h2><p>正在从 SQLite 黑板历史记录聚合模型战绩与思考强度对比…</p></div>`;
+    return;
+  }
+  const models = Array.isArray(d.models) ? d.models : [];
+  const minS = d.min_sample_threshold || 5;
+  const crowns = crownSets(models);
+  const cr = (k, m, html) => crowns[k] && crowns[k].has(m.model) ? `<span class="crown">${html}</span>` : html;
+  const expandable = models.filter(m => (m.reasoning_efforts || []).length > 1).map(m => m.model);
+  const allExp = expandable.length > 0 && expandable.every(name => state.statsExpanded.has(name));
+
+  const podiumColors = ['#ffd166', '#00e5ff', '#a970ff'];
+  const podiumHtml = models.length ? `<div class="podium">${models.slice(0, 3).map((m, i) => {
+    const pc = podiumColors[i] || '#00e5ff';
+    const mc = modelColor(m.model);
+    const init = String(m.model || '?').replace(/^[^a-zA-Z0-9]+/, '').charAt(0).toUpperCase() || '?';
+    const agr = m.agreement_rate != null ? `${m.agreement_rate}%` : '—';
+    const wdr = m.withdrawal_rate != null ? `${m.withdrawal_rate}%` : '—';
+    const chal = m.challenges_issued > 0 ? `${m.challenges_upheld}/${m.challenges_issued}` : '0/0';
+    const filled = Math.round(((m.agreement_rate || 0) / 100) * 12);
+    const effs = (m.reasoning_efforts || []).map(e => `<span class="eff-tag ${esc(e.reasoning_effort)}">${esc(e.reasoning_effort)}</span>`).join('');
+    return `<div class="frame ace" style="--accent:${pc};--ac:${pc}">
+      <div class="ace-head">
+        <div class="portrait-wrap" style="--glow:${pc}55">
+          <div class="portrait-ring" style="--ring-c:${pc}"></div>
+          <div class="portrait" style="background:${mc}">${esc(init)}</div>
+        </div>
+        <div style="min-width:0;flex:1">
+          <div class="ace-rank">RANK #0${i + 1} · ${i === 0 ? 'ACE COMMANDER' : (i === 1 ? 'VANGUARD' : 'TACTICIAN')}</div>
+          <div class="ace-name" title="${esc(m.model)}">${esc(m.model)}</div>
+          <div class="ace-sub"><span>${m.rooms_participated} 房间</span>${effs}${!m.sufficient_sample ? `<span class="low-tag">小样本 &lt;${minS}</span>` : ''}</div>
+        </div>
+      </div>
+      <div>
+        <div class="sync-row"><span>CONSENSUS ALIGNMENT</span><b>${agr}</b></div>
+        <div class="track">${Array.from({ length: 12 }, (_, k) => `<i class="${k < filled ? 'on-ok' : ''}"></i>`).join('')}</div>
+      </div>
+      <div class="ace-grid">
+        <div class="ace-stat"><b style="color:var(--ok)">${agr}</b><span>共识率</span></div>
+        <div class="ace-stat"><b style="color:var(--mg)">${wdr}</b><span>撤回率</span></div>
+        <div class="ace-stat"><b style="color:var(--vio)">${m.blind_hits}</b><span>盲审命中</span></div>
+        <div class="ace-stat"><b style="color:var(--cy)">${chal}</b><span>质疑命中</span></div>
+      </div>
+    </div>`;
+  }).join('')}</div>` : '';
+
+  const rowsHtml = models.length ? models.map((m, idx) => {
+    const efforts = m.reasoning_efforts || [];
+    const canExp = efforts.length > 1;
+    const isExp = canExp && state.statsExpanded.has(m.model);
+    const mc = modelColor(m.model);
+    const init = String(m.model || '?').replace(/^[^a-zA-Z0-9]+/, '').charAt(0).toUpperCase() || '?';
+    const lead = canExp
+      ? `<button type="button" class="exp-btn" data-exp="${esc(m.model)}" title="展开/收起思考强度">${isExp ? '−' : '+'}</button>`
+      : (expandable.length ? '<span class="exp-sp"></span>' : '');
+    const effPill = canExp
+      ? `<span class="eff-tag">${efforts.length} 档强度</span>`
+      : (efforts.length === 1 ? `<span class="eff-tag ${esc(efforts[0].reasoning_effort)}">${esc(efforts[0].reasoning_effort)}</span>` : '');
+    const agrTxt = m.agreement_rate != null ? `${m.agreement_rate}%` : '—';
+    const wdrTxt = m.withdrawal_rate != null ? `${m.withdrawal_rate}%` : '—';
+    const chalTxt = `${m.challenges_upheld}/${m.challenges_issued}` + (m.challenge_upheld_rate != null ? ` (${m.challenge_upheld_rate}%)` : '');
+    const parent = `<tr class="m-row ${canExp ? 'exp' : ''}" ${canExp ? `data-model="${esc(m.model)}"` : ''}>
+      <td class="rk-num">#${String(idx + 1).padStart(2, '0')}</td>
+      <td><div class="m-cell">${lead}<span class="m-hex" style="background:${mc}">${esc(init)}</span><b class="mono">${esc(m.model)}</b>${effPill}${!m.sufficient_sample ? `<span class="low-tag">小样本</span>` : ''}</div></td>
+      <td class="mono">${m.rooms_participated}</td>
+      <td class="mono"><b>${m.reviewed_points}</b> <span style="color:var(--dim)">/ ${m.total_points}</span></td>
+      <td class="mono"><span class="mbar" style="--bc:var(--ok)"><i style="width:${m.agreement_rate || 0}%"></i></span>${cr('agreement', m, `<b>${agrTxt}</b>`)}${fmtCi(m.agreement_rate_ci)}</td>
+      <td class="mono"><span class="mbar" style="--bc:var(--mg)"><i style="width:${m.withdrawal_rate || 0}%"></i></span>${cr('withdrawal', m, `<b>${wdrTxt}</b>`)}${fmtCi(m.withdrawal_rate_ci)}</td>
+      <td class="mono">${cr('blind', m, `<b>${m.blind_hits}</b>`)}</td>
+      <td class="mono">${cr('challenge', m, `<b>${chalTxt}</b>`)}${fmtCi(m.challenge_upheld_rate_ci)}</td>
+      <td class="mono">${m.replies_total}</td>
+    </tr>`;
+    if (!isExp) return parent;
+    return parent + efforts.map((e, ei) => {
+      const last = ei === efforts.length - 1;
+      const eAgr = e.agreement_rate != null ? `${e.agreement_rate}%` : '—';
+      const eWdr = e.withdrawal_rate != null ? `${e.withdrawal_rate}%` : '—';
+      const eChal = `${e.challenges_upheld}/${e.challenges_issued}` + (e.challenge_upheld_rate != null ? ` (${e.challenge_upheld_rate}%)` : '');
+      return `<tr class="e-row">
+        <td></td>
+        <td><span class="branch">${last ? '└' : '├'}</span><span class="eff-tag ${esc(e.reasoning_effort)}">${esc(e.reasoning_effort)}</span>${!e.sufficient_sample ? ` <span class="low-tag">小样本</span>` : ''}</td>
+        <td class="mono">${e.rooms_participated}</td>
+        <td class="mono">${e.reviewed_points} <span style="color:var(--dim)">/ ${e.total_points}</span></td>
+        <td class="mono">${eAgr}${fmtCi(e.agreement_rate_ci)}</td>
+        <td class="mono">${eWdr}${fmtCi(e.withdrawal_rate_ci)}</td>
+        <td class="mono">${e.blind_hits}</td>
+        <td class="mono">${eChal}${fmtCi(e.challenge_upheld_rate_ci)}</td>
+        <td class="mono">${e.replies_total}</td>
+      </tr>`;
+    }).join('');
+  }).join('') : `<tr><td colspan="9" style="text-align:center;padding:34px 12px;color:var(--mut)">暂无已复核历史战绩 — 当有房间进入公开交锋或结案后，这里会自动统计每个模型与不同思考强度的实战表现。</td></tr>`;
+
+  $('root').innerHTML = `
+    <div class="lb-top">
+      <div class="frame mission">
+        <div class="lbl">FLEET LEADERBOARD <span>CROSS-ROOM EMPIRICAL TELEMETRY</span></div>
+        <h1>模型统计与实战排行榜</h1>
+        <p class="topic">严格口径：仅统计已进入公开交锋或结案的房间，以<b>经过至少 1 位同行实质审阅</b>的观点为分母；同模型自动整合，可按思考强度（effort）展开对比，附 Wilson 95% 置信区间。👑 = 该列最佳。</p>
+        <div class="lb-actions">
+          ${expandable.length ? `<button id="toggleAllExpBtn" class="tool-btn">${allExp ? '− 全部收起' : '+ 全部展开强度'}</button>` : ''}
+          <button id="refreshStatsBtn" class="tool-btn">↻ 刷新统计</button>
+          <button id="backBoardBtn" class="tool-btn">◆ 返回指挥舱</button>
+        </div>
+      </div>
+      <div class="frame">
+        <div class="lbl">FLEET TOTALS <span>MIN SAMPLE ≥ ${minS}</span></div>
+        <div class="kpis">
+          <div class="kpi" style="--c:#00e5ff"><b>${d.rooms_scanned}</b><span>ROOMS</span></div>
+          <div class="kpi" style="--c:#f0faff"><b>${d.total_reviewed_points}</b><span>REVIEWED</span></div>
+          <div class="kpi" style="--c:#26ffa0"><b>${d.overall_agreement_rate_pct}%</b><span>CONSENSUS</span></div>
+          <div class="kpi" style="--c:#ff2bd6"><b>${d.overall_withdrawal_rate_pct}%</b><span>WITHDRAWN</span></div>
+        </div>
+      </div>
+    </div>
+    ${podiumHtml}
+    <div class="frame">
+      <div class="lbl">MODEL PERFORMANCE MATRIX <span>${models.length} MODELS TRACKED</span></div>
+      <div class="tbl-wrap">
+        <table class="lb-tbl">
+          <thead>
+            <tr>
+              <th>RANK</th>
+              <th>MODEL / EFFORT</th>
+              <th>ROOMS</th>
+              <th>REVIEWED / ALL</th>
+              <th>共识率 (CONSENSUS)</th>
+              <th>撤回率 (WITHDRAW)</th>
+              <th>盲审命中</th>
+              <th>有效质疑命中</th>
+              <th>REPLIES</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  const tbtn = $('toggleAllExpBtn');
+  if (tbtn) tbtn.onclick = () => {
+    if (allExp) state.statsExpanded.clear(); else expandable.forEach(n => state.statsExpanded.add(n));
+    renderStatsView();
+  };
+  $('refreshStatsBtn').onclick = () => loadStats();
+  $('backBoardBtn').onclick = () => switchView('board');
+  document.querySelectorAll('tr.m-row.exp').forEach(row => row.onclick = () => {
+    const nm = row.dataset.model;
+    if (state.statsExpanded.has(nm)) state.statsExpanded.delete(nm); else state.statsExpanded.add(nm);
+    renderStatsView();
+  });
+}
+
+async function loadStats() {
+  try {
+    const res = await fetch(`${BASE}/api/stats?limit_rooms=200`);
+    state.stats = await res.json();
+    if (!state.es) setLive('ok', 'TELEMETRY');
+    if (state.view === 'stats') renderStatsView();
+  } catch {
+    if (state.view === 'stats') {
+      $('root').innerHTML = `<div class="frame standby"><h2>STATS LOAD FAILED</h2><p>无法读取 <code>/api/stats</code>，请检查本地服务状态后重试。</p></div>`;
+    }
+  }
+}
+
+function switchView(nextView) {
+  state.view = nextView;
+  document.querySelectorAll('.ntab').forEach(b => b.classList.toggle('on', b.dataset.view === nextView));
+  const isBoard = nextView === 'board';
+  $('roomSel').classList.toggle('hidden', !isBoard);
+  $('revealBtn').classList.toggle('hidden', !isBoard);
+  $('copyBtn').classList.toggle('hidden', !isBoard);
+  if (isBoard) {
+    history.replaceState(null, '', state.roomId ? `${BASE}/rooms/${state.roomId}` : `${BASE || '/'}`);
+    render();
+  } else {
+    history.replaceState(null, '', `${BASE}/stats`);
+    renderStatsView();
+    loadStats();
+  }
+}
+
 function render() {
+  if (state.view === 'stats') { renderStatsView(); return; }
   const s = state.snap;
   if (!s) { renderStandby(); return; }
 
@@ -1115,7 +1424,7 @@ $('copyBtn').onclick = async () => {
 };
 
 document.addEventListener('keydown', e => {
-  if (!state.snap || !state.snap.points.length || ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+  if (state.view !== 'board' || !state.snap || !state.snap.points.length || ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
   if (e.key !== '[' && e.key !== ']' && e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
   const pts = state.snap.points;
   const idx = Math.max(0, pts.findIndex(p => p.id === state.selId));
@@ -1130,21 +1439,23 @@ function connect(roomId) {
   state.selId = null;
   state.focusSeat = null;
   state.filter = 'all';
-  history.replaceState(null, '', `${BASE}/rooms/${roomId}`);
+  if (state.view === 'board') history.replaceState(null, '', `${BASE}/rooms/${roomId}`);
   setLive('warn', 'LINKING');
   const es = new EventSource(`${BASE}/api/rooms/${roomId}/stream`);
   state.es = es;
   es.addEventListener('snapshot', e => {
     state.snap = JSON.parse(e.data);
     setLive(state.snap.phase === 'closed' ? '' : 'ok', state.snap.phase === 'closed' ? 'SETTLED' : 'LIVE · SSE');
-    render();
+    if (state.view === 'board') render();
   });
   es.addEventListener('settled', () => { es.close(); setLive('', 'SETTLED'); });
   es.addEventListener('error', e => {
     if (e && e.data) {
       es.close();
       setLive('warn', 'NOT FOUND');
-      $('root').innerHTML = `<div class="frame standby"><h2>ROOM NOT FOUND</h2><p>讨论室 <code>${esc(roomId)}</code> 不存在或已被清理，请从顶栏选择其他房间。</p></div>`;
+      if (state.view === 'board') {
+        $('root').innerHTML = `<div class="frame standby"><h2>ROOM NOT FOUND</h2><p>讨论室 <code>${esc(roomId)}</code> 不存在或已被清理，请从顶栏选择其他房间。</p></div>`;
+      }
       return;
     }
     setLive('warn', 'RECONNECT');
@@ -1172,7 +1483,7 @@ async function refreshRooms(autoPick = false) {
         connect(target);
       } else {
         setLive('', 'STANDBY');
-        render();
+        if (state.view === 'board') render();
       }
     }
   } catch {
@@ -1180,11 +1491,13 @@ async function refreshRooms(autoPick = false) {
   }
 }
 
-$('roomSel').onchange = () => { if ($('roomSel').value) connect($('roomSel').value); };
+document.querySelectorAll('.ntab').forEach(b => b.onclick = () => switchView(b.dataset.view));
+$('roomSel').onchange = () => { if ($('roomSel').value) { if (state.view !== 'board') switchView('board'); connect($('roomSel').value); } };
 $('roomSel').onfocus = () => refreshRooms(false);
 
 let idleTicks = 0;
 setInterval(() => {
+  if (state.view !== 'board') return;
   if (!state.snap) {
     if (!state.roomId && (++idleTicks % 4 === 0)) refreshRooms(true);
     return;
@@ -1197,7 +1510,12 @@ setInterval(() => {
   });
 }, 1000);
 
-refreshRooms(true);
+if (state.view === 'stats') {
+  switchView('stats');
+  refreshRooms(false);
+} else {
+  refreshRooms(true);
+}
 </script>
 </body>
 </html>

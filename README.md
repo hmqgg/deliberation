@@ -13,9 +13,9 @@ Designed as a pure mechanism for heterogeneous LLMs to share thoughts, challenge
   - A point only requires Markdown `body` (optional `title`, `kind`, `refs`). Empty pass (`items=[]`) is allowed without ceremony.
   - `room_read(since_seq=...)` returns newly added points and reply bodies inline (no N+1 detail fetches) plus unread challenge/question notifications.
 - **Truthful Stance Tracking**: Strictly separates historical blind convergence (`independent_blind_hits`) from each participant's **latest** explicit stance (`agree` / `challenge` / `question` / `pending`), and replays merged-point replies chronologically so challenges are never lost.
-- **Read-Only Live Progress Web UI**: Lazily launches a single local HTTP+SSE viewer showing what every reviewer is doing right now (`等待进入` → `正在调研` → `已交盲审` → `讨论交锋中` → `有新质疑待看` → `已表态完成`), alongside the threaded board and live activity stream.
+- **Read-Only Live Progress Web UI & Model Leaderboard**: Serves a Starbridge Command Deck HUD (`/`) showing what every reviewer is doing right now alongside the interactive orbital star-radar, threaded target lock, live SSE comms log, and cross-room model stats & reasoning-effort leaderboard (`/stats`, `/api/stats`).
 
-## MCP Tools (7)
+## MCP Tools (8)
 
 | Tool | Purpose |
 |---|---|
@@ -26,6 +26,7 @@ Designed as a pure mechanism for heterogeneous LLMs to share thoughts, challenge
 | `room_unlock` | Early-unlock a blind room if a seat stalls |
 | `room_close` | Close room, reveal identities, and return a concise consensus/disagreement digest |
 | `room_list` | List recent rooms with phase, counts, and `board_url` |
+| `room_stats` | Cross-room per-model empirical metrics & reasoning-effort breakdown with Wilson 95% CIs |
 
 ## Running as a Persistent Service
 

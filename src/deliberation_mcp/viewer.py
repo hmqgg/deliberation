@@ -416,13 +416,28 @@ def create_viewer_app(
             },
         )
 
+    async def api_stats(request: Request) -> JSONResponse:
+        _touch()
+        raw_limit = request.query_params.get("limit_rooms", "200")
+        raw_min = request.query_params.get("min_sample_threshold", "5")
+        limit_rooms = int(raw_limit) if raw_limit.isdigit() else 200
+        min_sample = int(raw_min) if raw_min.isdigit() else 5
+        stats = await asyncio.to_thread(
+            board.get_model_stats,
+            limit_rooms=limit_rooms,
+            min_sample_threshold=min_sample,
+        )
+        return JSONResponse(stats)
+
     routes: list[BaseRoute] = [
         Route("/healthz", healthz),
         Route("/", index),
+        Route("/stats", index),
         Route("/rooms/{room_id:str}", index),
         Route("/api/rooms", api_rooms),
         Route("/api/rooms/{room_id:str}", api_room_detail),
         Route("/api/rooms/{room_id:str}/stream", api_room_stream),
+        Route("/api/stats", api_stats),
         *mcp_routes,
     ]
     app = Starlette(routes=routes, lifespan=lifespan)

@@ -50,6 +50,7 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
                 "room_unlock",
                 "room_close",
                 "room_list",
+                "room_stats",
             }
             # Ensure tool schema surface stays lean (< 8 KB total vs legacy 24 KB)
             schema_bytes = sum(len(json.dumps(t.input_schema)) for t in tools_resp.tools)
@@ -137,6 +138,10 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
                 listed = listed["result"]
             assert any(item["room_id"] == rid for item in listed)
 
+            stats = _parse_tool_result(await session.call_tool("room_stats", {}))
+            assert stats["rooms_scanned"] == 1
+            assert stats["total_reviewed_points"] == 1
+
 
 @pytest.mark.asyncio
 async def test_streamable_http_mcp_endpoint_mounted_with_viewer(tmp_path: Path) -> None:
@@ -167,7 +172,7 @@ async def test_streamable_http_mcp_endpoint_mounted_with_viewer(tmp_path: Path) 
                 init = await session.initialize()
                 assert init.server_info.name == "deliberation"
                 tools = await session.list_tools()
-                assert len(tools.tools) == 7
+                assert len(tools.tools) == 8
 
                 opened = _parse_tool_result(
                     await session.call_tool(

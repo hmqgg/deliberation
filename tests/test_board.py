@@ -340,3 +340,122 @@ def test_legacy_unversioned_db_clean_reset_and_concurrent_init(tmp_path: Path) -
     assert tables == {"rooms", "participants", "entries"}
     assert check.execute("PRAGMA user_version").fetchone()[0] == 1
     check.close()
+
+
+def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
+    board = DiscussionBoard(tmp_path / "stats.db")
+
+    # Room 1 stays in blind phase -> must NOT leak into stats
+    r_blind = board.open_room(
+        title="Still Blind",
+        topic="Sealed.",
+        participants=[
+            ParticipantInput(id="c1", model="claude-opus-5-5", effort="high"),
+            ParticipantInput(id="g1", model="gemini-4-carbon", effort="high"),
+        ],
+    )["room_id"]
+    board.post(room_id=r_blind, participant_id="c1", items=[PostItem(body="Secret blind idea")])
+
+    # Room 2: unlocked & closed — tests blind merge hits, upheld challenges, retracted challenges
+    r2 = board.open_room(
+        title="Cache Strategy",
+        topic="Compare invalidation designs.",
+        participants=[
+            ParticipantInput(id="c2", model="claude-opus-5-5", effort="high"),
+            ParticipantInput(id="g2", model="gemini-4-carbon", effort="high"),
+            ParticipantInput(id="a2", model="gpt-6.2-astra", effort="max"),
+        ],
+    )["room_id"]
+    board.post(
+        room_id=r2,
+        participant_id="c2",
+        items=[PostItem(body="Use versioned keys")],
+    )
+    board.post(
+        room_id=r2,
+        participant_id="g2",
+        items=[
+            PostItem(body="Versioned keys duplicate"),
+            PostItem(body="Bad claim that gets withdrawn"),
+        ],
+    )
+    board.post(
+        room_id=r2,
+        participant_id="a2",
+        items=[PostItem(body="Unreviewed solo note")],
+    )
+    # g2 merges P2 into P1 (blind convergence for both c2 and g2!)
+    board.reply(
+        room_id=r2,
+        participant_id="g2",
+        replies=[ReplyItem(target_id="P2", stance="merge_into", merge_target_id="P1", body="Same idea")],
+    )
+    # a2 challenges P3 -> g2 withdraws P3 (challenge upheld for a2!)
+    board.reply(
+        room_id=r2,
+        participant_id="a2",
+        replies=[ReplyItem(target_id="P3", stance="challenge", body="Factual error.")],
+    )
+    # c2 challenges P3 then flips to agree -> should NOT get upheld credit!
+    board.reply(
+        room_id=r2,
+        participant_id="c2",
+        replies=[
+            ReplyItem(target_id="P3", stance="challenge", body="Wait"),
+            ReplyItem(target_id="P3", stance="agree", body="Nevermind"),
+        ],
+    )
+    board.reply(
+        room_id=r2,
+        participant_id="g2",
+        replies=[ReplyItem(target_id="P3", stance="withdraw", body="Retracting P3.")],
+    )
+    board.close_room(room_id=r2, decision="Use versioned keys")
+
+    # Room 3: same model `claude-opus-5-5` with a DIFFERENT effort (`max`)
+    r3 = board.open_room(
+        title="Follow-up",
+        topic="Verify multi-effort rollup.",
+        participants=[
+            ParticipantInput(id="c3", model="claude-opus-5-5", effort="max"),
+            ParticipantInput(id="a3", model="gpt-6.2-astra", effort="max"),
+        ],
+        blind=False,
+    )["room_id"]
+    board.post(room_id=r3, participant_id="c3", items=[PostItem(body="Ship v2")])
+    board.reply(
+        room_id=r3,
+        participant_id="a3",
+        replies=[ReplyItem(target_id="P1", stance="agree", body="Agreed.")],
+    )
+
+    stats = board.get_model_stats(min_sample_threshold=2)
+    assert stats["rooms_scanned"] == 2  # Blind room excluded
+    by_model = {m["model"]: m for m in stats["models"]}
+
+    claude = by_model["claude-opus-5-5"]
+    assert claude["rooms_participated"] == 2
+    assert claude["reviewed_points"] == 2
+    assert claude["agreed_points"] == 2
+    assert claude["agreement_rate"] == 100.0
+    assert claude["agreement_rate_ci"] is not None
+    assert claude["blind_hits"] == 1
+    assert claude["challenges_issued"] == 1
+    assert claude["challenges_upheld"] == 0  # Flipped to agree before withdrawal
+    assert claude["sufficient_sample"] is True
+    assert [e["reasoning_effort"] for e in claude["reasoning_efforts"]] == ["high", "max"]
+
+    gemini = by_model["gemini-4-carbon"]
+    assert gemini["reviewed_points"] == 2  # P2 (merged agreed) + P3 (withdrawn)
+    assert gemini["agreed_points"] == 1
+    assert gemini["withdrawn_points"] == 1
+    assert gemini["withdrawal_rate"] == 50.0
+    assert gemini["blind_hits"] == 1
+
+    astra = by_model["gpt-6.2-astra"]
+    assert astra["total_points"] == 1
+    assert astra["reviewed_points"] == 0  # Solo unreviewed point excluded from denominator
+    assert astra["agreement_rate"] is None
+    assert astra["challenges_issued"] == 1
+    assert astra["challenges_upheld"] == 1
+    assert astra["challenge_upheld_rate"] == 100.0

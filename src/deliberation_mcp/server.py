@@ -28,7 +28,7 @@ Lightweight shared blackboard for multi-LLM discussion, mutual challenge, and co
 - `room_read`: read topic/guidelines/board, or pass `since_seq` to fetch new entries & replies inline.
 - `room_post`: post 0..N concise Markdown points (commits Round 1 in blind mode; auto-unlocks when all submit).
 - `room_reply`: post threaded replies (`comment`/`agree`/`challenge`/`refine`/`question`/`withdraw`/`merge_into`) and/or mark `done=True`.
-- `room_close` / `room_unlock` / `room_list`: close with concise digest, unlock stalled blind rooms, or list rooms.
+- `room_close` / `room_unlock` / `room_list` / `room_stats`: close with digest, unlock stalled blind rooms, list rooms, or query cross-room model stats.
 """.strip()
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
@@ -176,6 +176,14 @@ def create_server(
         for item in rooms:
             item["board_url"] = f"{url}/rooms/{item['room_id']}" if url else None
         return rooms
+
+    @_tool(annotations=READ_ONLY)
+    def room_stats(limit_rooms: int = 200, min_sample_threshold: int = 5) -> dict[str, Any]:
+        """Aggregate cross-room per-model review stats & leaderboard with reasoning-effort breakdown."""
+        return store.get_model_stats(
+            limit_rooms=limit_rooms,
+            min_sample_threshold=min_sample_threshold,
+        )
 
     return mcp
 

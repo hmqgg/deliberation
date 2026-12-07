@@ -34,10 +34,15 @@ def test_viewer_readonly_api_and_live_presence_snapshot(tmp_path: Path) -> None:
         home_html = client.get("/").text
         assert "黑板讨论室" in home_html
         assert "radar-svg" in home_html
+        assert "战绩排行" in home_html
+        assert "黑板讨论室" in client.get("/stats").text
         assert "黑板讨论室" in client.get(f"/rooms/{rid}").text
         assert client.get("/api/rooms/missing").status_code == 404
         # Strictly read-only: no sign-off write endpoint
         assert client.post(f"/api/rooms/{rid}/signoff", json={}).status_code == 404
+
+        stats_before = client.get("/api/stats").json()
+        assert stats_before["rooms_scanned"] == 0
 
         rooms = client.get("/api/rooms").json()
         assert len(rooms) == 1 and rooms[0]["room_id"] == rid
@@ -54,6 +59,10 @@ def test_viewer_readonly_api_and_live_presence_snapshot(tmp_path: Path) -> None:
         board.post(room_id=rid, participant_id="carbon", items=[PostItem(body="Keep it tiny.")])
         board.post(room_id=rid, participant_id="astra", items=[])
         board.close_room(room_id=rid, decision="Keep it tiny.")
+
+        stats_after = client.get("/api/stats").json()
+        assert stats_after["rooms_scanned"] == 1
+        assert {m["model"] for m in stats_after["models"]} == {"gemini-4-carbon", "gpt-6.2-astra"}
 
         events: list[str] = []
         with client.stream("GET", f"/api/rooms/{rid}/stream") as resp:

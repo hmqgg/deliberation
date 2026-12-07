@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import secrets
 import sqlite3
@@ -28,6 +29,27 @@ _STANCE_LABELS: dict[str, str] = {
     "merge_into": "合并",
     "comment": "回复",
 }
+
+_EFFORT_ORDER: dict[str, int] = {
+    "low": 10,
+    "medium": 20,
+    "high": 30,
+    "xhigh": 40,
+    "max": 50,
+    "default": 60,
+}
+
+
+def _wilson_ci_95(successes: int, total: int) -> list[float] | None:
+    if total <= 0:
+        return None
+    z = 1.96
+    p = max(0.0, min(1.0, successes / total))
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)) / denom
+    return [round(max(0.0, center - half) * 100.0, 1), round(min(1.0, center + half) * 100.0, 1)]
 
 
 class BoardError(ValueError):
@@ -1457,4 +1479,256 @@ class DiscussionBoard:
             "participants": part_progress,
             "points": points,
             "recent_activity": recent,
+        }
+
+    def get_model_stats(
+        self,
+        *,
+        limit_rooms: int = 200,
+        min_sample_threshold: int = 5,
+    ) -> dict[str, Any]:
+        """Aggregate calibrated cross-room per-model metrics (and effort breakdown) purely from SQLite."""
+        clamped = max(1, min(limit_rooms, 1000))
+        threshold = max(1, int(min_sample_threshold))
+        buckets: dict[tuple[str, str], dict[str, Any]] = {}
+
+        def _bucket(model: str, effort: str) -> dict[str, Any]:
+            key = (model, effort)
+            if key not in buckets:
+                buckets[key] = {
+                    "model": model,
+                    "reasoning_effort": effort,
+                    "_rooms": set(),
+                    "total_points": 0,
+                    "reviewed_points": 0,
+                    "agreed_points": 0,
+                    "contested_points": 0,
+                    "withdrawn_points": 0,
+                    "blind_hits": 0,
+                    "challenges_issued": 0,
+                    "challenges_upheld": 0,
+                    "replies_total": 0,
+                }
+            return buckets[key]
+
+        total_points_all = 0
+        total_reviewed_all = 0
+        total_agreed_all = 0
+        total_withdrawn_all = 0
+
+        with transaction(self.db_path, write=False) as conn:
+            rooms = conn.execute(
+                "SELECT * FROM rooms WHERE phase != 'blind' ORDER BY created_at DESC LIMIT ?",
+                (clamped,),
+            ).fetchall()
+
+            for room in rooms:
+                rid = str(room["id"])
+                participants = self._get_participants(conn, rid)
+                entries = self._load_entries(conn, rid)
+                points, point_index = self._derive_board_state(
+                    room, participants, entries, reveal=True
+                )
+
+                ident: dict[str, tuple[str, str]] = {}
+                for pid, part in participants.items():
+                    model = str(part["model"] or "").strip() or pid
+                    effort = str(part["effort"] or "").strip().lower() or "default"
+                    ident[pid] = (model, effort)
+                    if part["excluded_at"] is None:
+                        _bucket(model, effort)["_rooms"].add(rid)
+
+                point_author: dict[str, str] = {}
+                replies_by_parent: dict[str, list[sqlite3.Row]] = {}
+                for e in entries:
+                    aid = str(e["author_id"])
+                    if e["parent_id"] is None:
+                        point_author[str(e["id"])] = aid
+                    else:
+                        replies_by_parent.setdefault(str(e["parent_id"]), []).append(e)
+                        if aid in ident:
+                            _bucket(*ident[aid])["replies_total"] += 1
+
+                for p in points:
+                    pid_key = str(p["id"])
+                    author_id = point_author.get(pid_key)
+                    if author_id is None or author_id not in ident:
+                        continue
+                    b = _bucket(*ident[author_id])
+                    b["total_points"] += 1
+                    total_points_all += 1
+
+                    status = str(p["status"])
+                    merged_into = p.get("merged_into")
+                    if merged_into is not None:
+                        canon = point_index.get(str(merged_into))
+                        canon_author = point_author.get(str(merged_into))
+                        if (
+                            canon is not None
+                            and canon_author is not None
+                            and canon_author != author_id
+                            and str(canon["status"]) != "withdrawn"
+                        ):
+                            b["reviewed_points"] += 1
+                            b["agreed_points"] += 1
+                            total_reviewed_all += 1
+                            total_agreed_all += 1
+                            if (
+                                str(p["origin_phase"]) == "blind"
+                                and str(canon["origin_phase"]) == "blind"
+                            ):
+                                b["blind_hits"] += 1
+                        continue
+
+                    # Canonical point
+                    hits = int(p.get("independent_blind_hits") or 0)
+                    if hits >= 2 and status != "withdrawn" and str(p["origin_phase"]) == "blind":
+                        b["blind_hits"] += hits - 1
+
+                    peer_actors: set[str] = set()
+                    for ch_id in p.get("merged_from", []):
+                        ch_author = point_author.get(str(ch_id))
+                        if ch_author and ch_author != author_id:
+                            peer_actors.add(ch_author)
+
+                    # Gather chronological replies on canonical point + merged children
+                    all_reps: list[sqlite3.Row] = list(replies_by_parent.get(pid_key, []))
+                    for ch_id in p.get("merged_from", []):
+                        for r in replies_by_parent.get(str(ch_id), []):
+                            if str(r["stance"]) != "merge_into":
+                                all_reps.append(r)
+                    all_reps.sort(key=lambda r: int(r["seq"]))
+
+                    challenged_by: set[str] = set()
+                    active_challengers: set[str] = set()
+                    for r in all_reps:
+                        r_actor = str(r["author_id"])
+                        if r_actor == author_id:
+                            continue
+                        peer_actors.add(r_actor)
+                        r_stance = str(r["stance"])
+                        if r_stance == "challenge":
+                            challenged_by.add(r_actor)
+                            active_challengers.add(r_actor)
+                        elif r_stance in ("agree", "withdraw"):
+                            active_challengers.discard(r_actor)
+
+                    if peer_actors:
+                        b["reviewed_points"] += 1
+                        total_reviewed_all += 1
+                        if status == "agreed":
+                            b["agreed_points"] += 1
+                            total_agreed_all += 1
+                        elif status == "contested":
+                            b["contested_points"] += 1
+                        elif status == "withdrawn":
+                            b["withdrawn_points"] += 1
+                            total_withdrawn_all += 1
+
+                    for challenger_id in challenged_by:
+                        if challenger_id not in ident:
+                            continue
+                        cb = _bucket(*ident[challenger_id])
+                        cb["challenges_issued"] += 1
+                        if status == "withdrawn" and challenger_id in active_challengers:
+                            cb["challenges_upheld"] += 1
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for b in buckets.values():
+            grouped.setdefault(str(b["model"]), []).append(b)
+
+        additive = (
+            "total_points",
+            "reviewed_points",
+            "agreed_points",
+            "contested_points",
+            "withdrawn_points",
+            "blind_hits",
+            "challenges_issued",
+            "challenges_upheld",
+            "replies_total",
+        )
+
+        def _finalize_metrics(
+            totals: Mapping[str, int], rooms_cnt: int
+        ) -> dict[str, Any]:
+            rev = totals["reviewed_points"]
+            agr = totals["agreed_points"]
+            wdr = totals["withdrawn_points"]
+            iss = totals["challenges_issued"]
+            uph = totals["challenges_upheld"]
+            return {
+                "rooms_participated": rooms_cnt,
+                "sufficient_sample": rev >= threshold,
+                **{k: totals[k] for k in additive},
+                "agreement_rate": round((agr / rev) * 100.0, 1) if rev > 0 else None,
+                "agreement_rate_ci": _wilson_ci_95(agr, rev),
+                "withdrawal_rate": round((wdr / rev) * 100.0, 1) if rev > 0 else None,
+                "withdrawal_rate_ci": _wilson_ci_95(wdr, rev),
+                "challenge_upheld_rate": round((uph / iss) * 100.0, 1) if iss > 0 else None,
+                "challenge_upheld_rate_ci": _wilson_ci_95(uph, iss),
+            }
+
+        models_out: list[dict[str, Any]] = []
+        for model_name, model_buckets in grouped.items():
+            model_buckets.sort(
+                key=lambda item: (
+                    _EFFORT_ORDER.get(str(item["reasoning_effort"]), 55),
+                    str(item["reasoning_effort"]),
+                )
+            )
+            model_rooms: set[str] = set()
+            effort_rows: list[dict[str, Any]] = []
+            totals: dict[str, int] = {k: 0 for k in additive}
+
+            for b in model_buckets:
+                model_rooms.update(b["_rooms"])
+                bt = {k: int(b[k]) for k in additive}
+                for k in additive:
+                    totals[k] += bt[k]
+                effort_rows.append(
+                    {
+                        "reasoning_effort": str(b["reasoning_effort"]),
+                        **_finalize_metrics(bt, len(b["_rooms"])),
+                    }
+                )
+
+            models_out.append(
+                {
+                    "model": model_name,
+                    **_finalize_metrics(totals, len(model_rooms)),
+                    "reasoning_efforts": effort_rows,
+                }
+            )
+
+        models_out.sort(
+            key=lambda m: (
+                not bool(m["sufficient_sample"]),
+                -(float(m["agreement_rate"]) if m["agreement_rate"] is not None else -1.0),
+                float(m["withdrawal_rate"]) if m["withdrawal_rate"] is not None else 101.0,
+                -int(m["blind_hits"]),
+                -int(m["challenges_upheld"]),
+                -int(m["reviewed_points"]),
+                str(m["model"]),
+            )
+        )
+
+        return {
+            "rooms_scanned": len(rooms),
+            "min_sample_threshold": threshold,
+            "total_points": total_points_all,
+            "total_reviewed_points": total_reviewed_all,
+            "total_agreed_points": total_agreed_all,
+            "total_withdrawn_points": total_withdrawn_all,
+            "overall_agreement_rate_pct": (
+                round((total_agreed_all / total_reviewed_all) * 100.0, 1)
+                if total_reviewed_all > 0
+                else 0.0
+            ),
+            "overall_withdrawal_rate_pct": (
+                round((total_withdrawn_all / total_reviewed_all) * 100.0, 1)
+                if total_reviewed_all > 0
+                else 0.0
+            ),
+            "models": models_out,
         }
