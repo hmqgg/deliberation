@@ -257,10 +257,16 @@ def create_viewer_app(
         limit = int(raw_limit) if raw_limit.isdigit() else 50
         return JSONResponse(store.list_rooms(limit=limit))
 
+    def _parse_god_mode(request: Request) -> bool:
+        raw = request.query_params.get("god_mode")
+        if raw is None:
+            return True
+        return raw.strip().lower() in {"1", "true", "yes"}
+
     async def api_room_detail(request: Request) -> JSONResponse:
         _touch()
         room_id = request.path_params["room_id"]
-        god_mode = request.query_params.get("god_mode", "0") in {"1", "true", "yes"}
+        god_mode = _parse_god_mode(request)
         try:
             snapshot = store.get_viewer_snapshot(room_id=room_id, god_mode=god_mode)
         except DeliberationError as err:
@@ -270,7 +276,7 @@ def create_viewer_app(
     async def api_room_stream(request: Request) -> StreamingResponse:
         _touch()
         room_id = request.path_params["room_id"]
-        god_mode = request.query_params.get("god_mode", "0") in {"1", "true", "yes"}
+        god_mode = _parse_god_mode(request)
 
         async def _events() -> AsyncIterator[bytes]:
             state["active_streams"] += 1

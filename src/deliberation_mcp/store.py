@@ -2795,10 +2795,11 @@ class DeliberationStore:
                 "status": status,
             }
 
-    def get_viewer_snapshot(self, *, room_id: str, god_mode: bool = False) -> dict[str, Any]:
+    def get_viewer_snapshot(self, *, room_id: str, god_mode: bool = True) -> dict[str, Any]:
         """Read-only snapshot tailored for the human Live Blackboard Web UI.
 
-        Never mutates DB state and never weakens agent-side commit-reveal locking.
+        Defaults to `god_mode=True` (human omniscient view) while never mutating DB state
+        and never weakening agent-side commit-reveal locking.
         """
         with self._transaction(write=False) as conn:
             room = self._get_room(conn, room_id)

@@ -76,6 +76,7 @@ def test_viewer_rest_endpoints_and_blind_god_mode_isolation(tmp_path: Path) -> N
         assert client.get("/healthz").json()["ok"] is True
         html = client.get(f"/rooms/{room_id}").text
         assert "Deliberation Room" in html
+        assert "_godModeParam == null ? true" in html
         if shutil.which("node"):
             match = re.search(r"<script>(.*)</script>", html, re.S)
             assert match is not None
@@ -85,17 +86,33 @@ def test_viewer_rest_endpoints_and_blind_god_mode_isolation(tmp_path: Path) -> N
                 subprocess.run(["node", "--check", js_file.name], check=True)
         assert len(client.get("/api/rooms").json()) == 1
 
-        # Default human view during blind phase: stays sealed & anonymized
-        snap_anon = client.get(f"/api/rooms/{room_id}?god_mode=0").json()
-        assert snap_anon["claims_visible"] is False
-        assert snap_anon["claims"] == []
-        assert all(s["model"] is None for s in snap_anon["seats"])
+        # Default human Web UI view: god mode ON (live peek & real identities) without affecting agent-side lock!
+        snap_default = client.get(f"/api/rooms/{room_id}").json()
+        assert snap_default["god_mode"] is True
+        assert snap_default["claims_visible"] is True
+        assert snap_default["identities_revealed"] is True
+        assert len(snap_default["claims"]) == 1
+        assert snap_default["claims"][0]["highest_verification_tier"] == "live_repro"
+        assert any(s["model"] == "claude-opus-5-5" for s in snap_default["seats"])
 
-        # God mode lets human peek without affecting SQLite or agent-side lock!
+        # Direct store default also matches Web UI default god_mode=True
+        store_default = store.get_viewer_snapshot(room_id=room_id)
+        assert store_default["god_mode"] is True
+        assert store_default["claims_visible"] is True
+
+        # Opt-out to anonymized / blind-sealed view via god_mode=0 or god_mode=false
+        for off_val in ("0", "false"):
+            snap_anon = client.get(f"/api/rooms/{room_id}?god_mode={off_val}").json()
+            assert snap_anon["god_mode"] is False
+            assert snap_anon["claims_visible"] is False
+            assert snap_anon["claims"] == []
+            assert all(s["model"] is None for s in snap_anon["seats"])
+
+        # Explicit god_mode=1 continues to work identically
         snap_god = client.get(f"/api/rooms/{room_id}?god_mode=1").json()
+        assert snap_god["god_mode"] is True
         assert snap_god["claims_visible"] is True
         assert len(snap_god["claims"]) == 1
-        assert snap_god["claims"][0]["highest_verification_tier"] == "live_repro"
         assert any(s["model"] == "claude-opus-5-5" for s in snap_god["seats"])
 
         # Agent-side MCP board MUST still be hard-LOCKED!
@@ -123,8 +140,8 @@ def test_lazy_single_instance_viewer_and_live_sse_push(tmp_path: Path, monkeypat
     pid = int(saved["pid"])
 
     try:
-        # Open real SSE stream, receive initial snapshot, mutate DB, receive pushed update!
-        stream_url = f"{url1}/api/rooms/{room_id}/stream?god_mode=0"
+        # Open real SSE stream with default query params -> defaults to god_mode=True!
+        stream_url = f"{url1}/api/rooms/{room_id}/stream"
         with urllib.request.urlopen(stream_url, timeout=5) as resp:
             first_data = ""
             for raw in resp:
@@ -135,8 +152,11 @@ def test_lazy_single_instance_viewer_and_live_sse_push(tmp_path: Path, monkeypat
             snap1 = json.loads(first_data)
             assert snap1["phase"] == "blind"
             assert snap1["seq"] == 0
+            assert snap1["god_mode"] is True
+            assert snap1["identities_revealed"] is True
+            assert snap1["claims_visible"] is True
 
-            # Commit blind review from a separate SQLite connection -> SSE should push seq > 0!
+            # Commit blind review from a separate SQLite connection -> SSE should push seq > 0 with live claim!
             store.commit_blind_review(
                 room_id=room_id,
                 participant_id="opus",
@@ -162,6 +182,7 @@ def test_lazy_single_instance_viewer_and_live_sse_push(tmp_path: Path, monkeypat
             snap2 = json.loads(second_data)
             assert snap2["seq"] >= 1
             assert snap2["progress"]["blind_committed"] == 1
+            assert len(snap2["claims"]) == 1
 
             # Side-channel translation push must ALSO trigger live SSE push without changing seq!
             seq_before_tr = snap2["seq"]

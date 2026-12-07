@@ -228,6 +228,7 @@ UI_HTML = r"""<!doctype html>
     gap: 5px;
   }
   .btn:hover { border-color: var(--primary); }
+  .btn:disabled { cursor: default; opacity: 0.85; }
   .btn.active {
     background: var(--primary-bg);
     color: var(--primary);
@@ -542,12 +543,13 @@ UI_HTML = r"""<!doctype html>
 <div class="toast hidden" id="toast"></div>
 
 <script>
+const _godModeParam = new URLSearchParams(window.location.search).get("god_mode");
 const STATE = {
   view: "board",
   rooms: [],
   currentRoomId: null,
   snapshot: null,
-  godMode: false,
+  godMode: _godModeParam == null ? true : ["1", "true", "yes"].includes(_godModeParam.trim().toLowerCase()),
   langMode: localStorage.getItem("delib_lang_mode") || "zh",
   trackFilter: "all",
   consensusFilter: "all",
@@ -768,6 +770,15 @@ function renderSnapshot() {
       : `<button class="btn btn-sm btn-primary" id="copyAdrBtn">📋 复制 Markdown ADR</button>`
   ) : "";
 
+  const godLockedFinal = s.phase === "finalized";
+  const godLabel = godLockedFinal
+    ? "已定案揭晓"
+    : (s.god_mode
+      ? "已开启（真名）"
+      : (!s.identities_revealed
+        ? "已关闭（匿名 Seat-A/B/C）"
+        : (!s.claims_visible ? "已关闭（盲审封缄）" : "已关闭")));
+
   document.getElementById("roomHeader").innerHTML = `
     <div class="row-between">
       <div class="row-wrap">
@@ -780,8 +791,8 @@ function renderSnapshot() {
       </div>
       <div class="row-wrap">
         ${langToggleHtml}
-        <button class="btn btn-sm ${STATE.godMode || s.phase === "finalized" ? "active" : ""}" id="godBtn">
-          👁 上帝视角：${s.identities_revealed ? "已揭晓真名" : "匿名 Seat-A/B/C"}
+        <button class="btn btn-sm ${STATE.godMode || godLockedFinal ? "active" : ""}" id="godBtn" ${godLockedFinal ? 'disabled title="房间已定案，真名已公开"' : 'title="仅影响当前人类只读看板，不影响 Agent 侧盲审封缄与匿名"'}>
+          👁 上帝视角：${godLabel}
         </button>
         ${adrBtnsHtml}
       </div>
@@ -797,6 +808,7 @@ function renderSnapshot() {
     };
   });
   document.getElementById("godBtn").onclick = () => {
+    if (s.phase === "finalized") return;
     STATE.godMode = !STATE.godMode;
     connectStream();
   };
@@ -832,26 +844,37 @@ function renderSnapshot() {
     `;
   }).join("");
 
-  // Blind locked panel
+  // Blind locked / god-mode live-peek banner
   const blindEl = document.getElementById("blindPanel");
   const activeEl = document.getElementById("activeBoard");
-  if (!s.claims_visible) {
+  if (s.phase === "blind") {
     blindEl.classList.remove("hidden");
-    activeEl.classList.add("hidden");
     const pct = s.progress.participants_total ? Math.round((s.progress.blind_committed / s.progress.participants_total) * 100) : 0;
+    if (!s.claims_visible) {
+      activeEl.classList.add("hidden");
+      blindEl.innerHTML = `
+        <div class="row-between">
+          <strong>🔒 盲审封缄中（Commit-Reveal Active）</strong>
+          <span class="mono">${s.progress.blind_committed} / ${s.progress.participants_total} 已提交 (${pct}%)</span>
+        </div>
+        <div class="bar-track" style="height:8px;margin:10px 0;"><div class="bar-peer" style="width:${pct}%"></div></div>
+        <div class="muted" style="font-size:12.5px;">所有 Agent 调 <code class="mono">room_board</code> 均硬返回 <code class="mono">LOCKED</code>。人类可等待全员自动解锁，或点击右上角「上帝视角」只读旁观已提交进度。</div>
+      `;
+      renderPickerSummary();
+      return;
+    }
     blindEl.innerHTML = `
       <div class="row-between">
-        <strong>🔒 盲审封缄中（Commit-Reveal Active）</strong>
+        <strong>👁 盲审封缄中 · 上帝视角实时旁观（Commit-Reveal Active）</strong>
         <span class="mono">${s.progress.blind_committed} / ${s.progress.participants_total} 已提交 (${pct}%)</span>
       </div>
       <div class="bar-track" style="height:8px;margin:10px 0;"><div class="bar-peer" style="width:${pct}%"></div></div>
-      <div class="muted" style="font-size:12.5px;">所有 Agent 调 <code class="mono">room_board</code> 均硬返回 <code class="mono">LOCKED</code>。人类可等待全员自动解锁，或点击右上角「上帝视角」只读旁观已提交进度。</div>
+      <div class="muted" style="font-size:12.5px;">所有 Agent 调 <code class="mono">room_board</code> 仍硬返回 <code class="mono">LOCKED</code>（严格防泄漏）。当前为人类只读上帝视角，已提交席位与 Claim 将实时显示在下方；可点击右上角切换回匿名封缄视角。</div>
     `;
-    renderPickerSummary();
-    return;
+  } else {
+    blindEl.classList.add("hidden");
   }
 
-  blindEl.classList.add("hidden");
   activeEl.classList.remove("hidden");
   renderFilters(s);
   renderClaims(s);
@@ -905,7 +928,10 @@ function renderClaims(s) {
 
   const el = document.getElementById("claimsList");
   if (!filtered.length) {
-    el.innerHTML = `<div class="card muted">当前筛选条件下无匹配 Claim。</div>`;
+    const emptyMsg = s.claims.length === 0 && s.phase === "blind"
+      ? "盲审调研进行中，暂未收到席位提交的 Claim（提交后将实时推送至此）。"
+      : "当前筛选条件下无匹配 Claim。";
+    el.innerHTML = `<div class="card muted">${emptyMsg}</div>`;
     return;
   }
 
