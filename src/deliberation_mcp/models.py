@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -25,12 +26,23 @@ ActionType = Literal[
 ChallengeReason = Literal["factual_error", "over_engineering", "out_of_scope"]
 VerificationTier = Literal["static", "mock_test", "live_repro"]
 ConsensusTier = Literal["unanimous", "majority", "minority"]
+BoardDetailLevel = Literal["compact", "full"]
 GroundingType = Literal[
     "code_ref",
     "scenario_trace",
     "cmd_output",
+    "test_output",
     "quantitative",
+    "repro",
+    "runtime_trace",
+    "log",
+    "benchmark",
+    "api_response",
     "constraint_ref",
+    "doc_ref",
+    "spec_ref",
+    "design_doc",
+    "architecture_ref",
 ]
 SignoffStatus = Literal["GO", "CONDITIONAL_GO", "NO_GO"]
 TranslationEntityType = Literal["room", "claim", "action", "verdict"]
@@ -38,6 +50,27 @@ TranslationEntityType = Literal["room", "claim", "action", "verdict"]
 SEVERITY_ORDER: dict[Severity, int] = {"P0": 0, "P1": 1, "P2": 2, "INFO": 3}
 TRACK_ORDER: dict[Track, int] = {"correctness": 0, "architecture": 1, "quick_win": 2}
 TIER_RANK: dict[VerificationTier, int] = {"static": 0, "mock_test": 1, "live_repro": 2}
+
+STATIC_ONLY_GROUNDING_TYPES: frozenset[str] = frozenset(
+    {
+        "code_ref",
+        "constraint_ref",
+        "doc_ref",
+        "spec_ref",
+        "design_doc",
+        "architecture_ref",
+    }
+)
+EMPIRICAL_GROUNDING_TYPES: tuple[str, ...] = (
+    "cmd_output",
+    "test_output",
+    "quantitative",
+    "repro",
+    "runtime_trace",
+    "log",
+    "benchmark",
+    "api_response",
+)
 
 STANCE_GUIDANCE: dict[Stance, str] = {
     "neutral": "Evaluate objectively based purely on verifiable evidence and explicit trade-offs.",
@@ -96,31 +129,39 @@ class DeliberationError(ValueError):
         self.message = message
 
 
-class ParticipantSpec(BaseModel):
-    """Participant declared dynamically by the calling orchestrator/agent."""
+def validate_grounding_tiers(anchors: Sequence[Grounding]) -> None:
+    """Enforce honest evidence tiers: purely static refs cannot claim mock_test/live_repro."""
+    empirical_list = ", ".join(EMPIRICAL_GROUNDING_TYPES)
+    for anchor in anchors:
+        if anchor.tier in ("live_repro", "mock_test") and anchor.type in STATIC_ONLY_GROUNDING_TYPES:
+            raise DeliberationError(
+                "INVALID_EVIDENCE_TIER",
+                f"Grounding type '{anchor.type}' is purely static and cannot claim "
+                f"tier='{anchor.tier}'. Use tier='static' for static references, or use an "
+                f"empirical ref type ({empirical_list}) with concrete execution/test output "
+                "for elevated tiers.",
+            )
 
-    id: str = Field(description="Unique participant identifier chosen by the caller.")
+
+class ParticipantSpec(BaseModel):
+    """Participant declared dynamically by the calling orchestrator."""
+
+    id: str = Field(description="Unique participant ID.")
     role: str = Field(
         default="",
-        description="Optional domain lens assigned to this participant (e.g. 'DB & migrations').",
+        description="Optional non-binding focus lens (leave empty by default; never a domain wall).",
     )
     stance: Stance = Field(
         default="neutral",
-        description=(
-            "Optional adversarial stance assigned dynamically by the orchestrator to ensure "
-            "heterogeneous reasoning: 'neutral', 'skeptic', 'red_team', or 'advocate'."
-        ),
+        description="Stance: 'neutral' (default best practice), 'skeptic', 'red_team', or 'advocate'.",
     )
     model: str = Field(
         default="",
-        description="Optional model label revealed only on room_finalize (e.g. claude-opus-5-5).",
+        description="Optional model label revealed on finalize.",
     )
     reasoning_effort: str = Field(
         default="",
-        description=(
-            "Optional thinking/reasoning intensity label revealed on room_finalize "
-            "(e.g. 'low', 'medium', 'high', 'xhigh', 'max')."
-        ),
+        description="Optional reasoning effort label (e.g. low|medium|high|xhigh|max).",
     )
 
     @field_validator("id")
@@ -135,26 +176,14 @@ class ParticipantSpec(BaseModel):
 
 
 class Grounding(BaseModel):
-    """Verifiable anchor required to prevent vague hand-waving."""
+    """Verifiable evidence anchor."""
 
-    type: GroundingType = Field(
-        description=(
-            "Anchor kind: code_ref (file:line), scenario_trace (step-by-step failure path), "
-            "cmd_output (repro/test output), quantitative (measured count/metric), "
-            "constraint_ref (explicit business/ops/architecture rule)."
-        )
-    )
-    ref: str = Field(
-        description="Concrete pointer such as 'src/foo.py:42', command name, or failure step."
-    )
-    detail: str = Field(description="What this anchor proves or demonstrates.")
+    type: GroundingType = Field(description="Evidence anchor type.")
+    ref: str = Field(description="Concrete pointer (e.g. 'src/foo.py:42', command, or step).")
+    detail: str = Field(description="What this anchor proves or excerpt.")
     tier: VerificationTier = Field(
         default="static",
-        description=(
-            "Evidence hardness tier: 'static' (code reading / reasoning), "
-            "'mock_test' (SQLite / fakes / deterministic unit tests), or "
-            "'live_repro' (real PG / browser / live service execution or repro script)."
-        ),
+        description="Evidence tier: static | mock_test | live_repro (empirical type required for mock_test/live_repro).",
     )
 
     @field_validator("ref")
@@ -171,12 +200,10 @@ class Grounding(BaseModel):
 class DecisionOption(BaseModel):
     """Option comparison attached to DECISION claims."""
 
-    option: str = Field(description="Option name or short description.")
-    pros: str = Field(default="", description="Concrete benefits.")
-    cons: str = Field(default="", description="Concrete costs or risks.")
-    recommended: bool = Field(
-        default=False, description="Whether the author recommends this option."
-    )
+    option: str = Field(description="Option label.")
+    pros: str = Field(default="", description="Benefits.")
+    cons: str = Field(default="", description="Costs or risks.")
+    recommended: bool = Field(default=False, description="Recommended by author.")
 
     @field_validator("option")
     @classmethod
@@ -190,47 +217,23 @@ class DecisionOption(BaseModel):
 
 
 class ClaimInput(BaseModel):
-    """Structured claim submitted during blind review or discovered during cross-exam."""
+    """Structured claim submitted during blind review or cross-exam."""
 
-    kind: ClaimKind = Field(
-        description="RISK (defect/failure mode), ASSUMPTION (unstated premise), or DECISION (key fork)."
-    )
-    severity: Severity = Field(description="P0 (blocking), P1 (high), P2 (medium), INFO.")
+    kind: ClaimKind = Field(description="RISK | ASSUMPTION | DECISION.")
+    severity: Severity = Field(description="P0 | P1 | P2 | INFO.")
     track: Track = Field(
         default="architecture",
-        description=(
-            "Separate workstream so quick wins or friction items are never crushed by P0 outages: "
-            "'correctness' (data integrity, security, CI/verification gates), "
-            "'architecture' (structural complexity, coupling, design forks), "
-            "'quick_win' (low-risk, <= half-day high-ROI improvements)."
-        ),
+        description="correctness | architecture | quick_win.",
     )
-    effort: Effort = Field(
-        default="m",
-        description="Estimated effort: xs (<=1h), s (<=0.5d), m (1-3d), l (>3d).",
-    )
-    confidence: float = Field(
-        default=0.8,
-        ge=0.0,
-        le=1.0,
-        description="Author's calibrated certainty in [0.0, 1.0] (e.g. 0.95 reproduced vs 0.5 hypothesis).",
-    )
-    title: str = Field(description="Short, sharp headline for the claim.")
-    statement: str = Field(
-        description="Concrete, falsifiable claim, assumption, or recommendation."
-    )
-    grounding: list[Grounding] = Field(
-        min_length=1,
-        description="At least one verifiable anchor (code_ref, scenario_trace, cmd_output, quantitative, or constraint_ref).",
-    )
+    effort: Effort = Field(default="m", description="xs | s | m | l.")
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0, description="Certainty in [0.0, 1.0].")
+    title: str = Field(description="Short headline.")
+    statement: str = Field(description="Concrete, falsifiable claim.")
+    grounding: list[Grounding] = Field(min_length=1, description=">=1 verifiable anchor.")
     options: list[DecisionOption] = Field(
-        default_factory=list,
-        description="Option trade-off table (especially useful for DECISION claims).",
+        default_factory=list, description="Options for DECISION claims."
     )
-    mitigation: str = Field(
-        default="",
-        description="Concrete mitigation, verification check, or recommended next action.",
-    )
+    mitigation: str = Field(default="", description="Concrete mitigation or next action.")
 
     @field_validator("title")
     @classmethod
@@ -249,13 +252,10 @@ class ClaimInput(BaseModel):
 
 
 class DecisionVoteInput(BaseModel):
-    """Structured vote for a DECISION claim separating canonical option choice from rationale note."""
+    """Structured vote for a DECISION claim."""
 
-    option: str = Field(description="Chosen option label.")
-    note: str = Field(
-        default="",
-        description="Optional rationale or caveat stored separately so identical votes never fragment.",
-    )
+    option: str = Field(description="Canonical option label.")
+    note: str = Field(default="", description="Optional rationale stored separately.")
 
     @field_validator("option")
     @classmethod
@@ -269,76 +269,36 @@ class DecisionVoteInput(BaseModel):
 
 
 class BatchActionInput(BaseModel):
-    """Single cross-examination action entry used by `room_act_batch`."""
+    """Cross-examination action entry for `room_act(actions=[...])`."""
 
-    claim_id: str = Field(description="Target claim ID (e.g. 'C1').")
-    action: ActionType = Field(
-        description="CHALLENGE, VERIFY, CONCEDE, REFINE, MARK_TRADEOFF, or MERGE_INTO."
-    )
-    note: str = Field(description="Concise rationale for this action.")
-    grounding: list[Grounding] = Field(
-        default_factory=list,
-        description="Required for CHALLENGE and VERIFY; optional for CONCEDE with refuted_by_action_id.",
-    )
+    claim_id: str = Field(description="Target claim ID.")
+    action: ActionType = Field(description="Action type.")
+    note: str = Field(description="Concise rationale.")
+    grounding: list[Grounding] = Field(default_factory=list, description="Required for CHALLENGE/VERIFY.")
     challenge_reason: ChallengeReason | None = Field(
-        default=None,
-        description=(
-            "For CHALLENGE: classify dispute as 'factual_error' (default), "
-            "'over_engineering' (defensive bloat / nitpicking), or 'out_of_scope' (violates non_goals)."
-        ),
+        default=None, description="factual_error | over_engineering | out_of_scope."
     )
     refuted_by_action_id: int | None = Field(
-        default=None,
-        description="For author CONCEDE: ID of the peer CHALLENGE action that disproved the claim.",
+        default=None, description="Peer CHALLENGE ID for author CONCEDE."
     )
-    target_claim_id: str | None = Field(
-        default=None,
-        description="Required for MERGE_INTO: canonical claim ID this duplicate claim merges into.",
-    )
-    confidence: float | None = Field(
-        default=None,
-        ge=0.0,
-        le=1.0,
-        description="Optional calibrated certainty in [0.0, 1.0] for this action.",
-    )
-    proposed_severity: Severity | None = Field(
-        default=None,
-        description="Optional updated severity (applied when author executes REFINE).",
-    )
-    proposed_track: Track | None = Field(
-        default=None,
-        description="Optional updated track (applied when author executes REFINE).",
-    )
-    updated_mitigation: str | None = Field(
-        default=None,
-        description="Optional updated mitigation (applied when author executes REFINE).",
-    )
+    target_claim_id: str | None = Field(default=None, description="Canonical target for MERGE_INTO.")
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0, description="Certainty [0, 1].")
+    proposed_severity: Severity | None = Field(default=None, description="Updated severity (REFINE).")
+    proposed_track: Track | None = Field(default=None, description="Updated track (REFINE).")
+    updated_mitigation: str | None = Field(default=None, description="Updated mitigation (REFINE).")
     added_options: list[DecisionOption] = Field(
-        default_factory=list,
-        description="Optional new or updated options for a DECISION claim (applied when author executes REFINE).",
+        default_factory=list, description="Added/updated options (DECISION REFINE)."
     )
-    idempotency_key: str | None = Field(
-        default=None,
-        description="Optional client-chosen key making retries of this action idempotent.",
-    )
+    idempotency_key: str | None = Field(default=None, description="Optional retry idempotency key.")
 
 
 class TranslationItemInput(BaseModel):
-    """Translated field overlay pushed by an external side-channel translator sub-agent."""
+    """Translated field overlay pushed by a side-channel translator."""
 
-    entity_type: TranslationEntityType = Field(
-        description="Target entity type: 'room', 'claim', 'action', or 'verdict'."
-    )
-    entity_id: str = Field(
-        description="Target entity ID (room_id for 'room', claim_id for 'claim', action id string for 'action', or 'final' for 'verdict')."
-    )
-    source_hash: str = Field(
-        default="",
-        description="Optional source_hash returned by room_translation_pull; stale pushes are safely skipped.",
-    )
-    fields: dict[str, Any] = Field(
-        description="Translated fields dict matching the keys returned in room_translation_pull."
-    )
+    entity_type: TranslationEntityType = Field(description="room | claim | action | verdict.")
+    entity_id: str = Field(description="Target entity ID ('final' for verdict).")
+    source_hash: str = Field(default="", description="source_hash from pull; stale pushes skipped.")
+    fields: dict[str, Any] = Field(description="Translated fields matching pull schema.")
 
     @field_validator("entity_id")
     @classmethod

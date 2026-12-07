@@ -41,7 +41,7 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
 
             listed = await session.list_tools()
             tool_names = {t.name for t in listed.tools}
-            assert {
+            assert tool_names == {
                 "room_create",
                 "room_list",
                 "room_stats",
@@ -51,13 +51,15 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
                 "room_board",
                 "room_claim_detail",
                 "room_act",
-                "room_act_batch",
                 "room_add_claim",
                 "room_complete_cross_exam",
                 "room_finalize",
                 "room_translation_pull",
                 "room_translation_push",
-            } <= tool_names
+            }
+            assert "room_act_batch" not in tool_names
+            create_tool = next(t for t in listed.tools if t.name == "room_create")
+            assert "max_rounds" not in create_tool.input_schema.get("properties", {})
 
             created = _extract_json(
                 await session.call_tool(
@@ -87,6 +89,9 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
             assert created["phase"] == "blind"
             assert created["translation_lang"] == "zh-CN"
             assert "room_translation_pull" in created["translator_brief"]
+            assert set(created["dispatch_briefs"].keys()) == {"reviewer-1", "reviewer-2"}
+            assert "Seat-A" not in created["dispatch_briefs"]["reviewer-1"]
+            assert isinstance(created["setup_warnings"], list)
 
             brief = _extract_json(
                 await session.call_tool(
@@ -177,10 +182,31 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
             )
             assert c2["unlocked"] is True
 
-            # Use room_act_batch to submit cross-exam action cleanly
+            # Compact board default vs full board detail_level
+            compact_board = _extract_json(
+                await session.call_tool(
+                    "room_board",
+                    {"room_id": room_id, "participant_id": "reviewer-2"},
+                )
+            )
+            assert compact_board["detail_level"] == "compact"
+            assert "statement_preview" in compact_board["claims"][0]
+            assert "blind_summary" not in compact_board["seat_summaries"][0]
+
+            full_board = _extract_json(
+                await session.call_tool(
+                    "room_board",
+                    {"room_id": room_id, "participant_id": "reviewer-2", "detail_level": "full"},
+                )
+            )
+            assert full_board["detail_level"] == "full"
+            assert "statement" in full_board["claims"][0]
+            assert "blind_summary" in full_board["seat_summaries"][0]
+
+            # Use unified room_act(actions=[...]) for atomic batch submission
             batch = _extract_json(
                 await session.call_tool(
-                    "room_act_batch",
+                    "room_act",
                     {
                         "room_id": room_id,
                         "participant_id": "reviewer-2",
@@ -254,6 +280,7 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
             assert "astra-max" in verdict["markdown_report"]
 
             # Exercise side-channel translation pull & push over stdio MCP after finalize
+            # With empty chair_notes, verdict ADR is synthesized deterministically (NOT queued redundantly)
             pulled = _extract_json(
                 await session.call_tool(
                     "room_translation_pull",
@@ -261,7 +288,7 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
                 )
             )
             assert pulled["room_finalized"] is True
-            assert any(p["entity_type"] == "verdict" for p in pulled["pending"])
+            assert not any(p["entity_type"] == "verdict" for p in pulled["pending"])
             room_pending = next(p for p in pulled["pending"] if p["entity_type"] == "room")
             pushed = _extract_json(
                 await session.call_tool(
@@ -288,8 +315,12 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
 
             stats = _extract_json(await session.call_tool("room_stats", {}))
             assert stats["rooms_scanned"] == 1
+            assert stats["min_sample_threshold"] == 5
             assert stats["total_reviewed_claims"] == 2
             assert stats["total_retracted_claims"] == 0
+            for m in stats["models"]:
+                assert m["sufficient_sample"] is False
+                assert isinstance(m["rejection_rate_ci"], list) and len(m["rejection_rate_ci"]) == 2
 
 
 def _extract_error_text(result: object) -> str:
@@ -413,6 +444,51 @@ async def test_stdio_mcp_surfaces_deliberation_error_codes(tmp_path: Path) -> No
             err_text = _extract_error_text(res_grounding)
             assert "GROUNDING_REQUIRED:" in err_text
             assert "requires at least one concrete grounding anchor" in err_text
+
+            # 1b) INVALID_EVIDENCE_TIER & unified room_act single-vs-batch guard over stdio
+            res_tier = await session.call_tool(
+                "room_act",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p2",
+                    "claim_id": "C1",
+                    "action": "VERIFY",
+                    "note": "Claiming live_repro with static code_ref.",
+                    "grounding": [
+                        {
+                            "type": "code_ref",
+                            "ref": "store.py:603",
+                            "detail": "static read only",
+                            "tier": "live_repro",
+                        }
+                    ],
+                },
+            )
+            assert res_tier.is_error is True
+            assert "INVALID_EVIDENCE_TIER:" in _extract_error_text(res_tier)
+
+            res_both = await session.call_tool(
+                "room_act",
+                {
+                    "room_id": room_id,
+                    "participant_id": "p2",
+                    "claim_id": "C1",
+                    "action": "VERIFY",
+                    "note": "Passing both single and batch.",
+                    "actions": [
+                        {
+                            "claim_id": "C1",
+                            "action": "VERIFY",
+                            "note": "In batch.",
+                            "grounding": [
+                                {"type": "code_ref", "ref": "store.py:1", "detail": "confirmed"}
+                            ],
+                        }
+                    ],
+                },
+            )
+            assert res_both.is_error is True
+            assert "INVALID_INPUT:" in _extract_error_text(res_both)
 
             # 2) OVER_CONCESSION_BLOCKED
             res_concede = await session.call_tool(

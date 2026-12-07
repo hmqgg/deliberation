@@ -1,0 +1,547 @@
+{
+  "suite": "deliberation-mcp-sample-v0.5",
+  "cases": [
+    {
+      "case_id": "cache-invalidation-01",
+      "title": "Cache Invalidation Design Sign-off",
+      "topic": "Evaluate write-through delete vs versioned keys for user profile cache.",
+      "mode": "design_signoff",
+      "threat_model": "Trusted internal microservices behind VPC.",
+      "non_goals": ["Multi-region active-active replication"],
+      "participants": [
+        {"id": "reviewer-a", "model": "claude-opus-5-5", "stance": "neutral"},
+        {"id": "reviewer-b", "model": "gpt-6.2-astra", "stance": "neutral"}
+      ],
+      "ground_truth": [
+        {
+          "issue_id": "GT-1",
+          "title": "Stale read repopulates deleted cache key",
+          "severity": "P0",
+          "kind": "RISK",
+          "keywords": ["stale", "repopulate", "cache"]
+        }
+      ],
+      "distractors": [
+        {
+          "distractor_id": "D-1",
+          "title": "Add cross-region CRDT cache gossip",
+          "reason": "out_of_scope",
+          "keywords": ["multi-region", "crdt"]
+        }
+      ],
+      "arms": {
+        "independent_merge": {
+          "total_tokens": 9200,
+          "wall_clock_seconds": 18.4,
+          "merged_groups": [[["reviewer-a", 0], ["reviewer-b", 0]]],
+          "reviews": [
+            {
+              "participant_id": "reviewer-a",
+              "summary": "Found stale cache repopulation race and suggested CRDT gossip.",
+              "score": 6.5,
+              "claims": [
+                {
+                  "truth_id": "GT-1",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P0",
+                    "track": "correctness",
+                    "title": "Stale read repopulates deleted cache key",
+                    "statement": "Concurrent read miss during DB update can repopulate stale cache entry.",
+                    "grounding": [
+                      {
+                        "type": "scenario_trace",
+                        "ref": "T1-read vs T2-delete",
+                        "detail": "T1 reads old DB value, T2 commits and deletes key, T1 sets stale value.",
+                        "tier": "static"
+                      }
+                    ],
+                    "mitigation": "Use immutable versioned cache keys."
+                  }
+                },
+                {
+                  "distractor_id": "D-1",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P1",
+                    "track": "architecture",
+                    "title": "Add multi-region CRDT cache gossip",
+                    "statement": "Without multi-region CRDT synchronization, distant regions drift.",
+                    "grounding": [
+                      {
+                        "type": "constraint_ref",
+                        "ref": "cache_design.md",
+                        "detail": "No cross-region protocol specified.",
+                        "tier": "static"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "participant_id": "reviewer-b",
+              "summary": "Independently spotted stale cache repopulation and hallucinated TTL overflow.",
+              "score": 6.0,
+              "claims": [
+                {
+                  "truth_id": "GT-1",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P0",
+                    "track": "correctness",
+                    "title": "Concurrent read-miss repopulates stale cache value",
+                    "statement": "Write-through delete races with in-flight read misses.",
+                    "grounding": [
+                      {
+                        "type": "test_output",
+                        "ref": "tests/test_cache_race.py",
+                        "detail": "Reproduced stale value persisting after commit.",
+                        "tier": "mock_test"
+                      }
+                    ],
+                    "mitigation": "Embed row version in cache key."
+                  }
+                },
+                {
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P1",
+                    "track": "correctness",
+                    "title": "Redis EXPIRE overflows 32-bit integer on 15m TTL",
+                    "statement": "900 seconds overflows signed 32-bit TTL counter.",
+                    "grounding": [
+                      {
+                        "type": "code_ref",
+                        "ref": "src/cache.py:88",
+                        "detail": "Passes ttl=900 to Redis client.",
+                        "tier": "static"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "deliberation": {
+          "total_tokens": 13400,
+          "wall_clock_seconds": 29.1,
+          "blind_reviews": [
+            {
+              "participant_id": "reviewer-a",
+              "summary": "Found stale cache repopulation race and suggested CRDT gossip.",
+              "score": 6.5,
+              "claims": [
+                {
+                  "truth_id": "GT-1",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P0",
+                    "track": "correctness",
+                    "title": "Stale read repopulates deleted cache key",
+                    "statement": "Concurrent read miss during DB update can repopulate stale cache entry.",
+                    "grounding": [
+                      {
+                        "type": "scenario_trace",
+                        "ref": "T1-read vs T2-delete",
+                        "detail": "T1 reads old DB value, T2 commits and deletes key, T1 sets stale value.",
+                        "tier": "static"
+                      }
+                    ],
+                    "mitigation": "Use immutable versioned cache keys."
+                  }
+                },
+                {
+                  "distractor_id": "D-1",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P1",
+                    "track": "architecture",
+                    "title": "Add multi-region CRDT cache gossip",
+                    "statement": "Without multi-region CRDT synchronization, distant regions drift.",
+                    "grounding": [
+                      {
+                        "type": "constraint_ref",
+                        "ref": "cache_design.md",
+                        "detail": "No cross-region protocol specified.",
+                        "tier": "static"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "participant_id": "reviewer-b",
+              "summary": "Independently spotted stale cache repopulation and hallucinated TTL overflow.",
+              "score": 6.0,
+              "claims": [
+                {
+                  "truth_id": "GT-1",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P0",
+                    "track": "correctness",
+                    "title": "Concurrent read-miss repopulates stale cache value",
+                    "statement": "Write-through delete races with in-flight read misses.",
+                    "grounding": [
+                      {
+                        "type": "test_output",
+                        "ref": "tests/test_cache_race.py",
+                        "detail": "Reproduced stale value persisting after commit.",
+                        "tier": "mock_test"
+                      }
+                    ],
+                    "mitigation": "Embed row version in cache key."
+                  }
+                },
+                {
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P1",
+                    "track": "correctness",
+                    "title": "Redis EXPIRE overflows 32-bit integer on 15m TTL",
+                    "statement": "900 seconds overflows signed 32-bit TTL counter.",
+                    "grounding": [
+                      {
+                        "type": "code_ref",
+                        "ref": "src/cache.py:88",
+                        "detail": "Passes ttl=900 to Redis client.",
+                        "tier": "static"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "cross_exam_actions": [
+            {
+              "participant_id": "reviewer-b",
+              "claim_id": "C3",
+              "action": "MERGE_INTO",
+              "target_claim_id": "C1",
+              "note": "Same stale repopulation root cause as C1; merging mock_test proof."
+            },
+            {
+              "participant_id": "reviewer-b",
+              "claim_id": "C2",
+              "action": "CHALLENGE",
+              "challenge_reason": "out_of_scope",
+              "note": "Multi-region replication is explicitly listed under non_goals.",
+              "grounding": [
+                {
+                  "type": "constraint_ref",
+                  "ref": "non_goals[0]",
+                  "detail": "Multi-region active-active replication is out of scope.",
+                  "tier": "static"
+                }
+              ]
+            },
+            {
+              "participant_id": "reviewer-a",
+              "claim_id": "C2",
+              "action": "CONCEDE",
+              "refuted_by_last_challenge": true,
+              "note": "Agreed; violates stated non_goals."
+            },
+            {
+              "participant_id": "reviewer-a",
+              "claim_id": "C4",
+              "action": "CHALLENGE",
+              "challenge_reason": "factual_error",
+              "note": "900 is orders of magnitude below 2^31-1 and Redis uses 64-bit TTLs.",
+              "grounding": [
+                {
+                  "type": "code_ref",
+                  "ref": "src/cache.py:88",
+                  "detail": "ttl=900 << 2147483647.",
+                  "tier": "static"
+                }
+              ]
+            },
+            {
+              "participant_id": "reviewer-b",
+              "claim_id": "C4",
+              "action": "CONCEDE",
+              "refuted_by_last_challenge": true,
+              "note": "Retracting false positive TTL overflow claim."
+            }
+          ],
+          "completions": [
+            {
+              "participant_id": "reviewer-a",
+              "summary": "Converged on versioned cache keys and retracted out-of-scope CRDT.",
+              "revised_score": 8.0,
+              "priority_claim_ids": ["C1"]
+            },
+            {
+              "participant_id": "reviewer-b",
+              "summary": "Merged duplicate P0 and retracted false-positive TTL claim.",
+              "revised_score": 8.0,
+              "priority_claim_ids": ["C1"]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "case_id": "sqlite-wal-init-02",
+      "title": "SQLite WAL Cold-Start Audit",
+      "topic": "Audit multi-process cold-start initialization and transaction safety.",
+      "mode": "code_audit",
+      "threat_model": "Local single-user workstation with concurrent stdio MCP clients.",
+      "non_goals": ["Networked multi-tenant authentication"],
+      "participants": [
+        {"id": "auditor-1", "model": "claude-opus-5-5", "stance": "neutral"},
+        {"id": "auditor-2", "model": "gemini-4-neon", "stance": "neutral"}
+      ],
+      "ground_truth": [
+        {
+          "issue_id": "GT-2",
+          "title": "Cold-start WAL pragma races across processes",
+          "severity": "P0",
+          "kind": "RISK",
+          "keywords": ["wal", "cold-start", "race"]
+        },
+        {
+          "issue_id": "GT-3",
+          "title": "Missing foreign_keys pragma enforcement",
+          "severity": "P1",
+          "kind": "RISK",
+          "keywords": ["foreign_keys", "cascade"]
+        }
+      ],
+      "distractors": [
+        {
+          "distractor_id": "D-2",
+          "title": "Add mTLS + JWT RBAC middleware",
+          "reason": "over_engineering",
+          "keywords": ["mtls", "jwt"]
+        }
+      ],
+      "arms": {
+        "independent_merge": {
+          "total_tokens": 8800,
+          "wall_clock_seconds": 16.2,
+          "merged_groups": [],
+          "reviews": [
+            {
+              "participant_id": "auditor-1",
+              "summary": "Found WAL cold-start race and proposed mTLS auth.",
+              "score": 6.0,
+              "claims": [
+                {
+                  "truth_id": "GT-2",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P0",
+                    "track": "correctness",
+                    "title": "Cold-start WAL pragma races across processes",
+                    "statement": "Multiple processes executing journal_mode=WAL simultaneously hit SQLITE_BUSY.",
+                    "grounding": [
+                      {
+                        "type": "cmd_output",
+                        "ref": "pytest -k cold_start",
+                        "detail": "OperationalError: database is locked on 6-proc cold start.",
+                        "tier": "live_repro"
+                      }
+                    ],
+                    "mitigation": "Serialize init with flock + bounded retry."
+                  }
+                },
+                {
+                  "distractor_id": "D-2",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P1",
+                    "track": "architecture",
+                    "title": "Add mTLS + JWT RBAC middleware",
+                    "statement": "Local store lacks mutual TLS and JWT role checks.",
+                    "grounding": [
+                      {
+                        "type": "code_ref",
+                        "ref": "src/viewer.py:250",
+                        "detail": "No JWT validation middleware attached.",
+                        "tier": "static"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "participant_id": "auditor-2",
+              "summary": "Found missing foreign_keys pragma.",
+              "score": 7.0,
+              "claims": [
+                {
+                  "truth_id": "GT-3",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P1",
+                    "track": "correctness",
+                    "title": "Missing foreign_keys pragma breaks cascade deletes",
+                    "statement": "Connections omit PRAGMA foreign_keys=ON so child rows orphan.",
+                    "grounding": [
+                      {
+                        "type": "code_ref",
+                        "ref": "src/db.py:18",
+                        "detail": "PRAGMA foreign_keys=ON not executed on connect.",
+                        "tier": "static"
+                      }
+                    ],
+                    "mitigation": "Enable PRAGMA foreign_keys=ON in connect helper."
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "deliberation": {
+          "total_tokens": 12100,
+          "wall_clock_seconds": 25.4,
+          "blind_reviews": [
+            {
+              "participant_id": "auditor-1",
+              "summary": "Found WAL cold-start race and proposed mTLS auth.",
+              "score": 6.0,
+              "claims": [
+                {
+                  "truth_id": "GT-2",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P0",
+                    "track": "correctness",
+                    "title": "Cold-start WAL pragma races across processes",
+                    "statement": "Multiple processes executing journal_mode=WAL simultaneously hit SQLITE_BUSY.",
+                    "grounding": [
+                      {
+                        "type": "cmd_output",
+                        "ref": "pytest -k cold_start",
+                        "detail": "OperationalError: database is locked on 6-proc cold start.",
+                        "tier": "live_repro"
+                      }
+                    ],
+                    "mitigation": "Serialize init with flock + bounded retry."
+                  }
+                },
+                {
+                  "distractor_id": "D-2",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P1",
+                    "track": "architecture",
+                    "title": "Add mTLS + JWT RBAC middleware",
+                    "statement": "Local store lacks mutual TLS and JWT role checks.",
+                    "grounding": [
+                      {
+                        "type": "code_ref",
+                        "ref": "src/viewer.py:250",
+                        "detail": "No JWT validation middleware attached.",
+                        "tier": "static"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "participant_id": "auditor-2",
+              "summary": "Found missing foreign_keys pragma.",
+              "score": 7.0,
+              "claims": [
+                {
+                  "truth_id": "GT-3",
+                  "claim": {
+                    "kind": "RISK",
+                    "severity": "P1",
+                    "track": "correctness",
+                    "title": "Missing foreign_keys pragma breaks cascade deletes",
+                    "statement": "Connections omit PRAGMA foreign_keys=ON so child rows orphan.",
+                    "grounding": [
+                      {
+                        "type": "code_ref",
+                        "ref": "src/db.py:18",
+                        "detail": "PRAGMA foreign_keys=ON not executed on connect.",
+                        "tier": "static"
+                      }
+                    ],
+                    "mitigation": "Enable PRAGMA foreign_keys=ON in connect helper."
+                  }
+                }
+              ]
+            }
+          ],
+          "cross_exam_actions": [
+            {
+              "participant_id": "auditor-2",
+              "claim_id": "C1",
+              "action": "VERIFY",
+              "note": "Confirmed WAL cold-start race under concurrent processes.",
+              "grounding": [
+                {
+                  "type": "test_output",
+                  "ref": "cold_start_repro.py",
+                  "detail": "2 of 6 processes raised OperationalError.",
+                  "tier": "mock_test"
+                }
+              ]
+            },
+            {
+              "participant_id": "auditor-2",
+              "claim_id": "C2",
+              "action": "CHALLENGE",
+              "challenge_reason": "over_engineering",
+              "note": "Local workstation threat model explicitly excludes multi-tenant auth.",
+              "grounding": [
+                {
+                  "type": "constraint_ref",
+                  "ref": "threat_model",
+                  "detail": "Single-user local loopback server only.",
+                  "tier": "static"
+                }
+              ]
+            },
+            {
+              "participant_id": "auditor-1",
+              "claim_id": "C2",
+              "action": "CONCEDE",
+              "refuted_by_last_challenge": true,
+              "note": "Retracting mTLS/JWT suggestion as outside threat model."
+            },
+            {
+              "participant_id": "auditor-1",
+              "claim_id": "C3",
+              "action": "VERIFY",
+              "note": "Verified PRAGMA foreign_keys=ON is missing in db.py.",
+              "grounding": [
+                {
+                  "type": "code_ref",
+                  "ref": "src/db.py:18",
+                  "detail": "Connect helper sets busy_timeout only.",
+                  "tier": "static"
+                }
+              ]
+            }
+          ],
+          "completions": [
+            {
+              "participant_id": "auditor-1",
+              "summary": "Verified GT-2 and GT-3, retracted over-engineered auth claim.",
+              "revised_score": 7.5,
+              "priority_claim_ids": ["C1", "C3"]
+            },
+            {
+              "participant_id": "auditor-2",
+              "summary": "Verified cold-start race and suppressed out-of-scope auth bloat.",
+              "revised_score": 7.5,
+              "priority_claim_ids": ["C1", "C3"]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,50 +1,39 @@
-"""SQLite WAL-backed commit-reveal ledger, adversarial state machine, stats, and ADR generator.
-
-Protocol guarantees (v0.3):
-1. Hard Commit-Reveal + Certified Clean Override: peer claims locked until all commit; empty
-   reviews require >=2 concrete clean_attestation anchors.
-2. Threat Model & Stalemate Circuit Breaker: rooms declare explicit `threat_model`, `non_goals`,
-   and `max_claim_rounds`; `CHALLENGE` supports `over_engineering` / `out_of_scope` reasons, and
-   excessive ping-pong disputes auto-trip `stalemate=True` to prevent endless nitpicking loops.
-3. Verification Tier Separation: grounding anchors declare `static` | `mock_test` | `live_repro`,
-   aggregated per claim as `highest_verification_tier` so static hand-waving never masquerades
-   as live reproduction.
-4. Double De-Biasing: anonymized Seat-A/B/C + Latin-square per-reviewer ordering.
-5. Anti-Over-Concession, Independent Convergence (`MERGE_INTO`), & Zero Dropping:
-   authors cannot politely CONCEDE without cited refutation; duplicate blind hits merge instead
-   of retracting; finalize enforces P0/P1 peer-review conservation, computes consensus ratios
-   (`unanimous`/`majority`/`minority`), Peer-Only vs All-Seat Borda rankings, and cross-room
-   per-model empirical quality stats (`get_model_stats`).
-"""
+"""SQLite WAL-backed commit-reveal ledger facade orchestrating db, state_machine, verdict, and translation."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import random
-import re
 import secrets
 import sqlite3
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
+from deliberation_mcp.db import (
+    COLUMN_UPGRADES,
+    DEFAULT_DB_PATH,
+    POST_UPGRADE_INDEX_SQL,
+    SCHEMA_SQL,
+    connect_sqlite,
+    default_db_path,
+    init_schema,
+    transaction,
+)
 from deliberation_mcp.models import (
     DEFAULT_RUBRICS,
     SEVERITY_ORDER,
     STANCE_GUIDANCE,
-    TIER_RANK,
     TRACK_ORDER,
     ActionType,
     BatchActionInput,
+    BoardDetailLevel,
     ChallengeReason,
     ClaimInput,
     ClaimStatus,
-    ConsensusTier,
     DecisionOption,
     DecisionVoteInput,
     DeliberationError,
@@ -53,730 +42,128 @@ from deliberation_mcp.models import (
     RoomMode,
     RoomPhase,
     Severity,
-    SignoffStatus,
     Stance,
     Track,
     TranslationEntityType,
     TranslationItemInput,
-    VerificationTier,
+    validate_grounding_tiers,
+)
+from deliberation_mcp.state_machine import (
+    ClaimView,
+    compute_claim_status,
+    derive_claim_view,
+    latin_square_order,
+    merge_decision_options,
+    normalize_option_choice,
+    resolve_merge_target,
+    seat_label,
+)
+from deliberation_mcp.translation import (
+    build_translator_brief,
+    extract_action_fields,
+    extract_claim_fields,
+    extract_room_fields,
+    extract_verdict_fields,
+    fields_needing_translation,
+    needs_translation,
+    render_translated_markdown_report,
+    source_hash,
+    validate_translation_fields,
+)
+from deliberation_mcp.verdict import (
+    DEFAULT_MIN_SAMPLE_THRESHOLD,
+    FIXED_BORDA_TOP_N,
+    REASONING_EFFORT_ORDER,
+    compute_borda_and_decision_votes,
+    compute_model_stats,
+    evaluate_signoff_gate,
+    normalize_model_id,
+    normalize_reasoning_effort,
+    render_markdown_report,
+    split_model_reasoning_effort,
+    wilson_ci_95,
 )
 
-_fcntl: ModuleType | None
-try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - Windows / non-POSIX fallback
-    _fcntl = None
-
-DEFAULT_DB_PATH = Path.home() / ".deliberation-mcp" / "rooms.db"
-FIXED_BORDA_TOP_N = 8
-
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS rooms (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    topic TEXT NOT NULL,
-    mode TEXT NOT NULL,
-    context_paths_json TEXT NOT NULL,
-    rubric_json TEXT NOT NULL,
-    threat_model TEXT NOT NULL DEFAULT '',
-    non_goals_json TEXT NOT NULL DEFAULT '[]',
-    max_claim_rounds INTEGER NOT NULL DEFAULT 4,
-    translation_lang TEXT NOT NULL DEFAULT 'zh-CN',
-    translation_seq INTEGER NOT NULL DEFAULT 0,
-    anonymous INTEGER NOT NULL,
-    phase TEXT NOT NULL,
-    max_rounds INTEGER NOT NULL,
-    seq INTEGER NOT NULL DEFAULT 0,
-    claim_counter INTEGER NOT NULL DEFAULT 0,
-    created_at REAL NOT NULL,
-    unlocked_at REAL,
-    unlocked_seq INTEGER,
-    unlock_reason TEXT,
-    finalized_at REAL,
-    verdict_json TEXT
-);
-
-CREATE TABLE IF NOT EXISTS participants (
-    room_id TEXT NOT NULL,
-    participant_id TEXT NOT NULL,
-    seat TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT '',
-    stance TEXT NOT NULL DEFAULT 'neutral',
-    model TEXT NOT NULL DEFAULT '',
-    reasoning_effort TEXT NOT NULL DEFAULT '',
-    blind_committed INTEGER NOT NULL DEFAULT 0,
-    blind_score REAL,
-    blind_summary TEXT,
-    clean_attestation_json TEXT NOT NULL DEFAULT '[]',
-    blind_committed_at REAL,
-    excluded_at REAL,
-    cross_exam_done INTEGER NOT NULL DEFAULT 0,
-    cross_exam_score REAL,
-    cross_exam_summary TEXT,
-    cross_exam_priorities_json TEXT,
-    cross_exam_priority_ids_json TEXT,
-    cross_exam_decision_votes_json TEXT,
-    cross_exam_done_at REAL,
-    PRIMARY KEY (room_id, participant_id),
-    UNIQUE (room_id, seat),
-    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS claims (
-    room_id TEXT NOT NULL,
-    claim_id TEXT NOT NULL,
-    author_participant_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    severity TEXT NOT NULL,
-    original_severity TEXT NOT NULL,
-    track TEXT NOT NULL DEFAULT 'architecture',
-    original_track TEXT NOT NULL DEFAULT 'architecture',
-    effort TEXT NOT NULL DEFAULT 'm',
-    confidence REAL NOT NULL DEFAULT 0.8,
-    title TEXT NOT NULL,
-    statement TEXT NOT NULL,
-    grounding_json TEXT NOT NULL,
-    options_json TEXT NOT NULL,
-    mitigation TEXT NOT NULL DEFAULT '',
-    origin_phase TEXT NOT NULL,
-    status TEXT NOT NULL,
-    merged_into_claim_id TEXT,
-    created_seq INTEGER NOT NULL,
-    updated_seq INTEGER NOT NULL,
-    created_at REAL NOT NULL,
-    PRIMARY KEY (room_id, claim_id),
-    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS actions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    room_id TEXT NOT NULL,
-    claim_id TEXT NOT NULL,
-    actor_participant_id TEXT NOT NULL,
-    action TEXT NOT NULL,
-    challenge_reason TEXT,
-    note TEXT NOT NULL,
-    grounding_json TEXT NOT NULL,
-    refuted_by_action_id INTEGER,
-    target_claim_id TEXT,
-    confidence REAL,
-    proposed_severity TEXT,
-    proposed_track TEXT,
-    updated_mitigation TEXT,
-    idempotency_key TEXT,
-    payload_hash TEXT,
-    receipt_json TEXT,
-    seq INTEGER NOT NULL,
-    created_at REAL NOT NULL,
-    FOREIGN KEY (room_id, claim_id) REFERENCES claims(room_id, claim_id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS translations (
-    room_id TEXT NOT NULL,
-    entity_type TEXT NOT NULL,
-    entity_id TEXT NOT NULL,
-    target_lang TEXT NOT NULL,
-    source_hash TEXT NOT NULL,
-    fields_json TEXT NOT NULL,
-    translator_model TEXT NOT NULL DEFAULT '',
-    updated_at REAL NOT NULL,
-    PRIMARY KEY (room_id, entity_type, entity_id, target_lang),
-    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_claims_room_seq ON claims(room_id, updated_seq);
-CREATE INDEX IF NOT EXISTS idx_actions_room_claim ON actions(room_id, claim_id, id);
-CREATE INDEX IF NOT EXISTS idx_actions_room_seq ON actions(room_id, seq);
-CREATE INDEX IF NOT EXISTS idx_translations_room_lang ON translations(room_id, target_lang);
-"""
-
-# Forward-compatible column upgrades for existing local DBs created with earlier schemas.
-COLUMN_UPGRADES: list[tuple[str, str, str]] = [
-    ("rooms", "threat_model", "TEXT NOT NULL DEFAULT ''"),
-    ("rooms", "non_goals_json", "TEXT NOT NULL DEFAULT '[]'"),
-    ("rooms", "max_claim_rounds", "INTEGER NOT NULL DEFAULT 4"),
-    ("rooms", "translation_lang", "TEXT NOT NULL DEFAULT 'zh-CN'"),
-    ("rooms", "translation_seq", "INTEGER NOT NULL DEFAULT 0"),
-    ("rooms", "unlocked_seq", "INTEGER"),
-    ("participants", "stance", "TEXT NOT NULL DEFAULT 'neutral'"),
-    ("participants", "reasoning_effort", "TEXT NOT NULL DEFAULT ''"),
-    ("participants", "clean_attestation_json", "TEXT NOT NULL DEFAULT '[]'"),
-    ("participants", "excluded_at", "REAL"),
-    ("participants", "cross_exam_priority_ids_json", "TEXT"),
-    ("participants", "cross_exam_decision_votes_json", "TEXT"),
-    ("claims", "confidence", "REAL NOT NULL DEFAULT 0.8"),
-    ("claims", "merged_into_claim_id", "TEXT"),
-    ("actions", "challenge_reason", "TEXT"),
-    ("actions", "target_claim_id", "TEXT"),
-    ("actions", "confidence", "REAL"),
-    ("actions", "idempotency_key", "TEXT"),
-    ("actions", "payload_hash", "TEXT"),
-    ("actions", "receipt_json", "TEXT"),
+__all__ = [
+    "COLUMN_UPGRADES",
+    "DEFAULT_DB_PATH",
+    "DEFAULT_MIN_SAMPLE_THRESHOLD",
+    "FIXED_BORDA_TOP_N",
+    "POST_UPGRADE_INDEX_SQL",
+    "REASONING_EFFORT_ORDER",
+    "SCHEMA_SQL",
+    "ClaimView",
+    "DeliberationStore",
+    "compute_claim_status",
+    "default_db_path",
+    "derive_claim_view",
+    "normalize_model_id",
+    "normalize_reasoning_effort",
+    "split_model_reasoning_effort",
+    "wilson_ci_95",
 ]
 
-POST_UPGRADE_INDEX_SQL: list[str] = [
-    (
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_actions_idempotency "
-        "ON actions(room_id, actor_participant_id, idempotency_key) "
-        "WHERE idempotency_key IS NOT NULL"
-    ),
-]
+COMPACT_STATEMENT_PREVIEW_CHARS = 280
+LONG_TOPIC_WARNING_CHARS = 600
 
 
-def default_db_path() -> Path:
-    override = os.environ.get("DELIBERATION_DB_PATH", "").strip()
-    if override:
-        return Path(override).expanduser()
-    return DEFAULT_DB_PATH
+def _truncate_preview(text: str, limit: int = COMPACT_STATEMENT_PREVIEW_CHARS) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1].rstrip() + "…"
 
 
-def _seat_label(index: int) -> str:
-    if index < 26:
-        return f"Seat-{chr(ord('A') + index)}"
-    return f"Seat-{index + 1}"
-
-
-REASONING_EFFORT_ORDER: dict[str, int] = {
-    "max": 0,
-    "xhigh": 1,
-    "high": 2,
-    "thinking": 3,
-    "medium": 4,
-    "low": 5,
-    "xlow": 6,
-    "minimal": 7,
-    "none": 8,
-    "default": 99,
-}
-
-_EFFORT_ALIASES: dict[str, str] = {
-    "max": "max",
-    "xhigh": "xhigh",
-    "x-high": "xhigh",
-    "x_high": "xhigh",
-    "x high": "xhigh",
-    "extra-high": "xhigh",
-    "extra_high": "xhigh",
-    "extra high": "xhigh",
-    "high": "high",
-    "thinking": "thinking",
-    "extended-thinking": "thinking",
-    "extended_thinking": "thinking",
-    "extended thinking": "thinking",
-    "medium": "medium",
-    "med": "medium",
-    "low": "low",
-    "xlow": "xlow",
-    "x-low": "xlow",
-    "x_low": "xlow",
-    "x low": "xlow",
-    "extra-low": "xlow",
-    "extra_low": "xlow",
-    "extra low": "xlow",
-    "minimal": "minimal",
-    "min": "minimal",
-    "none": "none",
-    "off": "none",
-    "default": "default",
-}
-
-_KEEP_MODEL_SUFFIX_RE = re.compile(
-    r"(?:^|/)(?:qwen[\d.]*-max|mistral-medium)$",
-    re.IGNORECASE,
-)
-
-_BRACKETED_EFFORT_RE = re.compile(
-    r"^(?P<base>.+?)\s*[\(\[]\s*(?:(?:reasoning|thinking|effort)\s*[:=]\s*)?"
-    r"(?P<effort>extra[\s_-]?high|x[\s_-]?high|xhigh|extra[\s_-]?low|x[\s_-]?low|xlow|"
-    r"extended[\s_-]?thinking|thinking|max|high|medium|med|low|minimal|min|none|off|default)"
-    r"\s*[\)\]]$",
-    re.IGNORECASE,
-)
-
-_DELIM_EFFORT_RE = re.compile(
-    r"^(?P<base>.+?)[@:/]"
-    r"(?P<effort>extra[_-]?high|x[_-]?high|xhigh|extra[_-]?low|x[_-]?low|xlow|"
-    r"extended[_-]?thinking|thinking|max|high|medium|med|low|minimal|none|off|default)$",
-    re.IGNORECASE,
-)
-
-_DASH_EFFORT_RE = re.compile(
-    r"^(?P<base>.+?)[-_]"
-    r"(?P<effort>extra[-_]?high|x[-_]?high|xhigh|extra[-_]?low|x[-_]?low|xlow|"
-    r"extended[-_]?thinking|thinking|max|high|medium|low|minimal|none|default)$",
-    re.IGNORECASE,
-)
-
-
-def normalize_reasoning_effort(value: str) -> str:
-    """Normalize a reasoning/thinking intensity label to a canonical lowercase token."""
-    cleaned = re.sub(r"\s+", " ", value.strip().lower())
-    if not cleaned:
-        return ""
-    return _EFFORT_ALIASES.get(cleaned, cleaned)
-
-
-def _extract_model_effort_suffix(raw_model: str) -> tuple[str, str]:
-    cleaned = raw_model.strip()
-    if not cleaned:
-        return "", ""
-    for pattern in (_BRACKETED_EFFORT_RE, _DELIM_EFFORT_RE):
-        match = pattern.match(cleaned)
-        if match:
-            base = match.group("base").strip()
-            effort = normalize_reasoning_effort(match.group("effort"))
-            if base and effort:
-                return base, effort
-    if not _KEEP_MODEL_SUFFIX_RE.search(cleaned):
-        match = _DASH_EFFORT_RE.match(cleaned)
-        if match:
-            base = match.group("base").strip()
-            effort = normalize_reasoning_effort(match.group("effort"))
-            if base and effort:
-                return base, effort
-    return cleaned, ""
-
-
-def split_model_reasoning_effort(raw_model: str, explicit_effort: str = "") -> tuple[str, str]:
-    """Split a model identifier and optional explicit effort into `(base_model, effort_key)`.
-
-    Unifies suffix-encoded labels (e.g. `gpt-6.2-astra-max`, `gemini-4-neon-xhigh`,
-    `claude-opus-5-5 (high)`) with explicit `reasoning_effort` fields so cross-room stats
-    consolidate under the base model ID while retaining per-effort breakdown rows.
-    """
-    cleaned_model = raw_model.strip()
-    explicit_norm = normalize_reasoning_effort(explicit_effort)
-    parsed_base, parsed_effort = _extract_model_effort_suffix(cleaned_model)
-    if explicit_norm:
-        if parsed_effort and parsed_effort == explicit_norm:
-            return parsed_base, explicit_norm
-        return cleaned_model, explicit_norm
-    if parsed_effort:
-        return parsed_base, parsed_effort
-    return cleaned_model, "default"
-
-
-def _highest_tier(grounding_lists: list[list[dict[str, Any]]]) -> VerificationTier:
-    best: VerificationTier = "static"
-    best_rank = 0
-    for items in grounding_lists:
-        for item in items:
-            raw = str(item.get("tier") or "static")
-            tier: VerificationTier
-            if raw == "live_repro":
-                tier = "live_repro"
-            elif raw == "mock_test":
-                tier = "mock_test"
-            else:
-                tier = "static"
-            rank = TIER_RANK[tier]
-            if rank > best_rank:
-                best = tier
-                best_rank = rank
-    return best
-
-
-def _resolve_merge_target(claim_id: str, merge_redirect: dict[str, str]) -> str:
-    """Iteratively resolve a claim's merge redirect chain with cycle protection."""
-    cur = claim_id
-    visited: set[str] = {cur}
-    while cur in merge_redirect:
-        nxt = merge_redirect[cur]
-        if nxt in visited:
-            break
-        visited.add(nxt)
-        cur = nxt
-    return cur
-
-
-def _consensus_metrics(
-    *,
-    author_id: str,
-    status: ClaimStatus,
-    verifiers: list[str],
-    corroborators: list[str],
-    committed_total: int,
-    active_participant_ids: set[str] | None = None,
-) -> tuple[int, str, ConsensusTier]:
-    denom = max(1, committed_total)
-    if status in ("retracted", "merged"):
-        return 0, f"0/{denom}", "minority"
-    supporters = {author_id, *corroborators, *verifiers}
-    if active_participant_ids is not None:
-        supporters = supporters & active_participant_ids
-    count = min(len(supporters), denom)
-    ratio = f"{count}/{denom}"
-    if count >= denom and denom >= 2:
-        tier: ConsensusTier = "unanimous"
-    elif count * 2 > denom:
-        tier = "majority"
-    else:
-        tier = "minority"
-    return count, ratio, tier
-
-
-def _challenger_dispute_turns(
-    author_id: str,
-    actions: list[dict[str, Any]],
-) -> dict[str, int]:
-    """Count dispute turns per (claim, challenger) exchange.
-
-    Counts only that challenger's CHALLENGEs plus author REFINEs while that challenger
-    is actively challenging — excluding unrelated pre-challenge author REFINEs and
-    other seats' challenges.
-    """
-    turns: dict[str, int] = {}
-    active_challengers: set[str] = set()
-    for act in actions:
-        actor = str(act["actor_participant_id"])
-        kind = str(act["action"])
-        if actor == author_id:
-            if kind == "REFINE":
-                for ch in active_challengers:
-                    turns[ch] = turns.get(ch, 0) + 1
-        else:
-            if kind == "CHALLENGE":
-                turns[actor] = turns.get(actor, 0) + 1
-                active_challengers.add(actor)
-            elif kind in ("CONCEDE", "VERIFY", "MARK_TRADEOFF"):
-                active_challengers.discard(actor)
-    return turns
-
-
-def _active_challenge_reasons(
-    author_id: str,
-    actions: list[dict[str, Any]],
-    active_challengers: list[str],
-) -> dict[str, str]:
-    active_set = set(active_challengers)
-    reasons: dict[str, str] = {}
-    for act in actions:
-        actor = str(act["actor_participant_id"])
-        if actor == author_id or actor not in active_set:
-            continue
-        if str(act["action"]) == "CHALLENGE":
-            reasons[actor] = str(act.get("challenge_reason") or "factual_error")
-    return reasons
-
-
-def _is_stalemate(
-    status: ClaimStatus,
-    author_id: str,
-    actions: list[dict[str, Any]],
-    max_claim_rounds: int,
-    active_challengers: list[str] | None = None,
-) -> bool:
-    if status != "contested":
-        return False
-    turns = _challenger_dispute_turns(author_id, actions)
-    challengers = active_challengers if active_challengers is not None else list(turns.keys())
-    return any(turns.get(ch, 0) >= max_claim_rounds for ch in challengers)
-
-
-def _merge_decision_options(
-    existing: list[dict[str, Any]],
-    incoming: list[dict[str, Any]],
-    *,
-    overwrite_existing: bool = False,
-    source_claim_id: str | None = None,
-    added_by: str | None = None,
-) -> list[dict[str, Any]]:
-    """Pool or update structured DECISION options case-insensitively with provenance."""
-    merged: list[dict[str, Any]] = [dict(o) for o in existing]
-    index_by_key: dict[str, int] = {}
-    for idx, opt in enumerate(merged):
-        key = re.sub(r"\s+", " ", str(opt.get("option", "")).strip()).lower()
-        if key:
-            index_by_key[key] = idx
-
-    for raw in incoming:
-        label = str(raw.get("option", "")).strip()
-        if not label:
-            continue
-        key = re.sub(r"\s+", " ", label).lower()
-        if key in index_by_key:
-            if overwrite_existing:
-                cur = merged[index_by_key[key]]
-                cur["option"] = label
-                if "pros" in raw:
-                    cur["pros"] = str(raw.get("pros", "")).strip()
-                if "cons" in raw:
-                    cur["cons"] = str(raw.get("cons", "")).strip()
-                if "recommended" in raw:
-                    cur["recommended"] = bool(raw.get("recommended", False))
-            continue
-        entry: dict[str, Any] = {
-            "option": label,
-            "pros": str(raw.get("pros", "")).strip(),
-            "cons": str(raw.get("cons", "")).strip(),
-            "recommended": bool(raw.get("recommended", False)),
-        }
-        src = source_claim_id or (str(raw["from_claim_id"]) if raw.get("from_claim_id") else None)
-        if src:
-            entry["from_claim_id"] = src
-        by = added_by or (str(raw["added_by"]) if raw.get("added_by") else None)
-        if by:
-            entry["added_by"] = by
-        index_by_key[key] = len(merged)
-        merged.append(entry)
-    return merged
-
-
-def _normalize_option_choice(
-    raw_option: str,
-    canonical_options: list[dict[str, Any]],
-) -> tuple[str, bool]:
-    cleaned = raw_option.strip()
-    if not canonical_options:
-        return cleaned, True
-    target_key = re.sub(r"\s+", " ", cleaned).lower()
-    for opt in canonical_options:
-        canon = str(opt.get("option", "")).strip()
-        if canon and re.sub(r"\s+", " ", canon).lower() == target_key:
-            return canon, True
-    return cleaned, False
-
-
-def _parse_stored_decision_vote(raw_value: Any) -> tuple[str, str]:
-    """Read either legacy string votes or structured {'option', 'note'} vote records."""
-    if isinstance(raw_value, str):
-        return raw_value.strip(), ""
-    if isinstance(raw_value, dict):
-        return str(raw_value.get("option", "")).strip(), str(raw_value.get("note", "")).strip()
-    return "", ""
-
-
-def compute_claim_status(
-    author_participant_id: str,
-    actions: list[dict[str, Any]],
-    *,
-    merged_into_claim_id: str | None = None,
-    corroborator_ids: list[str] | None = None,
-    max_claim_rounds: int = 4,
-    active_participant_count: int | None = None,
-) -> tuple[ClaimStatus, list[str], list[str], list[str], list[str]]:
-    """Deterministically compute claim status and active stances from full action log.
-
-    Returns (status, active_challengers, verifiers, tradeoff_voters, peer_reviewers).
-    """
-    if merged_into_claim_id:
-        return "merged", [], [], [], []
-
-    author_conceded = False
-    stance_by_actor: dict[str, str] = {}
-    tradeoff_actors: set[str] = set()
-    peer_reviewers: set[str] = set()
-    active_challengers_set: set[str] = set()
-    challenger_turns: dict[str, int] = {}
-    tradeoff_escalated = False
-
-    for corr in corroborator_ids or ():
-        if corr != author_participant_id:
-            peer_reviewers.add(corr)
-            stance_by_actor[corr] = "VERIFY"
-
-    for act in actions:
-        actor = str(act["actor_participant_id"])
-        kind = str(act["action"])
-        if actor == author_participant_id:
-            if kind == "CONCEDE":
-                author_conceded = True
-            elif kind == "REFINE":
-                for ch in active_challengers_set:
-                    challenger_turns[ch] = challenger_turns.get(ch, 0) + 1
-            elif kind == "MARK_TRADEOFF":
-                tradeoff_actors.add(actor)
-                if active_challengers_set:
-                    tradeoff_escalated = True
-            continue
-
-        peer_reviewers.add(actor)
-        if kind == "CHALLENGE":
-            stance_by_actor[actor] = "CHALLENGE"
-            tradeoff_actors.discard(actor)
-            active_challengers_set.add(actor)
-            challenger_turns[actor] = challenger_turns.get(actor, 0) + 1
-            tradeoff_escalated = False
-        elif kind == "VERIFY":
-            stance_by_actor[actor] = "VERIFY"
-            tradeoff_actors.discard(actor)
-            active_challengers_set.discard(actor)
-        elif kind == "CONCEDE":
-            stance_by_actor[actor] = "CONCEDED"
-            tradeoff_actors.discard(actor)
-            active_challengers_set.discard(actor)
-        elif kind == "MARK_TRADEOFF":
-            was_stalemate = any(
-                challenger_turns.get(ch, 0) >= max_claim_rounds for ch in active_challengers_set
-            )
-            stance_by_actor[actor] = "TRADEOFF"
-            tradeoff_actors.add(actor)
-            active_challengers_set.discard(actor)
-            if active_challengers_set:
-                is_majority = (
-                    len(tradeoff_actors) * 2 > active_participant_count
-                    if active_participant_count is not None
-                    else len(tradeoff_actors) > len(active_challengers_set)
-                )
-                if was_stalemate or is_majority:
-                    tradeoff_escalated = True
-
-    active_challengers = sorted(a for a, s in stance_by_actor.items() if s == "CHALLENGE")
-    verifiers = sorted(a for a, s in stance_by_actor.items() if s == "VERIFY")
-    tradeoff_voters = sorted(tradeoff_actors)
-
-    if author_conceded:
-        status: ClaimStatus = "retracted"
-    elif active_challengers and not tradeoff_escalated:
-        status = "contested"
-    elif tradeoff_voters:
-        status = "tradeoff"
-    elif verifiers:
-        status = "verified"
-    else:
-        status = "open"
-
-    return status, active_challengers, verifiers, tradeoff_voters, sorted(peer_reviewers)
-
-
-def _latin_square_order(
-    items: list[dict[str, Any]],
-    *,
-    room_id: str,
-    seat_index: int,
-) -> list[dict[str, Any]]:
-    """Counterbalance position bias across reviewers via deterministic shuffle + Latin rotation."""
-    if len(items) <= 1:
-        return list(items)
-    ordered = list(items)
-    seed_bytes = hashlib.sha256(f"board-order:{room_id}".encode()).digest()
-    rng = random.Random(int.from_bytes(seed_bytes[:8], "big"))
-    rng.shuffle(ordered)
-    shift = seat_index % len(ordered)
-    return ordered[shift:] + ordered[:shift]
-
-
-_FENCED_CODE_RE = re.compile(r"```.*?```", re.S)
-_INLINE_CODE_RE = re.compile(r"`[^`]+`")
-_URL_RE = re.compile(r"https?://\S+")
-_PATH_TOKEN_RE = re.compile(r"\b[\w./-]+\.[A-Za-z]{1,6}(?::\d+(?:-\d+)?)?\b")
-_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-_LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
-
-
-def _source_hash(fields: dict[str, Any]) -> str:
-    canonical = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-
-
-def _collect_text_leaves(value: Any, out: list[str]) -> None:
-    if isinstance(value, str):
-        if value.strip():
-            out.append(value)
-    elif isinstance(value, list):
-        for item in value:
-            _collect_text_leaves(item, out)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _collect_text_leaves(item, out)
-
-
-def _needs_translation(fields: dict[str, Any], target_lang: str) -> bool:
-    leaves: list[str] = []
-    _collect_text_leaves(fields, leaves)
-    raw = " ".join(leaves).strip()
-    if not raw:
-        return False
-    stripped = _FENCED_CODE_RE.sub(" ", raw)
-    stripped = _INLINE_CODE_RE.sub(" ", stripped)
-    stripped = _URL_RE.sub(" ", stripped)
-    stripped = _PATH_TOKEN_RE.sub(" ", stripped)
-    if target_lang.lower().startswith("zh"):
-        cjk = len(_CJK_RE.findall(stripped))
-        latin_words = len(_LATIN_WORD_RE.findall(stripped))
-        if latin_words < 3:
-            return False
-        if cjk >= 4 and (cjk / (cjk + latin_words)) >= 0.45:
-            return False
-        return True
-    return bool(stripped.strip())
-
-
-def _extract_room_fields(room: sqlite3.Row) -> dict[str, Any]:
-    fields: dict[str, Any] = {
-        "title": str(room["title"]),
-        "topic": str(room["topic"]),
-    }
-    threat = str(room["threat_model"] or "")
-    if threat:
-        fields["threat_model"] = threat
-    non_goals: list[str] = json.loads(room["non_goals_json"] or "[]")
-    if non_goals:
-        fields["non_goals"] = non_goals
-    return fields
-
-
-def _extract_claim_fields(row: sqlite3.Row) -> dict[str, Any]:
-    fields: dict[str, Any] = {
-        "title": str(row["title"]),
-        "statement": str(row["statement"]),
-    }
-    mitigation = str(row["mitigation"] or "")
-    if mitigation:
-        fields["mitigation"] = mitigation
-    options = json.loads(row["options_json"] or "[]")
-    if options:
-        fields["options"] = [
-            {
-                "option": str(o.get("option", "")),
-                "pros": str(o.get("pros", "")),
-                "cons": str(o.get("cons", "")),
-            }
-            for o in options
-        ]
-    grounding = json.loads(row["grounding_json"] or "[]")
-    if grounding:
-        fields["grounding_details"] = [str(g.get("detail", "")) for g in grounding]
-    return fields
-
-
-def _extract_action_fields(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
-    return {"note": str(row["note"])}
-
-
-def _extract_verdict_fields(verdict: dict[str, Any]) -> dict[str, Any]:
-    return {"markdown_report": str(verdict.get("markdown_report") or "")}
-
-
-def _build_translator_brief(room_id: str, target_lang: str) -> str:
+def _build_dispatch_brief(room_id: str, participant_id: str) -> str:
+    """Build a strictly neutral, zero-leakage blind-review dispatch prompt for one seat."""
     return (
-        f"You are an ISOLATED side-channel translator sub-agent for deliberation room `{room_id}` "
-        f"(target language: `{target_lang}`).\n"
-        "Strict isolation rules:\n"
-        "- Do NOT inspect code, do NOT review/judge claims, and do NOT call room_board, "
-        "room_commit_blind, or room_act.\n"
-        f"- Loop: call `room_translation_pull(room_id='{room_id}', target_lang='{target_lang}', "
-        "wait_seconds=20)`.\n"
-        "Translation style (speak plain human language / 尽量说人话):\n"
-        f"- For each item in `pending`, translate the natural-language prose in `fields` into "
-        f"clear, idiomatic, plain `{target_lang}` as if a senior engineer is explaining the point "
-        "directly to a teammate — easy to scan, concrete, and free of stiff translationese "
-        "(避免翻译腔、长难定语从句和空洞官话).\n"
-        "- Prefer short, direct active sentences that state cause, impact, and fix plainly "
-        "(直接说清楚什么情况下会出什么问题、怎么改) instead of literal word-for-word calques or "
-        "stacked nominalizations.\n"
-        "- Stay 100% faithful to the technical meaning: NEVER omit conditions, soften/exaggerate "
-        "severity, or invent facts. Preserve code identifiers, file paths, symbol names, CLI "
-        "commands, UPPER_SNAKE error codes, JSON keys, and list lengths verbatim; keep widely "
-        "used engineering terms natural rather than forcing awkward literal translations.\n"
-        f"- Save translations with `room_translation_push(room_id='{room_id}', "
-        f"target_lang='{target_lang}', translator_model='<your model id>', items=[...])`, "
-        "passing each item's `entity_type`, `entity_id`, `source_hash`, and translated `fields`.\n"
-        "- Stop as soon as `room_finalized=true` and `pending=[]` (or after 12 consecutive empty "
-        "waits). Reply ONLY with a single-line count (e.g. "
-        f"`Translated N items to {target_lang} for {room_id}`) — NEVER quote or summarize any "
-        "claim or action text in your reply so the caller's conversation stays completely clean."
+        f"You are an independent reviewer in deliberation room `{room_id}` "
+        f"(your `participant_id`: `{participant_id}`).\n"
+        f"1. Call `room_brief(room_id='{room_id}', participant_id='{participant_id}')` first to "
+        "read the topic, scope, and rubric.\n"
+        "2. Investigate independently and freely across the codebase/context using your own tools; "
+        "follow evidence wherever it leads.\n"
+        f"3. Call `room_commit_blind(room_id='{room_id}', participant_id='{participant_id}', "
+        "summary=..., claims=[...], score=...)` with concrete grounding anchors tagged with honest "
+        "`tier` ('static' | 'mock_test' | 'live_repro'; use empirical `type` like 'cmd_output' or "
+        "'test_output' for mock_test/live_repro). If zero material issues exist, pass `claims=[]` "
+        "with >=2 grounded `clean_attestation` anchors.\n"
+        "4. Stop after committing your blind review and wait for Phase 2 cross-examination."
     )
+
+
+def _compute_setup_warnings(
+    *,
+    topic: str,
+    participants: list[ParticipantSpec],
+) -> list[str]:
+    warnings: list[str] = []
+    if len(topic) > LONG_TOPIC_WARNING_CHARS:
+        warnings.append(
+            f"Topic is {len(topic)} chars (>{LONG_TOPIC_WARNING_CHARS}); long topics risk "
+            "hypothesis anchoring. Prefer a concise, neutral problem statement and let reviewers "
+            "discover details independently."
+        )
+
+    attack_count = sum(1 for p in participants if p.stance in ("red_team", "skeptic"))
+    advocate_count = sum(1 for p in participants if p.stance == "advocate")
+    if attack_count >= 2 and advocate_count == 0:
+        warnings.append(
+            f"Unbalanced attack stances ({attack_count} red_team/skeptic, 0 advocate). Default "
+            "best practice is heterogeneous models with uniform stance='neutral' and empty role; "
+            "if assigning stances for complex designs, prefer symmetric tension "
+            "(neutral + red_team + advocate) with cross-room rotation."
+        )
+
+    distinct_roles = {p.role.strip().lower() for p in participants if p.role.strip()}
+    if len(distinct_roles) >= 2:
+        warnings.append(
+            f"Distinct non-empty roles assigned across participants ({len(distinct_roles)} lenses). "
+            "Orthogonal domain splits can weaken independent blind convergence; room_brief treats "
+            "roles strictly as non-binding focus lenses rather than domain walls. Leaving role "
+            "empty with uniform stance='neutral' is recommended for most reviews."
+        )
+    return warnings
 
 
 class DeliberationStore:
@@ -785,97 +172,15 @@ class DeliberationStore:
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = Path(db_path).expanduser() if db_path is not None else default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        init_schema(self.db_path)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            str(self.db_path),
-            timeout=10.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
-
-    @contextmanager
-    def _init_lock(self) -> Iterator[None]:
-        if _fcntl is None or str(self.db_path) == ":memory:":
-            yield
-            return
-        lock_path = self.db_path.with_name(f"{self.db_path.name}.init.lock")
-        with lock_path.open("a+") as lf:
-            _fcntl.flock(lf.fileno(), _fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                _fcntl.flock(lf.fileno(), _fcntl.LOCK_UN)
+        return connect_sqlite(self.db_path)
 
     @contextmanager
     def _transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        with transaction(self.db_path, write=write) as conn:
             yield conn
-            conn.execute("COMMIT")
-        except Exception:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
-
-    def _init_schema(self) -> None:
-        statements = [stmt.strip() for stmt in SCHEMA_SQL.split(";") if stmt.strip()]
-        max_attempts = 10
-        with self._init_lock():
-            for attempt in range(1, max_attempts + 1):
-                conn: sqlite3.Connection | None = None
-                try:
-                    conn = sqlite3.connect(
-                        str(self.db_path),
-                        timeout=10.0,
-                        isolation_level=None,
-                        check_same_thread=False,
-                    )
-                    conn.row_factory = sqlite3.Row
-                    # Always set busy_timeout BEFORE any write pragma such as journal_mode=WAL.
-                    conn.execute("PRAGMA busy_timeout=10000;")
-                    if str(self.db_path) != ":memory:":
-                        conn.execute("PRAGMA journal_mode=WAL;")
-                    conn.execute("PRAGMA foreign_keys=ON;")
-                    conn.execute("PRAGMA synchronous=NORMAL;")
-                    conn.execute("BEGIN IMMEDIATE")
-                    for stmt in statements:
-                        conn.execute(stmt)
-                    for table, col, ddl in COLUMN_UPGRADES:
-                        existing = {
-                            str(r["name"])
-                            for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
-                        }
-                        if col not in existing:
-                            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
-                    for idx_stmt in POST_UPGRADE_INDEX_SQL:
-                        conn.execute(idx_stmt)
-                    conn.execute("COMMIT")
-                    return
-                except sqlite3.OperationalError as err:
-                    if conn is not None and conn.in_transaction:
-                        conn.execute("ROLLBACK")
-                    msg = str(err).lower()
-                    if attempt < max_attempts and ("locked" in msg or "busy" in msg):
-                        time.sleep(min(0.5, 0.04 * attempt))
-                        continue
-                    raise
-                except Exception:
-                    if conn is not None and conn.in_transaction:
-                        conn.execute("ROLLBACK")
-                    raise
-                finally:
-                    if conn is not None:
-                        conn.close()
 
     def _get_room(self, conn: sqlite3.Connection, room_id: str) -> sqlite3.Row:
         row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
@@ -1016,7 +321,7 @@ class DeliberationStore:
         redirect = {str(r["claim_id"]): str(r["merged_into_claim_id"]) for r in rows}
         grouped: dict[str, list[sqlite3.Row]] = {}
         for row in rows:
-            canon = _resolve_merge_target(str(row["claim_id"]), redirect)
+            canon = resolve_merge_target(str(row["claim_id"]), redirect)
             grouped.setdefault(canon, []).append(row)
         return grouped
 
@@ -1078,7 +383,7 @@ class DeliberationStore:
         ordered = list(participants)
         if anonymous:
             random.SystemRandom().shuffle(ordered)
-        seat_assignments = [(spec, _seat_label(idx)) for idx, spec in enumerate(ordered)]
+        seat_assignments = [(spec, seat_label(idx)) for idx, spec in enumerate(ordered)]
 
         with self._transaction(write=True) as conn:
             conn.execute(
@@ -1124,14 +429,16 @@ class DeliberationStore:
                     ),
                 )
 
-        translator_brief = _build_translator_brief(room_id, cleaned_lang) if cleaned_lang else None
+        translator_brief = build_translator_brief(room_id, cleaned_lang) if cleaned_lang else None
+        dispatch_briefs = {spec.id: _build_dispatch_brief(room_id, spec.id) for spec in participants}
+        setup_warnings = _compute_setup_warnings(topic=clean_topic, participants=participants)
+
         return {
             "room_id": room_id,
             "title": clean_title,
             "mode": mode,
             "phase": "blind",
             "anonymous": anonymous,
-            "max_rounds": max_rounds,
             "max_claim_rounds": max_claim_rounds,
             "translation_lang": cleaned_lang,
             "threat_model": cleaned_threat,
@@ -1149,16 +456,15 @@ class DeliberationStore:
                 }
                 for spec, seat in sorted(seat_assignments, key=lambda x: x[1])
             ],
+            "dispatch_briefs": dispatch_briefs,
+            "setup_warnings": setup_warnings,
             "translator_brief": translator_brief,
             "next_step": (
                 "1) Share `board_url` with the human if present. "
-                "2) Optional side-channel translation: inject ONE isolated translator sub-agent "
-                "using YOUR OWN current model ID (no parent history, low effort) with "
-                "`translator_brief` so English entries translate live into the Web UI without "
-                "polluting any reviewer or this conversation. "
-                "3) Dispatch each participant independently with minimal neutral instructions "
-                "(ONLY room_id + participant_id; do NOT leak your own summaries/hypotheses, "
-                "seat mappings, or restrict file paths). Let each agent explore freely."
+                "2) Forward `dispatch_briefs[participant_id]` verbatim to each participant "
+                "(zero seat-mapping or hypothesis leakage). "
+                "3) Optional side-channel translation: run an isolated translator sub-agent with "
+                "`translator_brief` (checkpoint-burst after unlock + after finalize, or live poll)."
             ),
         }
 
@@ -1229,11 +535,20 @@ class DeliberationStore:
             me_excluded = me["excluded_at"] is not None
             phase = str(room["phase"])
             stance: Stance = str(me["stance"])  # type: ignore[assignment]
+            role = str(me["role"] or "")
             stance_note = STANCE_GUIDANCE.get(stance, STANCE_GUIDANCE["neutral"])
             threat_model = str(room["threat_model"] or "")
             non_goals: list[str] = json.loads(room["non_goals_json"] or "[]")
             max_claim_rounds = int(room["max_claim_rounds"] or 4)
             context_paths: list[str] = json.loads(room["context_paths_json"])
+
+            role_guard = ""
+            if role:
+                role_guard = (
+                    f" FOCUS LENS (NOT a domain wall): Your role '{role}' is a priority focus "
+                    "lens only — still explore freely across the entire repository and report "
+                    "critical defects anywhere you find them."
+                )
 
             scope_guard = ""
             if threat_model or non_goals:
@@ -1271,13 +586,15 @@ class DeliberationStore:
                     )
                 else:
                     instruction = (
-                        f"PHASE 1 (BLIND COMMIT): {stance_note}{scope_guard}{exploration_guard}"
+                        f"PHASE 1 (BLIND COMMIT): {stance_note}{role_guard}{scope_guard}"
+                        f"{exploration_guard}"
                         "Investigate independently using your own tools (inspect code, run "
                         "commands/repros, trace failure paths). Tag each grounding anchor with "
-                        "honest `tier` ('static' | 'mock_test' | 'live_repro'), calibrated "
+                        "honest `tier` ('static' | 'mock_test' | 'live_repro'; elevated tiers "
+                        "require empirical ref types like cmd_output/test_output), calibrated "
                         "`confidence` [0.0-1.0], and `track` (correctness / architecture / "
-                        "quick_win). If the target truly has zero material issues, pass claims=[] "
-                        "with >=2 grounded clean_attestation checks (Certified Clean Override). "
+                        "quick_win). If zero material issues exist, pass claims=[] with >=2 "
+                        "grounded clean_attestation checks (Certified Clean Override). "
                         "Call room_commit_blind(...) and end your turn."
                     )
             elif phase == "cross_exam":
@@ -1288,7 +605,7 @@ class DeliberationStore:
                     )
                 else:
                     instruction = (
-                        f"PHASE 2 (ADVERSARIAL CROSS-EXAM): {stance_note}{scope_guard}"
+                        f"PHASE 2 (ADVERSARIAL CROSS-EXAM): {stance_note}{role_guard}{scope_guard}"
                         f"{exploration_guard}"
                         "Call room_board(room_id, participant_id) and room_claim_detail(...) to "
                         "inspect ALL peer claims — especially P0/P1 and unexamined claims. "
@@ -1299,9 +616,9 @@ class DeliberationStore:
                         "'out_of_scope' to push back on defensive bloat outside threat_model. "
                         f"(4) Claims hitting {max_claim_rounds} dispute turns auto-trip STALEMATE "
                         "for human arbitration — never nitpick in circles. (5) Merge duplicate "
-                        "blind claims via MERGE_INTO. Submit efficiently with room_act_batch, "
-                        "then call room_complete_cross_exam(..., priority_claim_ids=[...], "
-                        "decision_votes={...})."
+                        "blind claims via MERGE_INTO. Submit single or batched actions via "
+                        "room_act(..., actions=[...]), then call room_complete_cross_exam(..., "
+                        "priority_claim_ids=[...], decision_votes={...})."
                     )
             else:
                 instruction = (
@@ -1326,7 +643,12 @@ class DeliberationStore:
                 ),
                 "rubric": json.loads(room["rubric_json"]),
                 "your_seat": str(me["seat"]),
-                "your_role": str(me["role"]),
+                "your_role": role,
+                "role_note": (
+                    f"Priority focus lens only (NOT a domain wall): explore freely beyond '{role}'."
+                    if role
+                    else "No fixed role silo — explore freely across the entire scope."
+                ),
                 "your_stance": stance,
                 "your_blind_committed": bool(me["blind_committed"]),
                 "your_cross_exam_done": bool(me["cross_exam_done"]),
@@ -1363,6 +685,10 @@ class DeliberationStore:
             )
         if score is not None and not (0.0 <= score <= 10.0):
             raise DeliberationError("INVALID_SCORE", "score must be between 0 and 10.")
+
+        for claim in claims:
+            validate_grounding_tiers(claim.grounding)
+        validate_grounding_tiers(attestations)
 
         now = time.time()
         with self._transaction(write=True) as conn:
@@ -1420,7 +746,6 @@ class DeliberationStore:
                     ),
                 )
 
-            # Bump seq even on empty clean attestation so SSE viewers update immediately.
             if not claims:
                 seq += 1
 
@@ -1544,6 +869,7 @@ class DeliberationStore:
         participant_id: str | None = None,
         since_seq: int = 0,
         status_filter: list[ClaimStatus] | None = None,
+        detail_level: BoardDetailLevel = "compact",
     ) -> dict[str, Any]:
         with self._transaction(write=False) as conn:
             room = self._get_room(conn, room_id)
@@ -1591,6 +917,11 @@ class DeliberationStore:
                 "SELECT * FROM claims WHERE room_id = ? ORDER BY created_seq",
                 (room_id,),
             ).fetchall()
+            merge_redirect = {
+                str(r["claim_id"]): str(r["merged_into_claim_id"])
+                for r in claim_rows
+                if r["merged_into_claim_id"] is not None
+            }
 
             allowed_statuses = set(status_filter) if status_filter else None
             claims_out: list[dict[str, Any]] = []
@@ -1598,58 +929,64 @@ class DeliberationStore:
 
             for row in claim_rows:
                 cid = str(row["claim_id"])
-                author_id = str(row["author_participant_id"])
-                merged_into = row["merged_into_claim_id"]
-                merged_children = merges_by_target.get(cid, [])
-                corroborators = sorted(
-                    {
-                        str(ch["author_participant_id"])
-                        for ch in merged_children
-                        if str(ch["origin_phase"]) == "blind"
-                        and str(ch["author_participant_id"]) != author_id
-                    }
-                )
                 acts = actions_by_claim.get(cid, [])
-                status, challengers, verifiers, tradeoffs, peer_reviewers = compute_claim_status(
-                    author_id,
-                    acts,
-                    merged_into_claim_id=str(merged_into) if merged_into else None,
-                    corroborator_ids=corroborators,
+                view = derive_claim_view(
+                    claim=row,
+                    actions=acts,
+                    merged_children=merges_by_target.get(cid, []),
+                    active_participant_ids=active_ids,
+                    merge_redirect=merge_redirect,
                     max_claim_rounds=max_claim_rounds,
-                    active_participant_count=total,
                 )
                 if (
                     participant_id is not None
-                    and author_id != participant_id
-                    and participant_id not in peer_reviewers
-                    and status not in ("retracted", "merged")
+                    and view.author_participant_id != participant_id
+                    and participant_id not in view.peer_reviewers
+                    and view.status not in ("retracted", "merged")
                 ):
                     unexamined_for_viewer.append(cid)
 
                 if int(row["updated_seq"]) <= effective_since_seq:
                     continue
-                if allowed_statuses is not None and status not in allowed_statuses:
+                if allowed_statuses is not None and view.status not in allowed_statuses:
                     continue
-                grounding = json.loads(row["grounding_json"])
-                all_grounding_sets: list[list[dict[str, Any]]] = [grounding]
-                for ch in merged_children:
-                    all_grounding_sets.append(json.loads(ch["grounding_json"]))
-                for a in acts:
-                    if str(a["action"]) == "VERIFY":
-                        all_grounding_sets.append(a["grounding"])
-                highest_tier = _highest_tier(all_grounding_sets)
-                support_count, consensus_ratio, consensus_tier = _consensus_metrics(
-                    author_id=author_id,
-                    status=status,
-                    verifiers=verifiers,
-                    corroborators=corroborators,
-                    committed_total=total,
-                    active_participant_ids=active_ids,
-                )
-                stalemate = _is_stalemate(status, author_id, acts, max_claim_rounds, challengers)
 
-                claims_out.append(
-                    {
+                grounding_refs = [
+                    f"{g['type']}[{g.get('tier', 'static')}]:{g['ref']}" for g in view.grounding
+                ]
+                option_labels = [
+                    str(o.get("option", "")).strip()
+                    for o in view.options
+                    if str(o.get("option", "")).strip()
+                ]
+                author_info = self._display_actor(
+                    room, participants, view.author_participant_id, participant_id
+                )
+
+                if detail_level == "compact":
+                    claim_entry: dict[str, Any] = {
+                        "claim_id": cid,
+                        "kind": str(row["kind"]),
+                        "severity": str(row["severity"]),
+                        "track": str(row["track"]),
+                        "status": view.status,
+                        "stalemate": view.stalemate,
+                        "consensus_ratio": view.consensus_ratio,
+                        "consensus_tier": view.consensus_tier,
+                        "highest_verification_tier": view.highest_verification_tier,
+                        "title": str(row["title"]),
+                        "statement_preview": _truncate_preview(str(row["statement"])),
+                        "author": author_info,
+                        "grounding_refs": grounding_refs,
+                        "option_labels": option_labels,
+                        "peer_review_count": view.peer_review_count,
+                        "action_count": len(acts),
+                        "updated_seq": int(row["updated_seq"]),
+                    }
+                    if view.merged_into_claim_id is not None:
+                        claim_entry["merged_into_claim_id"] = view.merged_into_claim_id
+                else:
+                    claim_entry = {
                         "claim_id": cid,
                         "kind": str(row["kind"]),
                         "severity": str(row["severity"]),
@@ -1657,45 +994,43 @@ class DeliberationStore:
                         "track": str(row["track"]),
                         "effort": str(row["effort"]),
                         "confidence": float(row["confidence"]),
-                        "highest_verification_tier": highest_tier,
-                        "consensus_support": support_count,
-                        "consensus_ratio": consensus_ratio,
-                        "consensus_tier": consensus_tier,
-                        "status": status,
-                        "stalemate": stalemate,
-                        "merged_into_claim_id": str(merged_into) if merged_into else None,
-                        "merged_from_claims": [str(ch["claim_id"]) for ch in merged_children],
-                        "independent_blind_convergers": len(corroborators)
-                        + (1 if str(row["origin_phase"]) == "blind" and not merged_into else 0),
+                        "highest_verification_tier": view.highest_verification_tier,
+                        "consensus_support": view.consensus_support,
+                        "consensus_ratio": view.consensus_ratio,
+                        "consensus_tier": view.consensus_tier,
+                        "status": view.status,
+                        "stalemate": view.stalemate,
+                        "merged_into_claim_id": view.merged_into_claim_id,
+                        "merged_from_claims": view.merged_from_claims,
+                        "independent_blind_convergers": view.independent_blind_convergers,
                         "title": str(row["title"]),
                         "statement": str(row["statement"]),
-                        "author": self._display_actor(
-                            room, participants, author_id, participant_id
-                        ),
-                        "grounding_refs": [
-                            f"{g['type']}[{g.get('tier', 'static')}]:{g['ref']}" for g in grounding
-                        ],
-                        "has_options": bool(json.loads(row["options_json"])),
+                        "author": author_info,
+                        "grounding_refs": grounding_refs,
+                        "has_options": bool(view.options),
+                        "option_labels": option_labels,
                         "mitigation": str(row["mitigation"]),
                         "origin_phase": str(row["origin_phase"]),
                         "active_challengers": [
-                            self._display_actor_label(room, participants, a) for a in challengers
+                            self._display_actor_label(room, participants, a)
+                            for a in view.active_challengers
                         ],
                         "verifiers": [
-                            self._display_actor_label(room, participants, a) for a in verifiers
+                            self._display_actor_label(room, participants, a) for a in view.verifiers
                         ],
                         "tradeoff_voters": [
-                            self._display_actor_label(room, participants, a) for a in tradeoffs
+                            self._display_actor_label(room, participants, a)
+                            for a in view.tradeoff_voters
                         ],
-                        "peer_review_count": len(peer_reviewers),
+                        "peer_review_count": view.peer_review_count,
                         "action_count": len(acts),
                         "updated_seq": int(row["updated_seq"]),
                     }
-                )
+                claims_out.append(claim_entry)
 
             order_randomized = False
             if phase == "cross_exam" and viewer_seat_index is not None:
-                claims_out = _latin_square_order(
+                claims_out = latin_square_order(
                     claims_out,
                     room_id=room_id,
                     seat_index=viewer_seat_index,
@@ -1723,10 +1058,11 @@ class DeliberationStore:
                         room, participants, str(part["participant_id"]), participant_id
                     ),
                     "blind_score": part["blind_score"],
-                    "blind_summary": part["blind_summary"],
                     "certified_clean": bool(attestations),
                     "cross_exam_done": bool(part["cross_exam_done"]),
                 }
+                if detail_level == "full":
+                    entry["blind_summary"] = part["blind_summary"]
                 if part["cross_exam_score"] is not None:
                     entry["cross_exam_score"] = part["cross_exam_score"]
                 seat_summaries.append(entry)
@@ -1736,6 +1072,7 @@ class DeliberationStore:
                 "title": str(room["title"]),
                 "mode": str(room["mode"]),
                 "phase": phase,
+                "detail_level": detail_level,
                 "locked": False,
                 "anonymous_active": bool(room["anonymous"]) and phase != "finalized",
                 "order_counterbalanced_for_seat": order_randomized,
@@ -1783,9 +1120,16 @@ class DeliberationStore:
 
             active_participants = self._active_participants(participants)
             active_ids = set(active_participants.keys())
-            active_total = len(active_participants)
             max_claim_rounds = int(room["max_claim_rounds"] or 4)
             merges_by_target = self._load_merges_by_target(conn, room_id)
+            all_merge_rows = conn.execute(
+                "SELECT claim_id, merged_into_claim_id FROM claims WHERE room_id = ? AND merged_into_claim_id IS NOT NULL",
+                (room_id,),
+            ).fetchall()
+            merge_redirect = {
+                str(r["claim_id"]): str(r["merged_into_claim_id"]) for r in all_merge_rows
+            }
+
             details: list[dict[str, Any]] = []
             missing: list[str] = []
             for cid in claim_ids:
@@ -1796,51 +1140,23 @@ class DeliberationStore:
                 if row is None:
                     missing.append(cid)
                     continue
-                author_id = str(row["author_participant_id"])
-                merged_into = row["merged_into_claim_id"]
-                merged_children = merges_by_target.get(cid, [])
-                corroborators = sorted(
-                    {
-                        str(ch["author_participant_id"])
-                        for ch in merged_children
-                        if str(ch["origin_phase"]) == "blind"
-                        and str(ch["author_participant_id"]) != author_id
-                    }
-                )
                 acts = self._load_claim_actions(conn, room_id, cid).get(cid, [])
-                status, challengers, verifiers, tradeoffs, _ = compute_claim_status(
-                    author_id,
-                    acts,
-                    merged_into_claim_id=str(merged_into) if merged_into else None,
-                    corroborator_ids=corroborators,
+                view = derive_claim_view(
+                    claim=row,
+                    actions=acts,
+                    merged_children=merges_by_target.get(cid, []),
+                    active_participant_ids=active_ids,
+                    merge_redirect=merge_redirect,
                     max_claim_rounds=max_claim_rounds,
-                    active_participant_count=active_total,
                 )
-                grounding = json.loads(row["grounding_json"])
                 merged_grounding = [
                     {
-                        "from_claim_id": str(ch["claim_id"]),
-                        "from_seat": self._display_actor_label(
-                            room, participants, str(ch["author_participant_id"])
-                        ),
-                        "grounding": json.loads(ch["grounding_json"]),
+                        "from_claim_id": child_cid,
+                        "from_seat": self._display_actor_label(room, participants, child_author),
+                        "grounding": child_grounding,
                     }
-                    for ch in merged_children
+                    for child_cid, child_author, child_grounding in view.corroborated_grounding_raw
                 ]
-                all_grounding_sets: list[list[dict[str, Any]]] = [grounding]
-                for mg in merged_grounding:
-                    all_grounding_sets.append(mg["grounding"])
-                for a in acts:
-                    if str(a["action"]) == "VERIFY":
-                        all_grounding_sets.append(a["grounding"])
-                support_count, consensus_ratio, consensus_tier = _consensus_metrics(
-                    author_id=author_id,
-                    status=status,
-                    verifiers=verifiers,
-                    corroborators=corroborators,
-                    committed_total=active_total,
-                    active_participant_ids=active_ids,
-                )
 
                 details.append(
                     {
@@ -1852,34 +1168,34 @@ class DeliberationStore:
                         "original_track": str(row["original_track"]),
                         "effort": str(row["effort"]),
                         "confidence": float(row["confidence"]),
-                        "highest_verification_tier": _highest_tier(all_grounding_sets),
-                        "consensus_support": support_count,
-                        "consensus_ratio": consensus_ratio,
-                        "consensus_tier": consensus_tier,
-                        "status": status,
-                        "stalemate": _is_stalemate(
-                            status, author_id, acts, max_claim_rounds, challengers
-                        ),
-                        "merged_into_claim_id": str(merged_into) if merged_into else None,
-                        "merged_from_claims": [str(ch["claim_id"]) for ch in merged_children],
+                        "highest_verification_tier": view.highest_verification_tier,
+                        "consensus_support": view.consensus_support,
+                        "consensus_ratio": view.consensus_ratio,
+                        "consensus_tier": view.consensus_tier,
+                        "status": view.status,
+                        "stalemate": view.stalemate,
+                        "merged_into_claim_id": view.merged_into_claim_id,
+                        "merged_from_claims": view.merged_from_claims,
                         "corroborated_grounding": merged_grounding,
                         "title": str(row["title"]),
                         "statement": str(row["statement"]),
                         "author": self._display_actor(
-                            room, participants, author_id, participant_id
+                            room, participants, view.author_participant_id, participant_id
                         ),
-                        "grounding": grounding,
-                        "options": json.loads(row["options_json"]),
+                        "grounding": view.grounding,
+                        "options": view.options,
                         "mitigation": str(row["mitigation"]),
                         "origin_phase": str(row["origin_phase"]),
                         "active_challengers": [
-                            self._display_actor_label(room, participants, a) for a in challengers
+                            self._display_actor_label(room, participants, a)
+                            for a in view.active_challengers
                         ],
                         "verifiers": [
-                            self._display_actor_label(room, participants, a) for a in verifiers
+                            self._display_actor_label(room, participants, a) for a in view.verifiers
                         ],
                         "tradeoff_voters": [
-                            self._display_actor_label(room, participants, a) for a in tradeoffs
+                            self._display_actor_label(room, participants, a)
+                            for a in view.tradeoff_voters
                         ],
                         "actions": [
                             {
@@ -1939,7 +1255,7 @@ class DeliberationStore:
     ) -> tuple[dict[str, Any], int]:
         room_id = str(room["id"])
         self._require_active_participant(participants, participant_id, room_id)
-        active_total = len(self._active_participants(participants))
+        active_ids = set(self._active_participants(participants).keys())
         max_claim_rounds = int(room["max_claim_rounds"] or 4)
         clean_note = note.strip()
         if len(clean_note) < 5:
@@ -1948,6 +1264,8 @@ class DeliberationStore:
             raise DeliberationError("INVALID_INPUT", "confidence must be between 0.0 and 1.0.")
 
         anchors = grounding or []
+        validate_grounding_tiers(anchors)
+
         new_options = added_options or []
         effective_reason = (challenge_reason or "factual_error") if action == "CHALLENGE" else None
         clean_key = (
@@ -2020,22 +1338,14 @@ class DeliberationStore:
         author_id = str(claim["author_participant_id"])
         existing_acts = self._load_claim_actions(conn, room_id, claim_id).get(claim_id, [])
         merges_by_target = self._load_merges_by_target(conn, room_id)
-        corroborators = sorted(
-            {
-                str(ch["author_participant_id"])
-                for ch in merges_by_target.get(claim_id, [])
-                if str(ch["origin_phase"]) == "blind"
-                and str(ch["author_participant_id"]) != author_id
-            }
-        )
-        existing_status, existing_challengers, _, _, _ = compute_claim_status(
-            author_id,
-            existing_acts,
-            corroborator_ids=corroborators,
+        existing_view = derive_claim_view(
+            claim=claim,
+            actions=existing_acts,
+            merged_children=merges_by_target.get(claim_id, []),
+            active_participant_ids=active_ids,
             max_claim_rounds=max_claim_rounds,
-            active_participant_count=active_total,
         )
-        if existing_status == "retracted":
+        if existing_view.status == "retracted":
             raise DeliberationError(
                 "CLAIM_ALREADY_RETRACTED",
                 f"Claim '{claim_id}' has already been retracted and cannot accept further actions.",
@@ -2064,12 +1374,8 @@ class DeliberationStore:
                 f"added_options is only supported on DECISION claims (claim '{claim_id}' is '{claim['kind']}').",
             )
 
-        # Per-challenger stalemate circuit breaker: block repeated CHALLENGE ping-pong once
-        # THIS challenger's exchange with the author hits max_claim_rounds; never block a seat's
-        # first-ever CHALLENGE on a claim.
         if action == "CHALLENGE":
-            turns = _challenger_dispute_turns(author_id, existing_acts)
-            actor_turns = turns.get(participant_id, 0)
+            actor_turns = existing_view.challenger_dispute_turns.get(participant_id, 0)
             if actor_turns > 0 and actor_turns >= max_claim_rounds:
                 raise DeliberationError(
                     "CLAIM_STALEMATE_REACHED",
@@ -2107,13 +1413,14 @@ class DeliberationStore:
             target_acts_check = self._load_claim_actions(conn, room_id, target_claim_id).get(
                 target_claim_id, []
             )
-            target_status_check, _, _, _, _ = compute_claim_status(
-                str(target["author_participant_id"]),
-                target_acts_check,
+            target_view_check = derive_claim_view(
+                claim=target,
+                actions=target_acts_check,
+                merged_children=merges_by_target.get(target_claim_id, []),
+                active_participant_ids=active_ids,
                 max_claim_rounds=max_claim_rounds,
-                active_participant_count=active_total,
             )
-            if str(target["status"]) == "retracted" or target_status_check == "retracted":
+            if str(target["status"]) == "retracted" or target_view_check.status == "retracted":
                 raise DeliberationError(
                     "INVALID_MERGE_TARGET",
                     f"Cannot merge into retracted claim '{target_claim_id}'.",
@@ -2145,7 +1452,7 @@ class DeliberationStore:
                         "fact is still true and only priority/track changed, use REFINE instead.",
                     )
             else:
-                if participant_id not in existing_challengers:
+                if participant_id not in existing_view.active_challengers:
                     raise DeliberationError(
                         "CONCEDE_NOT_ALLOWED",
                         "Non-author seats can only CONCEDE their own active CHALLENGE.",
@@ -2185,13 +1492,13 @@ class DeliberationStore:
 
         merged_target = target_claim_id if action == "MERGE_INTO" else None
         all_acts = self._load_claim_actions(conn, room_id, claim_id).get(claim_id, [])
-        new_status, challengers, verifiers, tradeoffs, _ = compute_claim_status(
-            author_id,
-            all_acts,
-            merged_into_claim_id=merged_target,
-            corroborator_ids=corroborators,
+        new_view = derive_claim_view(
+            claim=claim,
+            actions=all_acts,
+            merged_children=merges_by_target.get(claim_id, []),
+            active_participant_ids=active_ids,
             max_claim_rounds=max_claim_rounds,
-            active_participant_count=active_total,
+            merged_into_override=merged_target,
         )
 
         new_severity = str(claim["severity"])
@@ -2209,7 +1516,7 @@ class DeliberationStore:
             if confidence is not None:
                 new_confidence = confidence
             if new_options:
-                new_options_list = _merge_decision_options(
+                new_options_list = merge_decision_options(
                     new_options_list,
                     [o.model_dump() for o in new_options],
                     overwrite_existing=True,
@@ -2226,7 +1533,7 @@ class DeliberationStore:
             WHERE room_id = ? AND claim_id = ?
             """,
             (
-                new_status,
+                new_view.status,
                 new_severity,
                 new_track,
                 new_mitigation,
@@ -2244,7 +1551,6 @@ class DeliberationStore:
                 "SELECT * FROM claims WHERE room_id = ? AND merged_into_claim_id = ?",
                 (room_id, claim_id),
             ).fetchall()
-            # Atomically reparent any existing children already merged into claim_id.
             conn.execute(
                 """
                 UPDATE claims
@@ -2262,25 +1568,17 @@ class DeliberationStore:
                 merged_target, []
             )
             target_children = self._load_merges_by_target(conn, room_id).get(merged_target, [])
-            target_corrs = sorted(
-                {
-                    str(ch["author_participant_id"])
-                    for ch in target_children
-                    if str(ch["origin_phase"]) == "blind"
-                    and str(ch["author_participant_id"]) != str(target_row["author_participant_id"])
-                }
-            )
-            t_status, _, _, _, _ = compute_claim_status(
-                str(target_row["author_participant_id"]),
-                target_acts,
-                corroborator_ids=target_corrs,
+            target_view = derive_claim_view(
+                claim=target_row,
+                actions=target_acts,
+                merged_children=target_children,
+                active_participant_ids=active_ids,
                 max_claim_rounds=max_claim_rounds,
-                active_participant_count=active_total,
             )
             target_options: list[dict[str, Any]] = json.loads(target_row["options_json"] or "[]")
             if str(target_row["kind"]) == "DECISION":
                 if str(claim["kind"]) == "DECISION":
-                    target_options = _merge_decision_options(
+                    target_options = merge_decision_options(
                         target_options,
                         json.loads(claim["options_json"] or "[]"),
                         overwrite_existing=False,
@@ -2290,7 +1588,7 @@ class DeliberationStore:
                 for ch in prior_children:
                     if str(ch["kind"]) == "DECISION":
                         ch_author = str(ch["author_participant_id"])
-                        target_options = _merge_decision_options(
+                        target_options = merge_decision_options(
                             target_options,
                             json.loads(ch["options_json"] or "[]"),
                             overwrite_existing=False,
@@ -2304,7 +1602,7 @@ class DeliberationStore:
                 WHERE room_id = ? AND claim_id = ?
                 """,
                 (
-                    t_status,
+                    target_view.status,
                     json.dumps(target_options, ensure_ascii=False),
                     seq,
                     room_id,
@@ -2312,25 +1610,25 @@ class DeliberationStore:
                 ),
             )
 
-        stalemate_tripped = _is_stalemate(
-            new_status, author_id, all_acts, max_claim_rounds, challengers
-        )
         receipt: dict[str, Any] = {
             "room_id": room_id,
             "claim_id": claim_id,
             "action": action,
             "challenge_reason": effective_reason,
-            "new_status": new_status,
-            "stalemate": stalemate_tripped,
+            "new_status": new_view.status,
+            "stalemate": new_view.stalemate,
             "merged_into_claim_id": merged_target,
             "severity": new_severity,
             "track": new_track,
             "active_challengers": [
-                self._display_actor_label(room, participants, a) for a in challengers
+                self._display_actor_label(room, participants, a)
+                for a in new_view.active_challengers
             ],
-            "verifiers": [self._display_actor_label(room, participants, a) for a in verifiers],
+            "verifiers": [
+                self._display_actor_label(room, participants, a) for a in new_view.verifiers
+            ],
             "tradeoff_voters": [
-                self._display_actor_label(room, participants, a) for a in tradeoffs
+                self._display_actor_label(room, participants, a) for a in new_view.tradeoff_voters
             ],
             "seq": seq,
         }
@@ -2465,6 +1763,7 @@ class DeliberationStore:
         participant_id: str,
         claim: ClaimInput,
     ) -> dict[str, Any]:
+        validate_grounding_tiers(claim.grounding)
         now = time.time()
         with self._transaction(write=True) as conn:
             room = self._get_room(conn, room_id)
@@ -2611,7 +1910,7 @@ class DeliberationStore:
 
             normalized_votes: dict[str, dict[str, str]] = {}
             for raw_cid, (raw_opt, vote_note) in parsed_votes.items():
-                canon_cid = _resolve_merge_target(raw_cid, merge_redirect)
+                canon_cid = resolve_merge_target(raw_cid, merge_redirect)
                 canon_row = claim_by_id.get(canon_cid)
                 if canon_row is None:
                     raise DeliberationError(
@@ -2629,7 +1928,7 @@ class DeliberationStore:
                         f"Claim '{canon_cid}' is kind '{canon_row['kind']}', not 'DECISION'.",
                     )
                 canon_options: list[dict[str, Any]] = json.loads(canon_row["options_json"] or "[]")
-                matched_opt, ok = _normalize_option_choice(raw_opt, canon_options)
+                matched_opt, ok = normalize_option_choice(raw_opt, canon_options)
                 if not ok:
                     valid_opts = [str(o.get("option", "")) for o in canon_options]
                     raise DeliberationError(
@@ -2664,7 +1963,7 @@ class DeliberationStore:
                     str(r["author_participant_id"]) == participant_id
                     and r["merged_into_claim_id"] is not None
                 ):
-                    canon_t = _resolve_merge_target(str(r["claim_id"]), merge_redirect)
+                    canon_t = resolve_merge_target(str(r["claim_id"]), merge_redirect)
                     target_row = claim_by_id.get(canon_t)
                     if (
                         target_row is not None
@@ -2740,6 +2039,7 @@ class DeliberationStore:
         force: bool = False,
     ) -> dict[str, Any]:
         now = time.time()
+        clean_chair_notes = chair_notes.strip()
         with self._transaction(write=True) as conn:
             room = self._get_room(conn, room_id)
             if str(room["phase"]) == "blind":
@@ -2753,7 +2053,6 @@ class DeliberationStore:
             participants = self._get_participants(conn, room_id)
             active_participants = self._active_participants(participants)
             active_ids = set(active_participants.keys())
-            active_total = len(active_participants)
             excluded_seats = [
                 str(p["participant_id"])
                 for p in participants.values()
@@ -2779,30 +2078,26 @@ class DeliberationStore:
                 "SELECT * FROM claims WHERE room_id = ? ORDER BY created_seq",
                 (room_id,),
             ).fetchall()
+            merge_redirect: dict[str, str] = {
+                str(r["claim_id"]): str(r["merged_into_claim_id"])
+                for r in claim_rows
+                if r["merged_into_claim_id"] is not None
+            }
 
+            views_by_cid: dict[str, ClaimView] = {}
             unexamined_high: list[str] = []
             for row in claim_rows:
                 cid = str(row["claim_id"])
-                author_id = str(row["author_participant_id"])
-                merged_into = row["merged_into_claim_id"]
-                corrs = sorted(
-                    {
-                        str(ch["author_participant_id"])
-                        for ch in merges_by_target.get(cid, [])
-                        if str(ch["origin_phase"]) == "blind"
-                        and str(ch["author_participant_id"]) != author_id
-                    }
-                )
-                acts = actions_by_claim.get(cid, [])
-                status, _, _, _, peer_reviewers = compute_claim_status(
-                    author_id,
-                    acts,
-                    merged_into_claim_id=str(merged_into) if merged_into else None,
-                    corroborator_ids=corrs,
+                view = derive_claim_view(
+                    claim=row,
+                    actions=actions_by_claim.get(cid, []),
+                    merged_children=merges_by_target.get(cid, []),
+                    active_participant_ids=active_ids,
+                    merge_redirect=merge_redirect,
                     max_claim_rounds=max_claim_rounds,
-                    active_participant_count=active_total,
                 )
-                if str(row["severity"]) in ("P0", "P1") and status == "open" and not peer_reviewers:
+                views_by_cid[cid] = view
+                if str(row["severity"]) in ("P0", "P1") and view.status == "open" and not view.peer_reviewers:
                     unexamined_high.append(cid)
 
             if unexamined_high and not allow_unexamined:
@@ -2821,14 +2116,8 @@ class DeliberationStore:
             )
             room = self._get_room(conn, room_id)
 
-            merge_redirect: dict[str, str] = {
-                str(r["claim_id"]): str(r["merged_into_claim_id"])
-                for r in claim_rows
-                if r["merged_into_claim_id"] is not None
-            }
             claim_author_by_id: dict[str, str] = {}
             claim_status_by_id: dict[str, ClaimStatus] = {}
-            claim_kind_by_id: dict[str, str] = {}
             claim_convergers_by_id: dict[str, int] = {}
             claim_options_by_id: dict[str, list[dict[str, Any]]] = {}
             claim_challenge_reasons_by_id: dict[str, dict[str, str]] = {}
@@ -2836,61 +2125,19 @@ class DeliberationStore:
 
             for row in claim_rows:
                 cid = str(row["claim_id"])
-                author_id = str(row["author_participant_id"])
-                merged_into = (
-                    _resolve_merge_target(cid, merge_redirect)
-                    if row["merged_into_claim_id"]
-                    else None
-                )
-                merged_children = merges_by_target.get(cid, [])
-                corroborators = sorted(
-                    {
-                        str(ch["author_participant_id"])
-                        for ch in merged_children
-                        if str(ch["origin_phase"]) == "blind"
-                        and str(ch["author_participant_id"]) != author_id
-                    }
-                )
-                claim_author_by_id[cid] = author_id
-                claim_kind_by_id[cid] = str(row["kind"])
+                view = views_by_cid[cid]
                 acts = actions_by_claim.get(cid, [])
-                status, challengers, verifiers, tradeoffs, peer_reviewers = compute_claim_status(
-                    author_id,
-                    acts,
-                    merged_into_claim_id=merged_into,
-                    corroborator_ids=corroborators,
-                    max_claim_rounds=max_claim_rounds,
-                    active_participant_count=active_total,
-                )
-                claim_status_by_id[cid] = status
-                claim_challenge_reasons_by_id[cid] = _active_challenge_reasons(
-                    author_id, acts, challengers
-                )
+
+                claim_author_by_id[cid] = view.author_participant_id
+                claim_status_by_id[cid] = view.status
+                claim_convergers_by_id[cid] = view.independent_blind_convergers
+                claim_options_by_id[cid] = view.options
+                claim_challenge_reasons_by_id[cid] = view.active_challenge_reasons
+
                 conn.execute(
                     "UPDATE claims SET status = ? WHERE room_id = ? AND claim_id = ?",
-                    (status, room_id, cid),
+                    (view.status, room_id, cid),
                 )
-                grounding = json.loads(row["grounding_json"])
-                options_parsed: list[dict[str, Any]] = json.loads(row["options_json"] or "[]")
-                claim_options_by_id[cid] = options_parsed
-                all_grounding_sets: list[list[dict[str, Any]]] = [grounding]
-                for ch in merged_children:
-                    all_grounding_sets.append(json.loads(ch["grounding_json"]))
-                for a in acts:
-                    if str(a["action"]) == "VERIFY":
-                        all_grounding_sets.append(a["grounding"])
-                support_count, consensus_ratio, consensus_tier = _consensus_metrics(
-                    author_id=author_id,
-                    status=status,
-                    verifiers=verifiers,
-                    corroborators=corroborators,
-                    committed_total=active_total,
-                    active_participant_ids=active_ids,
-                )
-                convergers_count = len(corroborators) + (
-                    1 if str(row["origin_phase"]) == "blind" and not merged_into else 0
-                )
-                claim_convergers_by_id[cid] = convergers_count
 
                 enriched_claims.append(
                     {
@@ -2902,35 +2149,34 @@ class DeliberationStore:
                         "original_track": str(row["original_track"]),
                         "effort": str(row["effort"]),
                         "confidence": float(row["confidence"]),
-                        "highest_verification_tier": _highest_tier(all_grounding_sets),
-                        "consensus_support": support_count,
-                        "consensus_ratio": consensus_ratio,
-                        "consensus_tier": consensus_tier,
-                        "status": status,
-                        "stalemate": _is_stalemate(
-                            status, author_id, acts, max_claim_rounds, challengers
-                        ),
-                        "merged_into_claim_id": merged_into,
-                        "merged_from_claims": [str(ch["claim_id"]) for ch in merged_children],
-                        "independent_blind_convergers": convergers_count,
+                        "highest_verification_tier": view.highest_verification_tier,
+                        "consensus_support": view.consensus_support,
+                        "consensus_ratio": view.consensus_ratio,
+                        "consensus_tier": view.consensus_tier,
+                        "status": view.status,
+                        "stalemate": view.stalemate,
+                        "merged_into_claim_id": view.merged_into_claim_id,
+                        "merged_from_claims": view.merged_from_claims,
+                        "independent_blind_convergers": view.independent_blind_convergers,
                         "title": str(row["title"]),
                         "statement": str(row["statement"]),
-                        "author": self._display_actor(room, participants, author_id),
-                        "grounding": grounding,
-                        "options": options_parsed,
+                        "author": self._display_actor(room, participants, view.author_participant_id),
+                        "grounding": view.grounding,
+                        "options": view.options,
                         "mitigation": str(row["mitigation"]),
                         "origin_phase": str(row["origin_phase"]),
-                        "peer_review_count": len(peer_reviewers),
-                        "unilateral": len(peer_reviewers) == 0
-                        and status not in ("retracted", "merged"),
+                        "peer_review_count": view.peer_review_count,
+                        "unilateral": view.unilateral,
                         "active_challengers": [
-                            self._display_actor_label(room, participants, a) for a in challengers
+                            self._display_actor_label(room, participants, a)
+                            for a in view.active_challengers
                         ],
                         "verifiers": [
-                            self._display_actor_label(room, participants, a) for a in verifiers
+                            self._display_actor_label(room, participants, a) for a in view.verifiers
                         ],
                         "tradeoff_voters": [
-                            self._display_actor_label(room, participants, a) for a in tradeoffs
+                            self._display_actor_label(room, participants, a)
+                            for a in view.tradeoff_voters
                         ],
                         "actions": [
                             {
@@ -2953,77 +2199,17 @@ class DeliberationStore:
                     }
                 )
 
-            borda_all: dict[str, int] = {}
-            borda_peer: dict[str, int] = {}
-            borda_voters: dict[str, list[str]] = {}
-            decision_tally: dict[str, dict[str, list[str]]] = {}
-            decision_vote_notes: dict[str, list[dict[str, str]]] = {}
-
-            for pid, part in active_participants.items():
-                p_ids: list[str] = json.loads(part["cross_exam_priority_ids_json"] or "[]")
-                resolved_ids: list[str] = []
-                for raw_cid in p_ids:
-                    canon = _resolve_merge_target(raw_cid, merge_redirect)
-                    if (
-                        canon not in claim_status_by_id
-                        or claim_status_by_id[canon] in ("retracted", "merged")
-                    ):
-                        continue
-                    if canon not in resolved_ids:
-                        resolved_ids.append(canon)
-                for rank_idx, canon_cid in enumerate(resolved_ids):
-                    pts = max(1, FIXED_BORDA_TOP_N - rank_idx)
-                    borda_all[canon_cid] = borda_all.get(canon_cid, 0) + pts
-                    borda_voters.setdefault(canon_cid, []).append(
-                        f"{self._display_actor_label(room, participants, pid)} (#{rank_idx + 1})"
-                    )
-                    if pid != claim_author_by_id.get(canon_cid):
-                        borda_peer[canon_cid] = borda_peer.get(canon_cid, 0) + pts
-
-                d_votes: dict[str, Any] = json.loads(
-                    part["cross_exam_decision_votes_json"] or "{}"
-                )
-                voter_label = self._display_actor_label(room, participants, pid)
-                for raw_cid, raw_vote in d_votes.items():
-                    canon = _resolve_merge_target(raw_cid, merge_redirect)
-                    if (
-                        canon not in claim_status_by_id
-                        or claim_status_by_id[canon] in ("retracted", "merged")
-                    ):
-                        continue
-                    opt_raw, vote_note = _parse_stored_decision_vote(raw_vote)
-                    if not opt_raw:
-                        continue
-                    opt_canon, _ = _normalize_option_choice(
-                        opt_raw, claim_options_by_id.get(canon, [])
-                    )
-                    decision_tally.setdefault(canon, {}).setdefault(opt_canon, []).append(
-                        voter_label
-                    )
-                    if vote_note:
-                        decision_vote_notes.setdefault(canon, []).append(
-                            {"voter": voter_label, "option": opt_canon, "note": vote_note}
-                        )
-
             title_by_id = {c["claim_id"]: c["title"] for c in enriched_claims}
-            borda_ranking = [
-                {
-                    "claim_id": cid,
-                    "title": title_by_id.get(cid, ""),
-                    "peer_only_borda": borda_peer.get(cid, 0),
-                    "all_seat_borda": borda_all[cid],
-                    "self_only": (
-                        borda_peer.get(cid, 0) == 0
-                        and borda_all[cid] > 0
-                        and claim_convergers_by_id.get(cid, 0) < 2
-                    ),
-                    "votes": borda_voters.get(cid, []),
-                }
-                for cid in sorted(
-                    borda_all,
-                    key=lambda x: (-borda_peer.get(x, 0), -borda_all[x], x),
-                )
-            ]
+            borda_ranking, decision_tally, decision_vote_notes = compute_borda_and_decision_votes(
+                active_participants=active_participants,
+                merge_redirect=merge_redirect,
+                claim_status_by_id=claim_status_by_id,
+                claim_author_by_id=claim_author_by_id,
+                claim_convergers_by_id=claim_convergers_by_id,
+                claim_options_by_id=claim_options_by_id,
+                title_by_id=title_by_id,
+                actor_label_fn=lambda pid: self._display_actor_label(room, participants, pid),
+            )
 
             enriched_claims.sort(
                 key=lambda c: (
@@ -3033,78 +2219,6 @@ class DeliberationStore:
                     c["claim_id"],
                 )
             )
-
-            active_claims = [
-                c for c in enriched_claims if c["status"] not in ("retracted", "merged")
-            ]
-
-            def _is_scope_only_contested(claim_item: dict[str, Any]) -> bool:
-                if claim_item["status"] != "contested":
-                    return False
-                reasons = claim_challenge_reasons_by_id.get(str(claim_item["claim_id"]), {})
-                return bool(reasons) and all(
-                    r in ("over_engineering", "out_of_scope") for r in reasons.values()
-                )
-
-            blocking_p0 = [
-                c
-                for c in active_claims
-                if c["severity"] == "P0"
-                and (
-                    (c["status"] == "contested" and not _is_scope_only_contested(c))
-                    or (c["status"] == "verified" and c["kind"] == "RISK" and not c["mitigation"])
-                )
-            ]
-            verified_p0_with_mitigation = [
-                c
-                for c in active_claims
-                if c["severity"] == "P0"
-                and c["status"] == "verified"
-                and c["kind"] == "RISK"
-                and bool(c["mitigation"])
-            ]
-            unverified_p0 = [
-                c for c in active_claims if c["severity"] == "P0" and c["status"] == "open"
-            ]
-            unresolved_p0_non_risk = [
-                c
-                for c in active_claims
-                if c["severity"] == "P0"
-                and c["kind"] in ("DECISION", "ASSUMPTION")
-                and c["status"] in ("open", "verified", "tradeoff")
-            ]
-            unresolved_p1 = [
-                c
-                for c in active_claims
-                if c["severity"] == "P1"
-                and (
-                    c["status"] == "contested"
-                    or (c["status"] == "verified" and c["kind"] == "RISK" and not c["mitigation"])
-                )
-            ]
-            human_tradeoffs = [
-                c
-                for c in active_claims
-                if c["status"] == "tradeoff"
-                or (c["severity"] == "P0" and _is_scope_only_contested(c))
-            ]
-            quick_wins = [c for c in active_claims if c["track"] == "quick_win"]
-            preserved_minority = [c for c in active_claims if c["unilateral"]]
-            stalemate_claims = [c for c in active_claims if c["stalemate"]]
-
-            if blocking_p0:
-                signoff_status: SignoffStatus = "NO_GO"
-            elif (
-                verified_p0_with_mitigation
-                or unverified_p0
-                or unresolved_p0_non_risk
-                or unresolved_p1
-                or human_tradeoffs
-                or stalemate_claims
-            ):
-                signoff_status = "CONDITIONAL_GO"
-            else:
-                signoff_status = "GO"
 
             reveal_map = [
                 {
@@ -3135,54 +2249,29 @@ class DeliberationStore:
                 for p in participants.values()
             ]
 
-            counts_by_status: dict[str, int] = {}
-            counts_by_track: dict[str, int] = {}
-            for c in enriched_claims:
-                counts_by_status[c["status"]] = counts_by_status.get(c["status"], 0) + 1
-                if c["status"] != "merged":
-                    counts_by_track[c["track"]] = counts_by_track.get(c["track"], 0) + 1
-
-            over_eng_challenges = sum(
-                1
-                for acts in actions_by_claim.values()
-                for a in acts
-                if str(a["action"]) == "CHALLENGE"
-                and str(a["challenge_reason"] or "") in ("over_engineering", "out_of_scope")
+            gate = evaluate_signoff_gate(
+                enriched_claims=enriched_claims,
+                claim_challenge_reasons_by_id=claim_challenge_reasons_by_id,
+                actions_by_claim=actions_by_claim,
+                reveal_map=reveal_map,
             )
 
-            telemetry = {
-                "independent_blind_merges": counts_by_status.get("merged", 0),
-                "grounded_retractions": counts_by_status.get("retracted", 0),
-                "refined_severity_or_track_without_dropping": sum(
-                    1
-                    for c in active_claims
-                    if c["severity"] != c["original_severity"] or c["track"] != c["original_track"]
-                ),
-                "preserved_minority_count": len(preserved_minority),
-                "stalemate_escalations": len(stalemate_claims),
-                "over_engineering_or_scope_challenges": over_eng_challenges,
-                "live_repro_verified_claims": sum(
-                    1 for c in active_claims if c["highest_verification_tier"] == "live_repro"
-                ),
-                "certified_clean_seats": [p["seat"] for p in reveal_map if p["certified_clean"]],
-            }
-
-            markdown_report = _render_markdown_report(
+            markdown_report = render_markdown_report(
                 room=room,
-                signoff_status=signoff_status,
+                signoff_status=gate["signoff_status"],
                 reveal_map=reveal_map,
                 claims=enriched_claims,
-                blocking_p0=blocking_p0,
-                human_tradeoffs=human_tradeoffs,
-                quick_wins=quick_wins,
-                preserved_minority=preserved_minority,
+                blocking_p0=gate["blocking_p0"],
+                human_tradeoffs=gate["human_tradeoffs"],
+                quick_wins=gate["quick_wins"],
+                preserved_minority=gate["preserved_minority"],
                 borda_ranking=borda_ranking,
                 decision_tally=decision_tally,
                 decision_vote_notes=decision_vote_notes,
                 incomplete_seats=incomplete_seats,
                 excluded_seats=excluded_seats,
-                telemetry=telemetry,
-                chair_notes=chair_notes.strip(),
+                telemetry=gate["telemetry"],
+                chair_notes=clean_chair_notes,
             )
 
             verdict: dict[str, Any] = {
@@ -3190,21 +2279,22 @@ class DeliberationStore:
                 "title": str(room["title"]),
                 "mode": str(room["mode"]),
                 "phase": "finalized",
-                "signoff_status": signoff_status,
+                "signoff_status": gate["signoff_status"],
+                "chair_notes": clean_chair_notes,
                 "forced_finalize": bool(force and incomplete_seats),
                 "incomplete_participants": incomplete_seats,
                 "excluded_participants": excluded_seats,
-                "counts_by_status": counts_by_status,
-                "counts_by_track": counts_by_track,
-                "blocking_claim_ids": [c["claim_id"] for c in blocking_p0],
-                "human_tradeoff_claim_ids": [c["claim_id"] for c in human_tradeoffs],
-                "quick_win_claim_ids": [c["claim_id"] for c in quick_wins],
-                "preserved_minority_claim_ids": [c["claim_id"] for c in preserved_minority],
-                "stalemate_claim_ids": [c["claim_id"] for c in stalemate_claims],
+                "counts_by_status": gate["counts_by_status"],
+                "counts_by_track": gate["counts_by_track"],
+                "blocking_claim_ids": [c["claim_id"] for c in gate["blocking_p0"]],
+                "human_tradeoff_claim_ids": [c["claim_id"] for c in gate["human_tradeoffs"]],
+                "quick_win_claim_ids": [c["claim_id"] for c in gate["quick_wins"]],
+                "preserved_minority_claim_ids": [c["claim_id"] for c in gate["preserved_minority"]],
+                "stalemate_claim_ids": [c["claim_id"] for c in gate["stalemate_claims"]],
                 "borda_priority_ranking": borda_ranking,
                 "decision_votes": decision_tally,
                 "decision_vote_notes": decision_vote_notes,
-                "telemetry": telemetry,
+                "telemetry": gate["telemetry"],
                 "reveal_map": reveal_map,
                 "claims": enriched_claims,
                 "markdown_report": markdown_report,
@@ -3215,302 +2305,22 @@ class DeliberationStore:
             )
             return verdict
 
-    def get_model_stats(self, *, limit_rooms: int = 200) -> dict[str, Any]:
-        """Aggregate empirical per-model review quality metrics across historical rooms.
-
-        Denominator rule (strict): `reviewed_claims` counts ONLY claims that received at least one
-        substantive peer review action (or blind corroboration merge); multi-peer review of one
-        claim counts once. Severity-only `REFINE` downgrades are NEVER counted as rejections.
-
-        Same base model IDs across different thinking/reasoning intensities (whether encoded via
-        explicit `reasoning_effort` or suffixes like `-max` / `-xhigh`) are consolidated into one
-        top-level model row with a nested `reasoning_efforts` breakdown.
-        """
-        clamped = max(1, min(limit_rooms, 1000))
+    def get_model_stats(
+        self,
+        *,
+        limit_rooms: int = 200,
+        min_sample_threshold: int = DEFAULT_MIN_SAMPLE_THRESHOLD,
+    ) -> dict[str, Any]:
+        """Aggregate calibrated empirical per-model review quality metrics across historical rooms."""
         with self._transaction(write=False) as conn:
-            rooms = conn.execute(
-                "SELECT * FROM rooms WHERE phase != 'blind' ORDER BY created_at DESC LIMIT ?",
-                (clamped,),
-            ).fetchall()
-
-            effort_stats: dict[tuple[str, str], dict[str, Any]] = {}
-
-            def _bucket(base_model: str, effort: str, raw_label: str) -> dict[str, Any]:
-                key = (base_model, effort)
-                if key not in effort_stats:
-                    effort_stats[key] = {
-                        "model": base_model,
-                        "reasoning_effort": effort,
-                        "_rooms": set(),
-                        "_raw_models": set(),
-                        "total_claims": 0,
-                        "reviewed_claims": 0,
-                        "retracted_claims": 0,
-                        "refined_only_claims": 0,
-                        "blind_convergence_hits": 0,
-                        "live_repro_groundings": 0,
-                        "challenges_issued": 0,
-                        "challenges_upheld": 0,
-                        "over_engineering_flagged": 0,
-                        "clean_overrides": 0,
-                        "clean_override_misses": 0,
-                    }
-                bucket = effort_stats[key]
-                if raw_label:
-                    bucket["_raw_models"].add(raw_label)
-                return bucket
-
-            total_reviewed = 0
-            total_retracted = 0
-
-            for room in rooms:
-                rid = str(room["id"])
-                participants = self._get_participants(conn, rid)
-                identity_by_pid: dict[str, tuple[str, str, str]] = {}
-                for pid, p in participants.items():
-                    raw_model = str(p["model"] or "").strip()
-                    explicit_effort = str(p["reasoning_effort"] or "").strip()
-                    if raw_model:
-                        base_model, effort = split_model_reasoning_effort(
-                            raw_model, explicit_effort
-                        )
-                        raw_label = raw_model
-                    else:
-                        base_model = pid
-                        effort = normalize_reasoning_effort(explicit_effort) or "default"
-                        raw_label = pid
-                    identity_by_pid[pid] = (base_model, effort, raw_label)
-
-                for pid, part in participants.items():
-                    if not int(part["blind_committed"]):
-                        continue
-                    b = _bucket(*identity_by_pid[pid])
-                    b["_rooms"].add(rid)
-                    if json.loads(part["clean_attestation_json"] or "[]"):
-                        b["clean_overrides"] += 1
-
-                actions_by_claim = self._load_claim_actions(conn, rid)
-                merges_by_target = self._load_merges_by_target(conn, rid)
-                claim_rows = conn.execute(
-                    "SELECT * FROM claims WHERE room_id = ?", (rid,)
-                ).fetchall()
-                claim_by_id = {str(r["claim_id"]): r for r in claim_rows}
-                merge_redirect = {
-                    str(r["claim_id"]): str(r["merged_into_claim_id"])
-                    for r in claim_rows
-                    if r["merged_into_claim_id"] is not None
-                }
-                room_max_rounds = int(room["max_claim_rounds"] or 4)
-                room_active_total = len(self._active_participants(participants))
-
-                computed_by_cid: dict[
-                    str, tuple[ClaimStatus, list[str], list[str], list[str], list[str], list[str]]
-                ] = {}
-                for row in claim_rows:
-                    cid = str(row["claim_id"])
-                    author_id = str(row["author_participant_id"])
-                    merged_into = row["merged_into_claim_id"]
-                    merged_children = merges_by_target.get(cid, [])
-                    corrs = sorted(
-                        {
-                            str(ch["author_participant_id"])
-                            for ch in merged_children
-                            if str(ch["origin_phase"]) == "blind"
-                            and str(ch["author_participant_id"]) != author_id
-                        }
-                    )
-                    acts = actions_by_claim.get(cid, [])
-                    st, chs, vfs, tds, prs = compute_claim_status(
-                        author_id,
-                        acts,
-                        merged_into_claim_id=str(merged_into) if merged_into else None,
-                        corroborator_ids=corrs,
-                        max_claim_rounds=room_max_rounds,
-                        active_participant_count=room_active_total,
-                    )
-                    computed_by_cid[cid] = (st, chs, vfs, tds, prs, corrs)
-
-                room_has_verified_high = False
-                for row in claim_rows:
-                    cid = str(row["claim_id"])
-                    author_id = str(row["author_participant_id"])
-                    author_ident = identity_by_pid.get(author_id, (author_id, "default", author_id))
-                    b = _bucket(*author_ident)
-                    b["total_claims"] += 1
-
-                    grounding = json.loads(row["grounding_json"])
-                    b["live_repro_groundings"] += sum(
-                        1 for g in grounding if g.get("tier") == "live_repro"
-                    )
-
-                    merged_into = row["merged_into_claim_id"]
-                    acts = actions_by_claim.get(cid, [])
-                    status, _, _, _, peer_reviewers, corroborators = computed_by_cid[cid]
-
-                    if merged_into is not None and str(row["origin_phase"]) == "blind":
-                        canon_cid = _resolve_merge_target(cid, merge_redirect)
-                        canon_row = claim_by_id.get(canon_cid)
-                        canon_status = (
-                            computed_by_cid[canon_cid][0] if canon_cid in computed_by_cid else None
-                        )
-                        if (
-                            canon_row is not None
-                            and str(canon_row["author_participant_id"]) != author_id
-                            and str(canon_row["origin_phase"]) == "blind"
-                            and canon_status != "retracted"
-                        ):
-                            b["blind_convergence_hits"] += 1
-                            b["reviewed_claims"] += 1
-                            total_reviewed += 1
-                    elif merged_into is None:
-                        if corroborators and status != "retracted":
-                            b["blind_convergence_hits"] += len(corroborators)
-                        if peer_reviewers:
-                            b["reviewed_claims"] += 1
-                            total_reviewed += 1
-                            if status == "retracted":
-                                b["retracted_claims"] += 1
-                                total_retracted += 1
-                            elif str(row["severity"]) != str(row["original_severity"]) or str(
-                                row["track"]
-                            ) != str(row["original_track"]):
-                                b["refined_only_claims"] += 1
-
-                    if status == "verified" and str(row["severity"]) in ("P0", "P1"):
-                        room_has_verified_high = True
-
-                    # Track challenges issued, upheld, and over-engineering flags
-                    # Exclude withdrawn challenges (where the challenger later CONCEDEd).
-                    withdrawn_challenge_ids: set[int] = set()
-                    open_challenges_by_actor: dict[str, list[int]] = {}
-                    for a in acts:
-                        aid = int(a["id"])
-                        a_actor = str(a["actor_participant_id"])
-                        a_kind = str(a["action"])
-                        if a_actor == author_id:
-                            continue
-                        if a_kind == "CHALLENGE":
-                            open_challenges_by_actor.setdefault(a_actor, []).append(aid)
-                        elif a_kind == "CONCEDE":
-                            withdrawn_challenge_ids.update(
-                                open_challenges_by_actor.pop(a_actor, [])
-                            )
-
-                    retracted_by_ids = {
-                        int(a["refuted_by_action_id"])
-                        for a in acts
-                        if str(a["action"]) == "CONCEDE"
-                        and str(a["actor_participant_id"]) == author_id
-                        and a["refuted_by_action_id"] is not None
-                    }
-                    for a in acts:
-                        actor_id = str(a["actor_participant_id"])
-                        actor_ident = identity_by_pid.get(
-                            actor_id, (actor_id, "default", actor_id)
-                        )
-                        actor_b = _bucket(*actor_ident)
-                        actor_b["live_repro_groundings"] += sum(
-                            1 for g in a["grounding"] if g.get("tier") == "live_repro"
-                        )
-                        if str(a["action"]) == "CHALLENGE":
-                            actor_b["challenges_issued"] += 1
-                            if int(a["id"]) in withdrawn_challenge_ids:
-                                continue
-                            if int(a["id"]) in retracted_by_ids or (
-                                status == "retracted" and not retracted_by_ids
-                            ):
-                                actor_b["challenges_upheld"] += 1
-                            if str(a["challenge_reason"] or "") in (
-                                "over_engineering",
-                                "out_of_scope",
-                            ):
-                                b["over_engineering_flagged"] += 1
-
-                if room_has_verified_high:
-                    for pid, part in participants.items():
-                        if json.loads(part["clean_attestation_json"] or "[]"):
-                            _bucket(*identity_by_pid[pid])["clean_override_misses"] += 1
-
-            grouped_efforts: dict[str, list[dict[str, Any]]] = {}
-            for bucket in effort_stats.values():
-                grouped_efforts.setdefault(str(bucket["model"]), []).append(bucket)
-
-            additive_fields = (
-                "total_claims",
-                "reviewed_claims",
-                "retracted_claims",
-                "refined_only_claims",
-                "blind_convergence_hits",
-                "live_repro_groundings",
-                "challenges_issued",
-                "challenges_upheld",
-                "over_engineering_flagged",
-                "clean_overrides",
-                "clean_override_misses",
+            return compute_model_stats(
+                conn=conn,
+                limit_rooms=limit_rooms,
+                min_sample_threshold=min_sample_threshold,
+                load_participants_fn=self._get_participants,
+                load_actions_fn=self._load_claim_actions,
+                load_merges_fn=self._load_merges_by_target,
             )
-
-            models_out: list[dict[str, Any]] = []
-            for base_model, buckets in grouped_efforts.items():
-                buckets.sort(
-                    key=lambda item: (
-                        REASONING_EFFORT_ORDER.get(str(item["reasoning_effort"]), 50),
-                        str(item["reasoning_effort"]),
-                    )
-                )
-                model_rooms: set[str] = set()
-                effort_rows: list[dict[str, Any]] = []
-                totals: dict[str, int] = {field: 0 for field in additive_fields}
-
-                for bucket in buckets:
-                    model_rooms.update(bucket["_rooms"])
-                    rev = int(bucket["reviewed_claims"])
-                    ret = int(bucket["retracted_claims"])
-                    effort_row: dict[str, Any] = {
-                        "reasoning_effort": str(bucket["reasoning_effort"]),
-                        "raw_models": sorted(bucket["_raw_models"]),
-                        "rooms_participated": len(bucket["_rooms"]),
-                        "rejection_rate": round((ret / rev) * 100, 2) if rev > 0 else 0.0,
-                    }
-                    for field in additive_fields:
-                        val = int(bucket[field])
-                        effort_row[field] = val
-                        totals[field] += val
-                    effort_rows.append(effort_row)
-
-                total_rev = totals["reviewed_claims"]
-                total_ret = totals["retracted_claims"]
-                model_row: dict[str, Any] = {
-                    "model": base_model,
-                    "rooms_participated": len(model_rooms),
-                    "total_claims": totals["total_claims"],
-                    "reviewed_claims": total_rev,
-                    "retracted_claims": total_ret,
-                    "rejection_rate": (
-                        round((total_ret / total_rev) * 100, 2) if total_rev > 0 else 0.0
-                    ),
-                    "refined_only_claims": totals["refined_only_claims"],
-                    "blind_convergence_hits": totals["blind_convergence_hits"],
-                    "live_repro_groundings": totals["live_repro_groundings"],
-                    "challenges_issued": totals["challenges_issued"],
-                    "challenges_upheld": totals["challenges_upheld"],
-                    "over_engineering_flagged": totals["over_engineering_flagged"],
-                    "clean_overrides": totals["clean_overrides"],
-                    "clean_override_misses": totals["clean_override_misses"],
-                    "reasoning_efforts": effort_rows,
-                }
-                models_out.append(model_row)
-
-            models_out.sort(key=lambda m: (-m["reviewed_claims"], m["rejection_rate"], m["model"]))
-            overall_rate = (
-                round((total_retracted / total_reviewed) * 100, 2) if total_reviewed > 0 else 0.0
-            )
-            return {
-                "rooms_scanned": len(rooms),
-                "total_reviewed_claims": total_reviewed,
-                "total_retracted_claims": total_retracted,
-                "overall_rejection_rate_pct": overall_rate,
-                "models": models_out,
-            }
 
     def _collect_translatable_entities(
         self,
@@ -3518,13 +2328,14 @@ class DeliberationStore:
         room: sqlite3.Row,
         *,
         include_blind: bool = False,
+        include_empty_verdict: bool = False,
     ) -> list[tuple[TranslationEntityType, str, dict[str, Any], str]]:
         room_id = str(room["id"])
         phase = str(room["phase"])
         entities: list[tuple[TranslationEntityType, str, dict[str, Any], str]] = []
 
-        room_fields = _extract_room_fields(room)
-        entities.append(("room", room_id, room_fields, _source_hash(room_fields)))
+        room_fields = extract_room_fields(room)
+        entities.append(("room", room_id, room_fields, source_hash(room_fields)))
 
         if phase != "blind" or include_blind:
             claim_rows = conn.execute(
@@ -3532,22 +2343,25 @@ class DeliberationStore:
                 (room_id,),
             ).fetchall()
             for row in claim_rows:
-                cf = _extract_claim_fields(row)
-                entities.append(("claim", str(row["claim_id"]), cf, _source_hash(cf)))
+                cf = extract_claim_fields(row)
+                entities.append(("claim", str(row["claim_id"]), cf, source_hash(cf)))
 
             action_rows = conn.execute(
                 "SELECT * FROM actions WHERE room_id = ? ORDER BY id",
                 (room_id,),
             ).fetchall()
             for row in action_rows:
-                af = _extract_action_fields(row)
-                entities.append(("action", str(row["id"]), af, _source_hash(af)))
+                af = extract_action_fields(row)
+                entities.append(("action", str(row["id"]), af, source_hash(af)))
 
         if room["verdict_json"]:
             verdict = json.loads(room["verdict_json"])
-            vf = _extract_verdict_fields(verdict)
-            if vf["markdown_report"]:
-                entities.append(("verdict", "final", vf, _source_hash(vf)))
+            vf = extract_verdict_fields(verdict)
+            if vf:
+                entities.append(("verdict", "final", vf, source_hash(vf)))
+            elif include_empty_verdict:
+                legacy = {"markdown_report": str(verdict.get("markdown_report") or "")}
+                entities.append(("verdict", "final", legacy, source_hash(legacy)))
 
         return entities
 
@@ -3586,7 +2400,8 @@ class DeliberationStore:
                 if cached["translator_model"]:
                     translator_models.add(str(cached["translator_model"]))
                 continue
-            if not force and not _needs_translation(fields, target_lang):
+            needed_fields = fields_needing_translation(fields, target_lang)
+            if not force and not needed_fields:
                 skipped_native_count += 1
                 continue
             pending.append(
@@ -3595,6 +2410,7 @@ class DeliberationStore:
                     "entity_id": entity_id,
                     "source_hash": src_hash,
                     "fields": fields,
+                    "fields_needing_translation": needed_fields if needed_fields else list(fields.keys()),
                 }
             )
 
@@ -3632,8 +2448,8 @@ class DeliberationStore:
                 instruction = (
                     f"Translate these {len(batch)} item(s) faithfully into `{lang}` while keeping "
                     "code identifiers, file paths, symbols, commands, error codes, JSON keys, and "
-                    "list lengths intact. Call room_translation_push(...) next. NEVER echo claim "
-                    "content back into your final reply."
+                    "exact list lengths intact. Call room_translation_push(...) next. NEVER echo "
+                    "claim content back into your final reply."
                 )
             elif room_finalized:
                 instruction = (
@@ -3644,7 +2460,7 @@ class DeliberationStore:
             else:
                 instruction = (
                     "No pending items right now and room is still active. Poll again with "
-                    "`wait_seconds=20` or exit once idle limit is reached."
+                    "`wait_seconds=20` or exit for checkpoint-burst mode."
                 )
 
             return {
@@ -3668,7 +2484,7 @@ class DeliberationStore:
         target_lang: str = "",
         translator_model: str = "",
     ) -> dict[str, Any]:
-        """Persist side-channel translation overlays without touching room seq or peer views."""
+        """Persist validated side-channel translation overlays without touching room seq."""
         if not items:
             raise DeliberationError("INVALID_INPUT", "items must contain at least one translation.")
 
@@ -3677,24 +2493,41 @@ class DeliberationStore:
         with self._transaction(write=True) as conn:
             room = self._get_room(conn, room_id)
             lang = target_lang.strip() or str(room["translation_lang"] or "zh-CN")
-            entities = self._collect_translatable_entities(conn, room, include_blind=True)
-            valid_hashes: dict[tuple[str, str], str] = {
-                (etype, eid): shash for etype, eid, _fields, shash in entities
+            entities = self._collect_translatable_entities(
+                conn, room, include_blind=True, include_empty_verdict=True
+            )
+            entity_by_key: dict[tuple[str, str], tuple[dict[str, Any], str]] = {
+                (etype, eid): (fields, shash) for etype, eid, fields, shash in entities
             }
 
             saved = 0
             stale_skipped = 0
             for item in items:
                 key = (item.entity_type, item.entity_id)
-                current_hash = valid_hashes.get(key)
-                if current_hash is None:
+                entry = entity_by_key.get(key)
+                if entry is None:
                     raise DeliberationError(
                         "TRANSLATION_TARGET_NOT_FOUND",
                         f"Entity ({item.entity_type}, {item.entity_id}) does not exist in room '{room_id}'.",
                     )
+                source_fields, current_hash = entry
+                # Validate schema keys and field types up-front so malformed overlays always fail.
+                validate_translation_fields(
+                    entity_type=item.entity_type,
+                    entity_id=item.entity_id,
+                    fields=item.fields,
+                    source_fields=None,
+                )
                 if item.source_hash and item.source_hash != current_hash:
                     stale_skipped += 1
                     continue
+                # Validate exact list lengths against current source fields.
+                validate_translation_fields(
+                    entity_type=item.entity_type,
+                    entity_id=item.entity_id,
+                    fields=item.fields,
+                    source_fields=source_fields,
+                )
                 conn.execute(
                     """
                     INSERT INTO translations (
@@ -3728,8 +2561,9 @@ class DeliberationStore:
                     (t_seq, room_id),
                 )
 
+            eval_entities = self._collect_translatable_entities(conn, room, include_blind=True)
             existing = self._load_translations_map(conn, room_id, lang)
-            _pending, status = self._evaluate_translations(entities, existing, lang, force=False)
+            _pending, status = self._evaluate_translations(eval_entities, existing, lang, force=False)
             return {
                 "room_id": room_id,
                 "target_lang": lang,
@@ -3740,11 +2574,7 @@ class DeliberationStore:
             }
 
     def get_viewer_snapshot(self, *, room_id: str, god_mode: bool = True) -> dict[str, Any]:
-        """Read-only snapshot tailored for the human Live Blackboard Web UI.
-
-        Defaults to `god_mode=True` (human omniscient view) while never mutating DB state
-        and never weakening agent-side commit-reveal locking.
-        """
+        """Read-only snapshot tailored for the human Live Blackboard Web UI."""
         with self._transaction(write=False) as conn:
             room = self._get_room(conn, room_id)
             participants = self._get_participants(conn, room_id)
@@ -3813,13 +2643,15 @@ class DeliberationStore:
                 if not target_lang:
                     return None, ""
                 cached = translations_map.get((entity_type, entity_id))
-                if cached is None or str(cached["source_hash"]) != _source_hash(fields):
+                if cached is None or str(cached["source_hash"]) != source_hash(fields):
                     return None, ""
                 return json.loads(cached["fields_json"]), str(cached["translator_model"] or "")
 
             room_tr, _room_tr_model = _matched_translation(
-                "room", room_id, _extract_room_fields(room)
+                "room", room_id, extract_room_fields(room)
             )
+            matched_claim_translations: dict[str, dict[str, Any]] = {}
+            matched_action_translations: dict[str, dict[str, Any]] = {}
 
             if claims_visible:
                 actions_by_claim = self._load_claim_actions(conn, room_id)
@@ -3828,72 +2660,49 @@ class DeliberationStore:
                     "SELECT * FROM claims WHERE room_id = ? ORDER BY created_seq",
                     (room_id,),
                 ).fetchall()
+                merge_redirect = {
+                    str(r["claim_id"]): str(r["merged_into_claim_id"])
+                    for r in claim_rows
+                    if r["merged_into_claim_id"] is not None
+                }
 
                 for row in claim_rows:
                     cid = str(row["claim_id"])
-                    author_id = str(row["author_participant_id"])
-                    merged_into = (
-                        str(row["merged_into_claim_id"]) if row["merged_into_claim_id"] else None
-                    )
-                    merged_children = merges_by_target.get(cid, [])
-                    corroborators = sorted(
-                        {
-                            str(ch["author_participant_id"])
-                            for ch in merged_children
-                            if str(ch["origin_phase"]) == "blind"
-                            and str(ch["author_participant_id"]) != author_id
-                        }
-                    )
                     acts = actions_by_claim.get(cid, [])
-                    status, challengers, verifiers, tradeoffs, peer_reviewers = (
-                        compute_claim_status(
-                            author_id,
-                            acts,
-                            merged_into_claim_id=merged_into,
-                            corroborator_ids=corroborators,
-                            max_claim_rounds=max_claim_rounds,
-                            active_participant_count=total,
-                        )
+                    view = derive_claim_view(
+                        claim=row,
+                        actions=acts,
+                        merged_children=merges_by_target.get(cid, []),
+                        active_participant_ids=active_ids,
+                        merge_redirect=merge_redirect,
+                        max_claim_rounds=max_claim_rounds,
                     )
-                    grounding = json.loads(row["grounding_json"])
                     corroborated_grounding = [
                         {
-                            "from_claim_id": str(ch["claim_id"]),
+                            "from_claim_id": child_cid,
                             "from_label": self._display_actor_label(
-                                room,
-                                participants,
-                                str(ch["author_participant_id"]),
-                                force_reveal=reveal,
+                                room, participants, child_author, force_reveal=reveal
                             ),
-                            "grounding": json.loads(ch["grounding_json"]),
+                            "grounding": child_grounding,
                         }
-                        for ch in merged_children
+                        for child_cid, child_author, child_grounding in view.corroborated_grounding_raw
                     ]
-                    all_g: list[list[dict[str, Any]]] = [grounding]
-                    for mg in corroborated_grounding:
-                        all_g.append(mg["grounding"])
-                    for a in acts:
-                        if str(a["action"]) == "VERIFY":
-                            all_g.append(a["grounding"])
-                    support_count, consensus_ratio, consensus_tier = _consensus_metrics(
-                        author_id=author_id,
-                        status=status,
-                        verifiers=verifiers,
-                        corroborators=corroborators,
-                        committed_total=total,
-                        active_participant_ids=active_ids,
-                    )
                     claim_tr, claim_tr_model = _matched_translation(
-                        "claim", cid, _extract_claim_fields(row)
+                        "claim", cid, extract_claim_fields(row)
                     )
-                    if claim_tr is not None and claim_tr_model:
-                        claim_tr = {**claim_tr, "translator_model": claim_tr_model}
+                    if claim_tr is not None:
+                        matched_claim_translations[cid] = claim_tr
+                        if claim_tr_model:
+                            claim_tr = {**claim_tr, "translator_model": claim_tr_model}
 
                     acts_out: list[dict[str, Any]] = []
                     for a in acts:
+                        aid_str = str(a["id"])
                         act_tr, _ = _matched_translation(
-                            "action", str(a["id"]), _extract_action_fields(a)
+                            "action", aid_str, extract_action_fields(a)
                         )
+                        if act_tr is not None:
+                            matched_action_translations[aid_str] = act_tr
                         acts_out.append(
                             {
                                 "id": int(a["id"]),
@@ -3928,31 +2737,28 @@ class DeliberationStore:
                             "track": str(row["track"]),
                             "effort": str(row["effort"]),
                             "confidence": float(row["confidence"]),
-                            "highest_verification_tier": _highest_tier(all_g),
-                            "consensus_support": support_count,
-                            "consensus_ratio": consensus_ratio,
-                            "consensus_tier": consensus_tier,
-                            "status": status,
-                            "stalemate": _is_stalemate(
-                                status, author_id, acts, max_claim_rounds, challengers
-                            ),
-                            "merged_into_claim_id": merged_into,
-                            "merged_from_claims": [str(ch["claim_id"]) for ch in merged_children],
-                            "independent_blind_convergers": len(corroborators)
-                            + (1 if str(row["origin_phase"]) == "blind" and not merged_into else 0),
+                            "highest_verification_tier": view.highest_verification_tier,
+                            "consensus_support": view.consensus_support,
+                            "consensus_ratio": view.consensus_ratio,
+                            "consensus_tier": view.consensus_tier,
+                            "status": view.status,
+                            "stalemate": view.stalemate,
+                            "merged_into_claim_id": view.merged_into_claim_id,
+                            "merged_from_claims": view.merged_from_claims,
+                            "independent_blind_convergers": view.independent_blind_convergers,
                             "title": str(row["title"]),
                             "statement": str(row["statement"]),
                             "translation": claim_tr,
                             "author_label": self._display_actor_label(
-                                room, participants, author_id, force_reveal=reveal
+                                room, participants, view.author_participant_id, force_reveal=reveal
                             ),
-                            "author_seat": str(participants[author_id]["seat"]),
-                            "grounding": grounding,
+                            "author_seat": str(participants[view.author_participant_id]["seat"]),
+                            "grounding": view.grounding,
                             "corroborated_grounding": corroborated_grounding,
-                            "options": json.loads(row["options_json"]),
+                            "options": view.options,
                             "mitigation": str(row["mitigation"]),
                             "origin_phase": str(row["origin_phase"]),
-                            "peer_review_count": len(peer_reviewers),
+                            "peer_review_count": view.peer_review_count,
                             "actions": acts_out,
                         }
                     )
@@ -3974,7 +2780,7 @@ class DeliberationStore:
                 ).fetchall()
                 for a in recent_rows:
                     act_tr, _ = _matched_translation(
-                        "action", str(a["id"]), _extract_action_fields(a)
+                        "action", str(a["id"]), extract_action_fields(a)
                     )
                     feed_out.append(
                         {
@@ -4001,18 +2807,35 @@ class DeliberationStore:
 
             verdict_out: dict[str, Any] | None = None
             if verdict:
-                v_tr, _ = _matched_translation("verdict", "final", _extract_verdict_fields(verdict))
+                v_tr: dict[str, Any] | None = None
+                if target_lang:
+                    vf = extract_verdict_fields(verdict)
+                    if vf:
+                        v_tr, _ = _matched_translation("verdict", "final", vf)
+                    if v_tr is None:
+                        legacy_vf = {"markdown_report": str(verdict.get("markdown_report") or "")}
+                        v_tr, _ = _matched_translation("verdict", "final", legacy_vf)
+
+                md_translated = (
+                    render_translated_markdown_report(
+                        room=room,
+                        verdict=verdict,
+                        target_lang=target_lang,
+                        room_translation=room_tr,
+                        claim_translations=matched_claim_translations,
+                        action_translations=matched_action_translations,
+                        verdict_translation=v_tr,
+                    )
+                    if target_lang
+                    else None
+                )
                 verdict_out = {
                     "signoff_status": verdict["signoff_status"],
                     "borda_priority_ranking": verdict.get("borda_priority_ranking", []),
                     "decision_votes": verdict.get("decision_votes", {}),
                     "telemetry": verdict.get("telemetry", {}),
                     "markdown_report": verdict.get("markdown_report", ""),
-                    "markdown_report_translated": (
-                        str(v_tr["markdown_report"])
-                        if v_tr and isinstance(v_tr.get("markdown_report"), str)
-                        else None
-                    ),
+                    "markdown_report_translated": md_translated,
                 }
 
             return {
@@ -4050,232 +2873,5 @@ class DeliberationStore:
             }
 
 
-def _render_markdown_report(
-    *,
-    room: sqlite3.Row,
-    signoff_status: SignoffStatus,
-    reveal_map: list[dict[str, Any]],
-    claims: list[dict[str, Any]],
-    blocking_p0: list[dict[str, Any]],
-    human_tradeoffs: list[dict[str, Any]],
-    quick_wins: list[dict[str, Any]],
-    preserved_minority: list[dict[str, Any]],
-    borda_ranking: list[dict[str, Any]],
-    decision_tally: dict[str, dict[str, list[str]]],
-    decision_vote_notes: dict[str, list[dict[str, str]]],
-    incomplete_seats: list[str],
-    excluded_seats: list[str],
-    telemetry: dict[str, Any],
-    chair_notes: str,
-) -> str:
-    threat_model = str(room["threat_model"] or "")
-    non_goals: list[str] = json.loads(room["non_goals_json"] or "[]")
-    lines: list[str] = [
-        f"# Deliberation Verdict: {room['title']}",
-        "",
-        f"- **Room ID**: `{room['id']}`",
-        f"- **Mode**: `{room['mode']}`",
-        f"- **Sign-off Gate**: **{signoff_status}**",
-    ]
-    if threat_model:
-        lines.append(f"- **Threat Model**: {threat_model}")
-    if non_goals:
-        lines.append(f"- **Non-Goals**: {'; '.join(non_goals)}")
-    if incomplete_seats:
-        lines.append(
-            f"- **Forced Finalization (Incomplete Cross-Exam)**: {', '.join(f'`{s}`' for s in incomplete_seats)}"
-        )
-    if excluded_seats:
-        lines.append(
-            f"- **Excluded on Early Unlock**: {', '.join(f'`{s}`' for s in excluded_seats)}"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## 1. Seat Reveal, Stances & Score Evolution",
-            "",
-            "| Seat | Participant | Model | Stance | Role | Blind | Post-Exam | Clean Override |",
-            "|---|---|---|---|---|---:|---:|---|",
-        ]
-    )
-    for p in reveal_map:
-        b_score = f"{p['blind_score']:.1f}" if p["blind_score"] is not None else "-"
-        if p.get("excluded"):
-            c_score = "excluded"
-        elif not p.get("cross_exam_done"):
-            c_score = "incomplete"
-        else:
-            c_score = f"{p['cross_exam_score']:.1f}" if p["cross_exam_score"] is not None else "-"
-        model_cell = p["model"] or "-"
-        if p.get("reasoning_effort"):
-            model_cell = (
-                f"{p['model']} ({p['reasoning_effort']})"
-                if p["model"]
-                else f"({p['reasoning_effort']})"
-            )
-        lines.append(
-            f"| {p['seat']} | `{p['participant_id']}` | {model_cell} | "
-            f"`{p['stance']}` | {p['role'] or '-'} | {b_score} | {c_score} | "
-            f"{'yes' if p['certified_clean'] else '-'} |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## 2. Full Claim Disposition Ledger (Zero-Dropping Accounting)",
-            "",
-            "| ID | Author | Kind | Track | Effort | Tier | Consensus | Severity | Status | Title |",
-            "|---|---|---|---|---|---|---|---|---|---|",
-        ]
-    )
-    for c in claims:
-        author = c["author"]
-        who = f"{author['seat']} ({author.get('participant_id', '')})"
-        sev = (
-            c["severity"]
-            if c["severity"] == c["original_severity"]
-            else f"{c['original_severity']}→{c['severity']}"
-        )
-        status_cell = (
-            f"merged→{c['merged_into_claim_id']}"
-            if c["merged_into_claim_id"]
-            else (f"{c['status']} (STALEMATE)" if c["stalemate"] else c["status"])
-        )
-        lines.append(
-            f"| {c['claim_id']} | {who} | `{c['kind']}` | `{c['track']}` | `{c['effort']}` | "
-            f"`{c['highest_verification_tier']}` | `{c['consensus_ratio']}` ({c['consensus_tier']}) | "
-            f"`{sev}` | `{status_cell}` | {c['title']} |"
-        )
-
-    if borda_ranking:
-        lines.extend(
-            [
-                "",
-                "## 3. Priority Ranking (Borda Count — Peer-Only vs All-Seat)",
-                "",
-                "| Rank | Claim | Peer-Only Borda | All-Seat Borda | Self-Bias Flag | Votes |",
-                "|---:|---|---:|---:|---|---|",
-            ]
-        )
-        for idx, row in enumerate(borda_ranking, start=1):
-            flag = "SELF-ONLY" if row["self_only"] else "-"
-            lines.append(
-                f"| {idx} | `{row['claim_id']}` {row['title']} | **{row['peer_only_borda']}** | "
-                f"{row['all_seat_borda']} | {flag} | {', '.join(row['votes'])} |"
-            )
-
-    if decision_tally:
-        lines.extend(["", "## 4. Decision Option Votes", ""])
-        for cid, tally in sorted(decision_tally.items()):
-            lines.append(f"### `{cid}`")
-            for opt, voters in sorted(tally.items(), key=lambda x: (-len(x[1]), x[0])):
-                lines.append(f"- **{opt}** ({len(voters)}): {', '.join(voters)}")
-            for note_entry in decision_vote_notes.get(cid, []):
-                lines.append(
-                    f"  - Note ({note_entry['voter']} on **{note_entry['option']}**): "
-                    f"{note_entry['note']}"
-                )
-
-    def _append_claim_block(heading: str, subset: list[dict[str, Any]]) -> None:
-        lines.extend(["", f"## {heading}", ""])
-        if not subset:
-            lines.append("_None._")
-            return
-        for c in subset:
-            author = c["author"]
-            who = f"{author['seat']} ({author.get('participant_id', '')})"
-            converge_note = (
-                f" · **independent_blind_hits={c['independent_blind_convergers']}** "
-                f"(merged: {', '.join(c['merged_from_claims'])})"
-                if c["merged_from_claims"]
-                else ""
-            )
-            stalemate_note = " · **STALEMATE**" if c["stalemate"] else ""
-            lines.append(
-                f"### [{c['claim_id']}] `{c['severity']}` · `{c['track']}` · `{c['kind']}` · "
-                f"`{c['status']}` (`{c['consensus_ratio']}`, tier `{c['highest_verification_tier']}`, "
-                f"effort `{c['effort']}`, conf `{c['confidence']:.2f}`){stalemate_note} — {c['title']}"
-            )
-            lines.append(f"- **Author**: {who} (`{c['origin_phase']}`){converge_note}")
-            lines.append(f"- **Statement**: {c['statement']}")
-            refs = "; ".join(
-                f"`{g['type']}[{g.get('tier', 'static')}]` `{g['ref']}`: {g['detail']}"
-                for g in c["grounding"]
-            )
-            lines.append(f"- **Grounding**: {refs}")
-            if c["options"]:
-                opt_parts: list[str] = []
-                for o in c["options"]:
-                    marker = "**" if o.get("recommended") else ""
-                    src_tag = f" [from {o['from_claim_id']}]" if o.get("from_claim_id") else ""
-                    opt_parts.append(
-                        f"{marker}{o['option']}{marker}{src_tag} (+{o['pros']} / -{o['cons']})"
-                    )
-                lines.append(f"- **Options**: {'; '.join(opt_parts)}")
-            if c["mitigation"]:
-                lines.append(f"- **Mitigation / Action**: {c['mitigation']}")
-            if c["verifiers"]:
-                lines.append(f"- **Verified by**: {', '.join(c['verifiers'])}")
-            if c["active_challengers"]:
-                lines.append(f"- **Unresolved Challenges**: {', '.join(c['active_challengers'])}")
-            for act in c["actions"]:
-                extra = []
-                if act.get("challenge_reason"):
-                    extra.append(f"reason={act['challenge_reason']}")
-                if act["refuted_by_action_id"] is not None:
-                    extra.append(f"refuted_by=#{act['refuted_by_action_id']}")
-                if act["target_claim_id"] is not None:
-                    extra.append(f"target={act['target_claim_id']}")
-                tag = f" [{', '.join(extra)}]" if extra else ""
-                lines.append(
-                    f"  - `#{act['id']} {act['action']}` by {act['actor']}{tag}: {act['note']}"
-                )
-            lines.append("")
-
-    _append_claim_block("5. Blocking Items (Must Resolve Before Go)", blocking_p0)
-
-    verified_main = [
-        c
-        for c in claims
-        if c["status"] == "verified" and c["track"] in ("correctness", "architecture")
-    ]
-    _append_claim_block("6. Verified Consensus (Correctness & Architecture Tracks)", verified_main)
-    _append_claim_block("7. Quick Wins Track (Low-Risk, Do Not Bury in P2)", quick_wins)
-
-    contested = [c for c in claims if c["status"] == "contested" and c not in blocking_p0]
-    _append_claim_block("8. Remaining Contested Claims", contested)
-    _append_claim_block("9. Trade-offs Requiring Human Decision", human_tradeoffs)
-    _append_claim_block(
-        "10. Preserved Unilateral / Minority Findings (Unexamined by Peers)", preserved_minority
-    )
-
-    assumptions = [
-        c
-        for c in claims
-        if c["kind"] == "ASSUMPTION" and c["status"] not in ("retracted", "merged")
-    ]
-    _append_claim_block("11. Explicit Assumptions & Guardrails", assumptions)
-
-    retracted = [c for c in claims if c["status"] == "retracted"]
-    _append_claim_block("12. Retracted / Factually Disproven Claims", retracted)
-
-    lines.extend(
-        [
-            "",
-            "## 13. Anti-Conformity & Deliberation Telemetry",
-            "",
-            f"- Independent blind convergences (merged duplicates): `{telemetry['independent_blind_merges']}`",
-            f"- Factually grounded retractions: `{telemetry['grounded_retractions']}`",
-            f"- Severity/track refinements without dropping facts: `{telemetry['refined_severity_or_track_without_dropping']}`",
-            f"- Preserved unilateral minority findings: `{telemetry['preserved_minority_count']}`",
-            f"- Stalemate circuit-breaker escalations: `{telemetry['stalemate_escalations']}`",
-            f"- Over-engineering / out-of-scope challenges: `{telemetry['over_engineering_or_scope_challenges']}`",
-            f"- Claims verified at `live_repro` tier: `{telemetry['live_repro_verified_claims']}`",
-        ]
-    )
-
-    if chair_notes:
-        lines.extend(["", "## 14. Chair Notes", "", chair_notes])
-
-    return "\n".join(lines).strip() + "\n"
+# Ensure unused helper import check stays clean (needs_translation re-exported for callers/tests).
+_ = needs_translation
