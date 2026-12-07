@@ -1,7 +1,6 @@
-"""Zero-config, single-instance lazy local HTTP + SSE Live Blackboard Web UI viewer.
+"""Zero-config local HTTP daemon serving the read-only Live Blackboard Web UI, SSE, and `/mcp`.
 
-Shares the exact same SQLite WAL ledger as all stdio MCP processes. Uses only `starlette`
-and `uvicorn` already installed as transitive dependencies of `mcp` (zero extra packages).
+Uses only `starlette` and `uvicorn` (already installed via `mcp`) with zero extra dependencies.
 """
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -27,26 +26,25 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
-from starlette.routing import Route
+from starlette.routing import BaseRoute, Route
 
 from deliberation_mcp import __version__
-from deliberation_mcp.models import DeliberationError
-from deliberation_mcp.store import DeliberationStore, default_db_path
+from deliberation_mcp.board import BoardError, DiscussionBoard
+from deliberation_mcp.db import default_db_path
 from deliberation_mcp.ui_page import UI_HTML
 
 _fcntl: ModuleType | None
 try:
     import fcntl as _fcntl
-except ImportError:  # pragma: no cover - Windows / non-POSIX fallback
+except ImportError:  # pragma: no cover
     _fcntl = None
 
+DEFAULT_HOST = "0.0.0.0"
 DEFAULT_VIEWER_PORT = 43821
-DEFAULT_IDLE_SECONDS = 1800  # Exit cleanly after 30m idle with zero SSE clients.
+DEFAULT_IDLE_SECONDS = 1800
 DEFAULT_STARTUP_TIMEOUT_SECONDS = 3.0
 DEFAULT_SETTLED_GRACE_SECONDS = 15.0
 
-# Spawns the detached viewer in a short-lived child that exits immediately via os._exit(0)
-# so the viewer is reparented to init/launchd (zero zombies and zero Popen ResourceWarnings).
 _DETACH_LAUNCHER = (
     "import os, subprocess, sys; "
     "p = subprocess.Popen("
@@ -57,18 +55,14 @@ _DETACH_LAUNCHER = (
 
 
 def _viewer_disabled() -> bool:
-    return os.environ.get("DELIBERATION_DISABLE_VIEWER", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-    }
+    return os.environ.get("DELIBERATION_DISABLE_VIEWER", "").strip().lower() in {"1", "true", "yes"}
 
 
-def _viewer_state_path(db_path: Path) -> Path:
+def _state_path(db_path: Path) -> Path:
     return db_path.parent / "viewer.json"
 
 
-def _viewer_lock_path(db_path: Path) -> Path:
+def _lock_path(db_path: Path) -> Path:
     return db_path.parent / "viewer.lock"
 
 
@@ -85,32 +79,29 @@ def _viewer_lock(lock_file: Path) -> Iterator[None]:
             _fcntl.flock(lf.fileno(), _fcntl.LOCK_UN)
 
 
-def _terminate_pid(pid: int, *, grace_seconds: float = 0.5) -> None:
-    """Best-effort SIGTERM -> wait -> SIGKILL cleanup for a viewer child process."""
+def _terminate_pid(pid: int, *, grace: float = 0.5) -> None:
     if pid <= 0:
         return
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
         return
-    deadline = time.monotonic() + max(0.05, grace_seconds)
+    deadline = time.monotonic() + max(0.05, grace)
     while time.monotonic() < deadline:
         try:
             os.kill(pid, 0)
         except (ProcessLookupError, PermissionError):
             return
         time.sleep(0.04)
-    kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
     try:
-        os.kill(pid, kill_sig)
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
     except OSError:
         pass
 
 
 def _fetch_health(port: int) -> dict[str, Any] | None:
-    url = f"http://127.0.0.1:{port}/healthz"
     try:
-        with urllib.request.urlopen(url, timeout=0.4) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=0.4) as resp:
             if resp.status != 200:
                 return None
             data = json.loads(resp.read().decode("utf-8"))
@@ -119,43 +110,25 @@ def _fetch_health(port: int) -> dict[str, Any] | None:
         return None
 
 
-def _probe_health(port: int, expected_db: str) -> bool:
-    data = _fetch_health(port)
-    return (
-        data is not None
-        and bool(data.get("ok"))
-        and str(data.get("db_path")) == expected_db
-        and str(data.get("version")) == __version__
-    )
-
-
-def _write_viewer_state(state_file: Path, *, pid: int, port: int, db_path: Path) -> None:
-    state_file.write_text(
-        json.dumps(
-            {
-                "pid": pid,
-                "port": port,
-                "db_path": str(db_path),
-                "started_at": time.time(),
-            }
-        ),
-        encoding="utf-8",
-    )
-
-
-def _pick_free_port(preferred: int = DEFAULT_VIEWER_PORT) -> int:
+def _pick_free_port(preferred: int = DEFAULT_VIEWER_PORT, host: str = DEFAULT_HOST) -> int:
     for candidate in (preferred, 0):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                sock.bind(("127.0.0.1", candidate))
-                return int(sock.getsockname()[1])
-            except OSError:
-                continue
-    raise RuntimeError("Could not bind a local loopback port for the deliberation viewer")
+        # Probe without SO_REUSEADDR and check loopback separately so macOS doesn't alias 0.0.0.0 over 127.0.0.1.
+        if candidate != 0 and _fetch_health(candidate) is not None:
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind((host, candidate))
+                bound_port = int(sock.getsockname()[1])
+            if host == "0.0.0.0":
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as lo:
+                    lo.bind(("127.0.0.1", bound_port))
+            return bound_port
+        except OSError:
+            continue
+    raise RuntimeError("Could not bind a local port for the deliberation service")
 
 
-def _try_reuse_or_retire_port(
+def _try_reuse_or_retire(
     port: int,
     *,
     resolved_db: Path,
@@ -169,19 +142,19 @@ def _try_reuse_or_retire_port(
         or str(health.get("db_path")) != str(resolved_db)
     ):
         return None
-
-    health_pid = int(health.get("pid", 0) or 0)
+    hpid = int(health.get("pid", 0) or 0)
     if str(health.get("version")) == __version__:
-        if health_pid > 0:
+        if hpid > 0:
             try:
-                _write_viewer_state(state_file, pid=health_pid, port=port, db_path=resolved_db)
+                state_file.write_text(
+                    json.dumps({"pid": hpid, "port": port, "db_path": str(resolved_db)}),
+                    encoding="utf-8",
+                )
             except OSError:
                 pass
         return f"http://127.0.0.1:{port}"
-
-    # Cleanly retire an older-version viewer bound to the same DB.
-    if health_pid > 0 and (expected_pid is None or health_pid == expected_pid):
-        _terminate_pid(health_pid, grace_seconds=1.5)
+    if hpid > 0 and (expected_pid is None or hpid == expected_pid):
+        _terminate_pid(hpid, grace=1.5)
     return None
 
 
@@ -190,48 +163,46 @@ def ensure_viewer_running(
     *,
     startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
 ) -> str | None:
-    """Lazily ensure a single local viewer serves `db_path`; return base URL or None."""
+    """Ensure a single HTTP viewer/service serves `db_path`; reuse resident daemon if running."""
     if _viewer_disabled():
         return None
     resolved_db = (
         Path(db_path).expanduser() if db_path is not None else default_db_path()
     ).resolve()
     resolved_db.parent.mkdir(parents=True, exist_ok=True)
-    state_file = _viewer_state_path(resolved_db)
-    lock_file = _viewer_lock_path(resolved_db)
+    state_file = _state_path(resolved_db)
+    preferred_port = int(os.environ.get("DELIBERATION_PORT", str(DEFAULT_VIEWER_PORT)))
+    bind_host = os.environ.get("DELIBERATION_HOST", DEFAULT_HOST)
 
     try:
-        with _viewer_lock(lock_file):
-            probed_ports: set[int] = set()
+        with _viewer_lock(_lock_path(resolved_db)):
+            probed: set[int] = set()
             if state_file.exists():
                 try:
                     saved = json.loads(state_file.read_text(encoding="utf-8"))
                     port = int(saved.get("port", 0))
-                    saved_pid = int(saved.get("pid", 0))
+                    spid = int(saved.get("pid", 0))
                     if port > 0:
-                        probed_ports.add(port)
-                        reused = _try_reuse_or_retire_port(
+                        probed.add(port)
+                        url = _try_reuse_or_retire(
                             port,
                             resolved_db=resolved_db,
                             state_file=state_file,
-                            expected_pid=saved_pid if saved_pid > 0 else None,
+                            expected_pid=spid if spid > 0 else None,
                         )
-                        if reused is not None:
-                            return reused
+                        if url is not None:
+                            return url
                 except (OSError, ValueError):
                     pass
 
-            # Probe default port 43821 before spawning on an ephemeral fallback port.
-            if DEFAULT_VIEWER_PORT not in probed_ports:
-                reused_default = _try_reuse_or_retire_port(
-                    DEFAULT_VIEWER_PORT,
-                    resolved_db=resolved_db,
-                    state_file=state_file,
+            if preferred_port not in probed:
+                url = _try_reuse_or_retire(
+                    preferred_port, resolved_db=resolved_db, state_file=state_file
                 )
-                if reused_default is not None:
-                    return reused_default
+                if url is not None:
+                    return url
 
-            port = _pick_free_port()
+            port = _pick_free_port(preferred=preferred_port, host=bind_host)
             launch = subprocess.run(
                 [
                     sys.executable,
@@ -242,6 +213,8 @@ def ensure_viewer_running(
                     "deliberation_mcp.viewer",
                     "--db",
                     str(resolved_db),
+                    "--host",
+                    bind_host,
                     "--port",
                     str(port),
                 ],
@@ -254,76 +227,98 @@ def ensure_viewer_running(
             raw_pid = launch.stdout.strip()
             if launch.returncode != 0 or not raw_pid.isdigit():
                 return None
-            viewer_pid = int(raw_pid)
+            vpid = int(raw_pid)
 
             deadline = time.monotonic() + max(0.05, float(startup_timeout))
             while time.monotonic() < deadline:
-                if _probe_health(port, str(resolved_db)):
-                    _write_viewer_state(
-                        state_file, pid=viewer_pid, port=port, db_path=resolved_db
+                health = _fetch_health(port)
+                if (
+                    health is not None
+                    and bool(health.get("ok"))
+                    and str(health.get("db_path")) == str(resolved_db)
+                    and str(health.get("version")) == __version__
+                ):
+                    state_file.write_text(
+                        json.dumps({"pid": vpid, "port": port, "db_path": str(resolved_db)}),
+                        encoding="utf-8",
                     )
                     return f"http://127.0.0.1:{port}"
                 try:
-                    os.kill(viewer_pid, 0)
+                    os.kill(vpid, 0)
                 except ProcessLookupError:
                     return None
                 except PermissionError:
                     pass
                 time.sleep(0.08)
 
-            # Prevent orphan viewer leak on startup timeout.
-            _terminate_pid(viewer_pid, grace_seconds=0.5)
+            _terminate_pid(vpid, grace=0.5)
             return None
     except (OSError, subprocess.SubprocessError):
         return None
 
 
 def create_viewer_app(
-    store: DeliberationStore,
+    board: DiscussionBoard,
     *,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_VIEWER_PORT,
+    base_url: str | None = None,
+    mount_mcp: bool = True,
     idle_seconds: int = DEFAULT_IDLE_SECONDS,
-    poll_interval: float = 0.75,
+    poll_interval: float = 0.6,
     settled_grace_seconds: float = DEFAULT_SETTLED_GRACE_SECONDS,
-    settled_poll_interval: float | None = None,
 ) -> Starlette:
-    """Create the Starlette app serving the Blackboard Web UI, SSE streams, and Sign-off API."""
+    """Create the Starlette app serving the read-only Blackboard Web UI, SSE, and `/mcp`."""
     state: dict[str, Any] = {
         "last_activity": time.monotonic(),
         "active_streams": 0,
         "server": None,
     }
-    effective_settled_poll = (
-        settled_poll_interval
-        if settled_poll_interval is not None
-        else max(poll_interval * 3.0, 2.0)
-    )
+    effective_base_url = base_url or f"http://127.0.0.1:{port}"
 
     def _touch() -> None:
         state["last_activity"] = time.monotonic()
 
+    mcp_routes: list[BaseRoute] = []
+    mcp_session_mgr: Any = None
+    if mount_mcp:
+        from deliberation_mcp.server import create_server
+
+        mcp_srv = create_server(board, base_url=effective_base_url)
+        mcp_starlette = mcp_srv.streamable_http_app(
+            streamable_http_path="/mcp",
+            stateless_http=True,
+            host=host,
+        )
+        mcp_routes = list(mcp_starlette.routes)
+        mcp_session_mgr = mcp_srv.session_manager
+
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         watchdog: asyncio.Task[None] | None = None
-        if idle_seconds > 0:
+        async with AsyncExitStack() as stack:
+            if mcp_session_mgr is not None:
+                await stack.enter_async_context(mcp_session_mgr.run())
+            if idle_seconds > 0:
 
-            async def _idle_loop() -> None:
-                while True:
-                    await asyncio.sleep(min(30.0, max(1.0, idle_seconds / 4)))
-                    if (
-                        state["active_streams"] == 0
-                        and (time.monotonic() - state["last_activity"]) >= idle_seconds
-                    ):
-                        srv = state.get("server")
-                        if srv is not None:
-                            srv.should_exit = True
-                        return
+                async def _idle_loop() -> None:
+                    while True:
+                        await asyncio.sleep(min(30.0, max(1.0, idle_seconds / 4)))
+                        if (
+                            state["active_streams"] == 0
+                            and (time.monotonic() - state["last_activity"]) >= idle_seconds
+                        ):
+                            srv = state.get("server")
+                            if srv is not None:
+                                srv.should_exit = True
+                            return
 
-            watchdog = asyncio.create_task(_idle_loop())
-        try:
-            yield
-        finally:
-            if watchdog is not None:
-                watchdog.cancel()
+                watchdog = asyncio.create_task(_idle_loop())
+            try:
+                yield
+            finally:
+                if watchdog is not None:
+                    watchdog.cancel()
 
     async def healthz(_request: Request) -> JSONResponse:
         return JSONResponse(
@@ -331,7 +326,10 @@ def create_viewer_app(
                 "ok": True,
                 "pid": os.getpid(),
                 "version": __version__,
-                "db_path": str(store.db_path.resolve()),
+                "host": host,
+                "port": port,
+                "mcp_path": "/mcp" if mount_mcp else None,
+                "db_path": str(board.db_path.resolve()),
             }
         )
 
@@ -343,90 +341,26 @@ def create_viewer_app(
         _touch()
         raw_limit = request.query_params.get("limit", "50")
         limit = int(raw_limit) if raw_limit.isdigit() else 50
-        rooms = await asyncio.to_thread(store.list_rooms, limit=limit)
+        rooms = await asyncio.to_thread(board.list_rooms, limit=limit)
         return JSONResponse(rooms)
-
-    def _parse_god_mode(request: Request) -> bool:
-        raw = request.query_params.get("god_mode")
-        if raw is None:
-            return True
-        return raw.strip().lower() in {"1", "true", "yes"}
 
     async def api_room_detail(request: Request) -> JSONResponse:
         _touch()
         room_id = request.path_params["room_id"]
-        god_mode = _parse_god_mode(request)
         try:
-            snapshot = await asyncio.to_thread(
-                store.get_viewer_snapshot, room_id=room_id, god_mode=god_mode
-            )
-        except DeliberationError as err:
+            snapshot = await asyncio.to_thread(board.get_viewer_snapshot, room_id=room_id)
+        except BoardError as err:
             return JSONResponse({"error": err.code, "message": err.message}, status_code=404)
         return JSONResponse(snapshot)
-
-    async def api_room_signoff_get(request: Request) -> JSONResponse:
-        _touch()
-        room_id = request.path_params["room_id"]
-        try:
-            data = await asyncio.to_thread(store.get_human_signoff, room_id)
-        except DeliberationError as err:
-            status = 404 if err.code == "ROOM_NOT_FOUND" else 400
-            return JSONResponse({"error": err.code, "message": err.message}, status_code=status)
-        return JSONResponse(data)
-
-    async def api_room_signoff_post(request: Request) -> JSONResponse:
-        _touch()
-        room_id = request.path_params["room_id"]
-        try:
-            body = await request.json()
-        except ValueError:
-            return JSONResponse(
-                {"error": "INVALID_JSON", "message": "Request body must be valid JSON."},
-                status_code=400,
-            )
-        if not isinstance(body, dict):
-            return JSONResponse(
-                {"error": "INVALID_INPUT", "message": "JSON payload must be an object."},
-                status_code=400,
-            )
-        if "decisions" not in body and "summary" not in body:
-            return JSONResponse(
-                {
-                    "error": "INVALID_INPUT",
-                    "message": "Provide 'decisions' and/or 'summary' in request body.",
-                },
-                status_code=400,
-            )
-        decisions = body.get("decisions")
-        summary = body.get("summary")
-        if summary is not None and not isinstance(summary, str):
-            return JSONResponse(
-                {"error": "INVALID_INPUT", "message": "'summary' must be a string."},
-                status_code=400,
-            )
-        try:
-            saved = await asyncio.to_thread(
-                store.save_human_signoff,
-                room_id,
-                decisions=decisions,
-                summary=summary,
-                updated_by="web_ui",
-            )
-        except DeliberationError as err:
-            status = 404 if err.code == "ROOM_NOT_FOUND" else 400
-            return JSONResponse({"error": err.code, "message": err.message}, status_code=status)
-        return JSONResponse(saved)
 
     async def api_room_stream(request: Request) -> StreamingResponse:
         _touch()
         room_id = request.path_params["room_id"]
-        god_mode = _parse_god_mode(request)
 
         async def _events() -> AsyncIterator[bytes]:
             state["active_streams"] += 1
             last_marker: tuple[int, str, int] | None = None
             last_ping = time.monotonic()
-            last_pending_count = 0
             settled_since: float | None = None
             try:
                 while True:
@@ -435,19 +369,17 @@ def create_viewer_app(
                         break
                     if await request.is_disconnected():
                         break
-                    marker = await asyncio.to_thread(store.get_room_seq, room_id)
+                    marker = await asyncio.to_thread(board.get_room_marker, room_id)
                     if marker is None:
                         yield b'event: error\ndata: {"error":"ROOM_NOT_FOUND"}\n\n'
                         break
                     if marker != last_marker:
                         snapshot = await asyncio.to_thread(
-                            store.get_viewer_snapshot, room_id=room_id, god_mode=god_mode
+                            board.get_viewer_snapshot, room_id=room_id
                         )
                         payload = json.dumps(snapshot, ensure_ascii=False)
                         yield f"event: snapshot\ndata: {payload}\n\n".encode()
                         last_marker = marker
-                        tr_status = snapshot.get("translation_status") or {}
-                        last_pending_count = int(tr_status.get("pending_count", 0) or 0)
                         settled_since = None
                         _touch()
                         last_ping = time.monotonic()
@@ -455,33 +387,18 @@ def create_viewer_app(
                         yield b": keepalive\n\n"
                         last_ping = time.monotonic()
 
-                    # Once finalized and all pending translations are complete, back off polling
-                    # and cleanly emit `event: settled` after the grace period so idle tabs do not
-                    # spin forever, while still delivering live updates if rooms.seq advances.
-                    if marker[1] == "finalized" and last_pending_count == 0:
-                        now_mono = time.monotonic()
+                    if marker[1] == "closed":
+                        now_m = time.monotonic()
                         if settled_since is None:
-                            settled_since = now_mono
-                        if settled_grace_seconds > 0:
-                            elapsed = now_mono - settled_since
-                            if elapsed >= settled_grace_seconds:
-                                settled_payload = json.dumps(
-                                    {
-                                        "room_id": room_id,
-                                        "phase": "finalized",
-                                        "seq": marker[0],
-                                    },
-                                    ensure_ascii=False,
-                                )
-                                yield f"event: settled\ndata: {settled_payload}\n\n".encode()
-                                break
-                            sleep_for = min(
-                                effective_settled_poll,
-                                max(0.05, settled_grace_seconds - elapsed),
+                            settled_since = now_m
+                        if settled_grace_seconds > 0 and (now_m - settled_since) >= settled_grace_seconds:
+                            done_payload = json.dumps(
+                                {"room_id": room_id, "phase": "closed", "seq": marker[0]},
+                                ensure_ascii=False,
                             )
-                        else:
-                            sleep_for = effective_settled_poll
-                        await asyncio.sleep(sleep_for)
+                            yield f"event: settled\ndata: {done_payload}\n\n".encode()
+                            break
+                        await asyncio.sleep(min(2.0, poll_interval * 2))
                     else:
                         settled_since = None
                         await asyncio.sleep(poll_interval)
@@ -499,65 +416,113 @@ def create_viewer_app(
             },
         )
 
-    async def api_stats(request: Request) -> JSONResponse:
-        _touch()
-        raw_limit = request.query_params.get("limit_rooms", "200")
-        limit_rooms = int(raw_limit) if raw_limit.isdigit() else 200
-        stats = await asyncio.to_thread(store.get_model_stats, limit_rooms=limit_rooms)
-        return JSONResponse(stats)
-
-    app = Starlette(
-        routes=[
-            Route("/healthz", healthz),
-            Route("/", index),
-            Route("/rooms/{room_id:str}", index),
-            Route("/api/rooms", api_rooms),
-            Route("/api/rooms/{room_id:str}", api_room_detail),
-            Route("/api/rooms/{room_id:str}/signoff", api_room_signoff_get, methods=["GET"]),
-            Route("/api/rooms/{room_id:str}/signoff", api_room_signoff_post, methods=["POST"]),
-            Route("/api/rooms/{room_id:str}/stream", api_room_stream),
-            Route("/api/stats", api_stats),
-        ],
-        lifespan=lifespan,
-    )
+    routes: list[BaseRoute] = [
+        Route("/healthz", healthz),
+        Route("/", index),
+        Route("/rooms/{room_id:str}", index),
+        Route("/api/rooms", api_rooms),
+        Route("/api/rooms/{room_id:str}", api_room_detail),
+        Route("/api/rooms/{room_id:str}/stream", api_room_stream),
+        *mcp_routes,
+    ]
+    app = Starlette(routes=routes, lifespan=lifespan)
     app.state.viewer_runtime = state
     return app
 
 
+def _bind_listen_sockets(host: str, port: int) -> list[socket.socket]:
+    """Bind separate native IPv4 (0.0.0.0) and IPv6 (::, IPV6_V6ONLY=1) sockets for wildcard hosts."""
+    if host not in ("0.0.0.0", "::", ""):
+        return []
+    sockets: list[socket.socket] = []
+    try:
+        s4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s4.bind(("0.0.0.0", port))
+        sockets.append(s4)
+    except OSError:
+        pass
+    try:
+        s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s6.bind(("::", port))
+        sockets.append(s6)
+    except OSError:
+        pass
+    return sockets
+
+
+def run_http_server(
+    *,
+    db_path: Path | str | None = None,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_VIEWER_PORT,
+    idle_seconds: int = DEFAULT_IDLE_SECONDS,
+) -> None:
+    """Run the unified HTTP server (Web UI + SSE + Streamable HTTP `/mcp`)."""
+    board = DiscussionBoard(db_path)
+    resolved_db = board.db_path.resolve()
+    sf = _state_path(resolved_db)
+    app = create_viewer_app(board, host=host, port=port, idle_seconds=idle_seconds)
+    listen_socks = _bind_listen_sockets(host, port)
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="info",
+        access_log=True,
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+        timeout_graceful_shutdown=2,
+    )
+    server = uvicorn.Server(config)
+    app.state.viewer_runtime["server"] = server
+    try:
+        sf.write_text(
+            json.dumps({"pid": os.getpid(), "port": port, "db_path": str(resolved_db)}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    try:
+        if listen_socks:
+            server.run(sockets=listen_socks)
+        else:
+            server.run()
+    finally:
+        for sock in listen_socks:
+            sock.close()
+        try:
+            if sf.exists() and int(json.loads(sf.read_text(encoding="utf-8")).get("pid", -1)) == os.getpid():
+                sf.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Deliberation Room local Web UI viewer.")
+    parser = argparse.ArgumentParser(
+        description="Deliberation Blackboard HTTP service (read-only Web UI + Streamable HTTP /mcp)."
+    )
     parser.add_argument("--db", default="", help="Path to SQLite rooms.db")
-    parser.add_argument("--port", type=int, default=DEFAULT_VIEWER_PORT)
+    parser.add_argument("--host", default=os.environ.get("DELIBERATION_HOST", DEFAULT_HOST))
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("DELIBERATION_PORT", str(DEFAULT_VIEWER_PORT))),
+    )
     parser.add_argument(
         "--idle-seconds",
         type=int,
         default=int(os.environ.get("DELIBERATION_VIEWER_IDLE_SECONDS", str(DEFAULT_IDLE_SECONDS))),
     )
     args = parser.parse_args()
-
-    store = DeliberationStore(args.db or None)
-    app = create_viewer_app(store, idle_seconds=args.idle_seconds)
-    config = uvicorn.Config(
-        app,
-        host="127.0.0.1",
+    run_http_server(
+        db_path=args.db or None,
+        host=args.host,
         port=args.port,
-        log_level="warning",
-        access_log=False,
-        timeout_graceful_shutdown=2,
+        idle_seconds=args.idle_seconds,
     )
-    server = uvicorn.Server(config)
-    app.state.viewer_runtime["server"] = server
-    try:
-        server.run()
-    finally:
-        state_file = _viewer_state_path(store.db_path.resolve())
-        try:
-            if state_file.exists():
-                saved = json.loads(state_file.read_text(encoding="utf-8"))
-                if int(saved.get("pid", -1)) == os.getpid():
-                    state_file.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 if __name__ == "__main__":

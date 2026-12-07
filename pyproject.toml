@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deliberation-mcp"
-version = "0.6.0"
-description = "Zero-config commit-reveal & adversarial deliberation MCP server for multi-LLM code audits and architecture sign-offs"
+version = "1.0.0"
+description = "Zero-config minimal multi-LLM discussion room and live blackboard MCP server"
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
 dependencies = [
