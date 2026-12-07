@@ -55,6 +55,8 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
                 "room_add_claim",
                 "room_complete_cross_exam",
                 "room_finalize",
+                "room_translation_pull",
+                "room_translation_push",
             } <= tool_names
 
             created = _extract_json(
@@ -83,6 +85,8 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
             )
             room_id = created["room_id"]
             assert created["phase"] == "blind"
+            assert created["translation_lang"] == "zh-CN"
+            assert "room_translation_pull" in created["translator_brief"]
 
             brief = _extract_json(
                 await session.call_tool(
@@ -248,6 +252,39 @@ async def test_stdio_mcp_end_to_end_design_signoff(tmp_path: Path) -> None:
             assert "Borda Count — Peer-Only vs All-Seat" in verdict["markdown_report"]
             assert "opus-5.5" in verdict["markdown_report"]
             assert "astra-max" in verdict["markdown_report"]
+
+            # Exercise side-channel translation pull & push over stdio MCP after finalize
+            pulled = _extract_json(
+                await session.call_tool(
+                    "room_translation_pull",
+                    {"room_id": room_id, "wait_seconds": 0.5},
+                )
+            )
+            assert pulled["room_finalized"] is True
+            assert any(p["entity_type"] == "verdict" for p in pulled["pending"])
+            room_pending = next(p for p in pulled["pending"] if p["entity_type"] == "room")
+            pushed = _extract_json(
+                await session.call_tool(
+                    "room_translation_push",
+                    {
+                        "room_id": room_id,
+                        "translator_model": "gemini-4-neon",
+                        "items": [
+                            {
+                                "entity_type": "room",
+                                "entity_id": room_id,
+                                "source_hash": room_pending["source_hash"],
+                                "fields": {
+                                    "title": "缓存失效方案定案",
+                                    "topic": "在直写失效与版本化键之间做出架构决策。",
+                                },
+                            }
+                        ],
+                    },
+                )
+            )
+            assert pushed["saved"] == 1
+            assert pushed["translation_seq"] == 1
 
             stats = _extract_json(await session.call_tool("room_stats", {}))
             assert stats["rooms_scanned"] == 1

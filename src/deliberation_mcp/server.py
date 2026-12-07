@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -19,6 +21,7 @@ from deliberation_mcp.models import (
     RoomMode,
     Severity,
     Track,
+    TranslationItemInput,
 )
 from deliberation_mcp.store import DeliberationStore
 from deliberation_mcp.viewer import ensure_viewer_running
@@ -28,19 +31,33 @@ Deliberation MCP provides a zero-config, model-agnostic commit-reveal and advers
 cross-examination room shared across agents (e.g., orchestrator + delegated cross-provider models),
 plus an auto-launched local read-only Live Blackboard Web UI for the human observer.
 
+Deliberation MCP itself NEVER touches models, roles, or LLM APIs: participants, stances, and any
+optional side-channel translator sub-agent are injected dynamically by the calling orchestrator.
+
 Standard workflow for an orchestrator agent:
-1. Call `room_create` with the topic/RFC/audit target, `mode` ("design_signoff" for architecture
+1. Call `room_create` with a CONCISE, NEUTRAL `topic`, `mode` ("design_signoff" for architecture
    & technical design sign-offs, "code_audit" for codebase/PR reviews, or "custom"), optional
-   `threat_model` & `non_goals` (to prevent defensive over-engineering), optional `context_paths`,
-   and dynamic `participants` (id, optional role/lens, optional stance "neutral"|"skeptic"|
-   "red_team"|"advocate", optional model).
+   `threat_model` & `non_goals` (to prevent defensive over-engineering), optional `context_paths`
+   (non-binding starting hints ONLY — omit for open-ended audits), optional `translation_lang`
+   (default "zh-CN", "" to disable), and dynamic `participants` (id, optional role/lens, optional
+   stance "neutral"|"skeptic"|"red_team"|"advocate", optional model).
+   - NEUTRAL FRAMING RULE: Never dump the orchestrator's own hypotheses, long summaries, suspected
+     root causes, or preferred solutions into `topic` or participant prompts (causes anchoring bias).
+   - FREE EXPLORATION RULE: Never restrict reviewers to a fixed file allowlist; let each agent
+     freely explore callers, callees, configs, migrations, tests, and runtime paths across the repo.
    - If `room_create` returns a non-null `board_url`, share that link with the human immediately so
      they can watch the blackboard live!
+   - SIDE-CHANNEL TRANSLATION (optional, zero conversation pollution): If `translator_brief` is
+     returned and you want live translated overlays in the Web UI, spawn ONE isolated sub-agent
+     using YOUR OWN current model ID (no parent history, low effort, no codebase tools needed)
+     with `translator_brief`. It ONLY calls `room_translation_pull` and `room_translation_push`,
+     never participates in the deliberation, and replies with a 1-line count (never quoting claims).
 2. Dispatch each participant independently (e.g., parallel `delegate_task` runs). Give each agent
    ONLY `room_id`, its own `participant_id`, and instructions to call `room_brief` -> investigate
-   independently -> call `room_commit_blind`. NEVER share seat mappings or other agents' findings
-   before blind lock unlocks! (Tag grounding with honest `tier`: "static"|"mock_test"|"live_repro";
-   if truly zero material issues exist, pass claims=[] with >=2 `clean_attestation` anchors.)
+   freely & independently -> call `room_commit_blind`. NEVER share seat mappings, your own code
+   summaries, or other agents' findings before blind lock unlocks! (Tag grounding with honest
+   `tier`: "static"|"mock_test"|"live_repro"; if truly zero material issues exist, pass claims=[]
+   with >=2 `clean_attestation` anchors.)
 3. Once all participants commit, the room atomically unlocks into `cross_exam` with anonymized
    seats (Seat-A/B/C) and Latin-square per-seat claim ordering. Instruct each participant to call
    `room_board` and `room_claim_detail`, verify directly against code/scenarios/live commands,
@@ -54,7 +71,7 @@ Standard workflow for an orchestrator agent:
 5. Use `room_stats` anytime to view empirical cross-room per-model review accuracy metrics.
 
 Hard anti-sycophancy, anti-overengineering, & anti-dropping rules enforced by the server:
-- Peer claims are LOCKED during blind phase.
+- Peer claims are LOCKED during blind phase; side-channel translations never alter peer views.
 - Every claim, CHALLENGE, and VERIFY requires concrete grounding with honest `tier`.
 - Authors cannot politely CONCEDE their own claim without citing a peer CHALLENGE
   (`refuted_by_action_id`) or providing fresh self-refutation grounding. Use REFINE for priority/track.
@@ -93,14 +110,17 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
         threat_model: str = "",
         non_goals: list[str] | None = None,
         max_claim_rounds: int = 4,
+        translation_lang: str = "zh-CN",
         anonymous: bool = True,
         rubric: list[str] | None = None,
         max_rounds: int = 2,
     ) -> dict[str, Any]:
-        """Create a new commit-reveal deliberation room and return its live `board_url`.
+        """Create a new commit-reveal deliberation room and return `board_url` + `translator_brief`.
 
-        All participants, roles/lenses, stances, and model labels are supplied dynamically by the
-        caller. Declare `threat_model` and `non_goals` upfront to prevent defensive over-engineering.
+        Keep `topic` neutral and minimal. `context_paths` are optional non-binding starting hints
+        only (never an exploration boundary). Set `translation_lang` (default "zh-CN", "" to
+        disable) to receive a ready-to-use `translator_brief` for injecting an isolated
+        side-channel translator sub-agent using the caller's own model ID.
         """
         created = ledger.create_room(
             title=title,
@@ -111,6 +131,7 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             threat_model=threat_model,
             non_goals=non_goals,
             max_claim_rounds=max_claim_rounds,
+            translation_lang=translation_lang,
             anonymous=anonymous,
             rubric=rubric,
             max_rounds=max_rounds,
@@ -309,6 +330,54 @@ def create_server(store: DeliberationStore | None = None) -> MCPServer:
             room_id=room_id,
             chair_notes=chair_notes,
             allow_unexamined=allow_unexamined,
+        )
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def room_translation_pull(
+        room_id: str,
+        target_lang: str = "",
+        include_blind: bool = True,
+        limit: int = 40,
+        wait_seconds: float = 0.0,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Pull untranslated/stale entries for an external isolated side-channel translator sub-agent.
+
+        Automatically skips entries already written in the target language (unless `force=True`).
+        Set `wait_seconds` (up to 30s) so a long-lived translator sub-agent can wait cleanly for
+        new commits/actions without busy-polling or shell sleeps.
+        """
+        clamped_wait = max(0.0, min(float(wait_seconds), 30.0))
+        deadline = time.monotonic() + clamped_wait
+        while True:
+            result = ledger.pull_pending_translations(
+                room_id=room_id,
+                target_lang=target_lang,
+                include_blind=include_blind,
+                limit=limit,
+                force=force,
+            )
+            if result["pending"] or result["room_finalized"] or time.monotonic() >= deadline:
+                return result
+            await asyncio.sleep(0.4)
+
+    @mcp.tool(annotations=WRITE_OP)
+    def room_translation_push(
+        room_id: str,
+        items: list[TranslationItemInput],
+        target_lang: str = "",
+        translator_model: str = "",
+    ) -> dict[str, Any]:
+        """Store side-channel translation overlays for the human Web UI without polluting peer views.
+
+        Bumps only `translation_seq` (triggers Web UI SSE push) and never alters `rooms.seq` or
+        original claim/action text seen by peer agents.
+        """
+        return ledger.save_translations(
+            room_id=room_id,
+            items=items,
+            target_lang=target_lang,
+            translator_model=translator_model,
         )
 
     return mcp

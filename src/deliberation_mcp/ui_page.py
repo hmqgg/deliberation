@@ -403,6 +403,39 @@ UI_HTML = r"""<!doctype html>
   th { font-size: 11.5px; color: var(--muted); font-weight: 650; }
   td.num, th.num { text-align: right; font-family: var(--mono); }
 
+  .orig-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+    font-weight: 400;
+    opacity: 0.85;
+  }
+  .orig-inline {
+    font-size: 11.5px;
+    color: var(--muted);
+    font-weight: 400;
+    opacity: 0.85;
+  }
+  .lang-seg {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    overflow: hidden;
+    background: var(--surface-2);
+  }
+  .lang-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 4px 8px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .lang-btn.active {
+    background: var(--primary-bg);
+    color: var(--primary);
+  }
   .toast {
     position: fixed;
     top: 16px;
@@ -515,6 +548,7 @@ const STATE = {
   currentRoomId: null,
   snapshot: null,
   godMode: false,
+  langMode: localStorage.getItem("delib_lang_mode") || "zh",
   trackFilter: "all",
   consensusFilter: "all",
   expanded: new Set(),
@@ -527,6 +561,37 @@ function esc(v) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function pickText(orig, tr) {
+  const o = String(orig ?? "");
+  const t = typeof tr === "string" ? tr.trim() : "";
+  if (STATE.langMode !== "orig" && t) return t;
+  return o;
+}
+
+function renderText(orig, tr, inline = false) {
+  const o = String(orig ?? "");
+  const t = typeof tr === "string" ? tr.trim() : "";
+  if (STATE.langMode === "orig" || !t || t === o) return esc(o);
+  if (STATE.langMode === "zh") return esc(t);
+  if (inline) return `${esc(t)} <span class="orig-inline">(${esc(o)})</span>`;
+  return `${esc(t)}<div class="orig-sub">${esc(o)}</div>`;
+}
+
+function translationStatusPill(s) {
+  if (!s.translation_lang || !s.translation_status) return "";
+  const st = s.translation_status;
+  const totalNeed = (st.translated_count || 0) + (st.pending_count || 0);
+  if (totalNeed === 0) {
+    return `<span class="pill">译 ${esc(s.translation_lang)} · 原文已为中文</span>`;
+  }
+  const models = (st.translator_models || []).join(", ");
+  const who = models ? ` · ${models}` : "";
+  if (st.pending_count > 0) {
+    return `<span class="pill t-info">译 ${esc(s.translation_lang)} ${st.translated_count}/${totalNeed} 待译${esc(who)}</span>`;
+  }
+  return `<span class="pill t-success">译 ${esc(s.translation_lang)} ${st.translated_count}/${totalNeed}${esc(who)}</span>`;
 }
 
 function toast(msg) {
@@ -677,37 +742,71 @@ function renderSnapshot() {
 
   const gateHtml = s.verdict ? signoffBadge(s.verdict.signoff_status) : "";
   const liveCls = s.phase === "finalized" ? "" : "t-live";
+  const rt = s.room_translation || null;
   const scopeBits = [];
-  if (s.threat_model) scopeBits.push(`<div><strong>威胁模型：</strong>${esc(s.threat_model)}</div>`);
-  if (s.non_goals && s.non_goals.length) scopeBits.push(`<div><strong>Non-Goals：</strong>${s.non_goals.map(esc).join(" · ")}</div>`);
+  if (s.threat_model) {
+    scopeBits.push(`<div><strong>威胁模型：</strong>${renderText(s.threat_model, rt && rt.threat_model)}</div>`);
+  }
+  if (s.non_goals && s.non_goals.length) {
+    const ngTr = rt && Array.isArray(rt.non_goals) ? rt.non_goals : null;
+    const ngHtml = s.non_goals.map((g, i) => renderText(g, ngTr && ngTr[i], true)).join(" · ");
+    scopeBits.push(`<div><strong>Non-Goals：</strong>${ngHtml}</div>`);
+  }
   const scopeHtml = scopeBits.length ? `<div class="scope-box">${scopeBits.join("")}<div class="muted">拉锯熔断阈值：单条 Claim 争议达 ${s.max_claim_rounds} 轮自动升级人工裁决</div></div>` : "";
+  const trPillHtml = translationStatusPill(s);
+  const langToggleHtml = s.translation_lang ? `
+    <div class="lang-seg" title="旁路译文显示模式（不影响 Agent 原文讨论）">
+      <button class="lang-btn ${STATE.langMode === "zh" ? "active" : ""}" data-lang="zh">中文</button>
+      <button class="lang-btn ${STATE.langMode === "bilingual" ? "active" : ""}" data-lang="bilingual">双语</button>
+      <button class="lang-btn ${STATE.langMode === "orig" ? "active" : ""}" data-lang="orig">原文</button>
+    </div>
+  ` : "";
+  const hasZhAdr = Boolean(s.verdict && s.verdict.markdown_report_translated);
+  const adrBtnsHtml = s.verdict ? (
+    hasZhAdr
+      ? `<button class="btn btn-sm btn-primary" id="copyZhAdrBtn">📋 复制中文 ADR</button><button class="btn btn-sm" id="copyAdrBtn">📋 原文 ADR</button>`
+      : `<button class="btn btn-sm btn-primary" id="copyAdrBtn">📋 复制 Markdown ADR</button>`
+  ) : "";
 
   document.getElementById("roomHeader").innerHTML = `
     <div class="row-between">
       <div class="row-wrap">
-        <strong style="font-size:16px;">${esc(s.title)}</strong>
+        <strong style="font-size:16px;">${renderText(s.title, rt && rt.title, true)}</strong>
         <span class="pill mono">${esc(s.room_id)}</span>
         <span class="pill t-primary">${esc(s.mode)}</span>
         <span class="pill ${liveCls}" id="sseBadge"><span class="dot"></span>${phaseLabel(s.phase)} · seq #${s.seq}</span>
+        ${trPillHtml}
         ${gateHtml}
       </div>
       <div class="row-wrap">
+        ${langToggleHtml}
         <button class="btn btn-sm ${STATE.godMode || s.phase === "finalized" ? "active" : ""}" id="godBtn">
           👁 上帝视角：${s.identities_revealed ? "已揭晓真名" : "匿名 Seat-A/B/C"}
         </button>
-        ${s.verdict ? `<button class="btn btn-sm btn-primary" id="copyAdrBtn">📋 复制 Markdown ADR</button>` : ""}
+        ${adrBtnsHtml}
       </div>
     </div>
-    <div class="muted" style="margin-top:8px;font-size:12.5px;white-space:pre-wrap;">${esc(s.topic)}</div>
+    <div class="muted" style="margin-top:8px;font-size:12.5px;white-space:pre-wrap;">${renderText(s.topic, rt && rt.topic)}</div>
     ${scopeHtml}
   `;
+  document.querySelectorAll(".lang-btn").forEach(btn => {
+    btn.onclick = () => {
+      STATE.langMode = btn.dataset.lang;
+      localStorage.setItem("delib_lang_mode", STATE.langMode);
+      renderSnapshot();
+    };
+  });
   document.getElementById("godBtn").onclick = () => {
     STATE.godMode = !STATE.godMode;
     connectStream();
   };
   const adrBtn = document.getElementById("copyAdrBtn");
   if (adrBtn && s.verdict) {
-    adrBtn.onclick = () => copyText(s.verdict.markdown_report, "完整 Markdown ADR");
+    adrBtn.onclick = () => copyText(s.verdict.markdown_report, "完整原文 Markdown ADR");
+  }
+  const zhAdrBtn = document.getElementById("copyZhAdrBtn");
+  if (zhAdrBtn && s.verdict && s.verdict.markdown_report_translated) {
+    zhAdrBtn.onclick = () => copyText(s.verdict.markdown_report_translated, "中文 Markdown ADR");
   }
 
   // Seats
@@ -819,19 +918,22 @@ function renderClaims(s) {
       ? `<span class="tag t-primary">⚡ ${c.independent_blind_convergers}x 盲审命中 (${esc(c.merged_from_claims.join(","))})</span>`
       : "";
     const staleHtml = c.stalemate ? `<span class="tag t-danger">🛑 STALEMATE 熔断</span>` : "";
+    const tr = c.translation || null;
+    const trGrounding = tr && Array.isArray(tr.grounding_details) ? tr.grounding_details : null;
+    const trOptions = tr && Array.isArray(tr.options) ? tr.options : null;
     const pick = picks[c.claim_id] || {};
     const dimmed = c.status === "retracted" || c.status === "merged";
 
     const bodyHtml = isExp ? `
       <div class="claim-body">
-        <div class="muted" style="white-space:pre-wrap;">${esc(c.statement)}</div>
+        <div class="muted" style="white-space:pre-wrap;">${renderText(c.statement, tr && tr.statement)}</div>
         <div style="display:flex;flex-direction:column;gap:5px;">
-          ${c.grounding.map(g => `
+          ${c.grounding.map((g, gi) => `
             <div class="g-item">
               <span class="mono" style="color:var(--primary);font-weight:700;font-size:10.5px;">${esc(g.type)}</span>
               ${tierBadge(g.tier || "static")}
               <code class="mono">${esc(g.ref)}</code>
-              <span class="muted">— ${esc(g.detail)}</span>
+              <span class="muted">— ${renderText(g.detail, trGrounding && trGrounding[gi], true)}</span>
             </div>
           `).join("")}
           ${(c.corroborated_grounding || []).flatMap(mg => mg.grounding.map(g => `
@@ -846,7 +948,10 @@ function renderClaims(s) {
         ${c.options && c.options.length ? `
           <div style="display:flex;flex-direction:column;gap:4px;">
             <strong style="font-size:12px;">方案对比：</strong>
-            ${c.options.map(o => `<div class="g-item"><strong>${o.recommended ? "★ " : ""}${esc(o.option)}</strong><span class="muted">+ ${esc(o.pros || "-")} / - ${esc(o.cons || "-")}</span></div>`).join("")}
+            ${c.options.map((o, oi) => {
+              const ot = trOptions && trOptions[oi];
+              return `<div class="g-item"><strong>${o.recommended ? "★ " : ""}${renderText(o.option, ot && ot.option, true)}</strong><span class="muted">+ ${renderText(o.pros || "-", ot && ot.pros, true)} / - ${renderText(o.cons || "-", ot && ot.cons, true)}</span></div>`;
+            }).join("")}
           </div>
         ` : ""}
         ${c.actions && c.actions.length ? `
@@ -855,11 +960,11 @@ function renderClaims(s) {
               const rsn = a.challenge_reason ? `<span class="tag t-warn">${esc(a.challenge_reason)}</span>` : "";
               const ref = a.refuted_by_action_id != null ? `<span class="tag">refuted_by=#${a.refuted_by_action_id}</span>` : "";
               const aCls = a.action === "VERIFY" ? "t-success" : (a.action === "CHALLENGE" ? "t-danger" : (a.action === "MERGE_INTO" ? "t-primary" : "t-purple"));
-              return `<div class="act-row"><span class="mono muted">#${a.id}</span><span class="tag ${aCls}">${esc(a.action)}</span>${rsn}${ref}<strong>${esc(a.actor_label)}</strong><span>${esc(a.note)}</span></div>`;
+              return `<div class="act-row"><span class="mono muted">#${a.id}</span><span class="tag ${aCls}">${esc(a.action)}</span>${rsn}${ref}<strong>${esc(a.actor_label)}</strong><span>${renderText(a.note, a.note_translated, true)}</span></div>`;
             }).join("")}
           </div>
         ` : ""}
-        ${c.mitigation ? `<div style="font-size:12.5px;"><strong>缓解 / 行动：</strong><span class="muted">${esc(c.mitigation)}</span></div>` : ""}
+        ${c.mitigation ? `<div style="font-size:12.5px;"><strong>缓解 / 行动：</strong><span class="muted">${renderText(c.mitigation, tr && tr.mitigation)}</span></div>` : ""}
       </div>
     ` : "";
 
@@ -888,7 +993,7 @@ function renderClaims(s) {
               ${consensusBadge(c)}
               ${convHtml}${staleHtml}
             </div>
-            <div class="claim-title">${esc(c.title)}</div>
+            <div class="claim-title">${renderText(c.title, tr && tr.title)}</div>
           </div>
           <div style="text-align:right;font-size:11.5px;flex-shrink:0;" class="muted">
             <div>${esc(c.author_label)}</div>
@@ -966,7 +1071,8 @@ document.getElementById("copyPicksBtn").onclick = () => {
   const lines = [`[Human Sign-off for ${STATE.currentRoomId} — ${STATE.snapshot.title}]`];
   const groups = { adopt: [], modify: [], defer: [], reject: [] };
   Object.entries(picks).forEach(([cid, p]) => {
-    const title = byId[cid] ? byId[cid].title : "";
+    const claim = byId[cid];
+    const title = claim ? pickText(claim.title, claim.translation && claim.translation.title) : "";
     const note = p.note && p.note.trim() ? ` — ${p.note.trim()}` : "";
     groups[p.decision].push(`${cid} (${title})${note}`);
   });
@@ -1027,7 +1133,7 @@ function renderBottomPanels(s) {
             <strong>${esc(f.actor_label)}</strong>
             <span class="tag">${esc(f.action)}</span>
             <code class="mono">${esc(f.claim_id)}</code>
-            <span class="muted">${esc(f.note)}</span>
+            <span class="muted">${renderText(f.note, f.note_translated, true)}</span>
           </div>
         `).join("") : '<div class="muted">等待第一条质证动作...</div>'}
       </div>

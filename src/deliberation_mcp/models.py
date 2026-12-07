@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -33,6 +33,7 @@ GroundingType = Literal[
     "constraint_ref",
 ]
 SignoffStatus = Literal["GO", "CONDITIONAL_GO", "NO_GO"]
+TranslationEntityType = Literal["room", "claim", "action", "verdict"]
 
 SEVERITY_ORDER: dict[Severity, int] = {"P0": 0, "P1": 1, "P2": 2, "INFO": 3}
 TRACK_ORDER: dict[Track, int] = {"correctness": 0, "architecture": 1, "quick_win": 2}
@@ -285,3 +286,31 @@ class BatchActionInput(BaseModel):
         default=None,
         description="Optional updated mitigation (applied when author executes REFINE).",
     )
+
+
+class TranslationItemInput(BaseModel):
+    """Translated field overlay pushed by an external side-channel translator sub-agent."""
+
+    entity_type: TranslationEntityType = Field(
+        description="Target entity type: 'room', 'claim', 'action', or 'verdict'."
+    )
+    entity_id: str = Field(
+        description="Target entity ID (room_id for 'room', claim_id for 'claim', action id string for 'action', or 'final' for 'verdict')."
+    )
+    source_hash: str = Field(
+        default="",
+        description="Optional source_hash returned by room_translation_pull; stale pushes are safely skipped.",
+    )
+    fields: dict[str, Any] = Field(
+        description="Translated fields dict matching the keys returned in room_translation_pull."
+    )
+
+    @field_validator("entity_id")
+    @classmethod
+    def _validate_entity_id(cls, value: str) -> str:
+        return _strip_non_empty(value, "translation.entity_id", min_len=1)
+
+    @field_validator("source_hash")
+    @classmethod
+    def _trim_source_hash(cls, value: str) -> str:
+        return value.strip()

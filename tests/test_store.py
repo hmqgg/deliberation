@@ -15,6 +15,7 @@ from deliberation_mcp.models import (
     DeliberationError,
     Grounding,
     ParticipantSpec,
+    TranslationItemInput,
 )
 from deliberation_mcp.store import DeliberationStore
 
@@ -1020,3 +1021,180 @@ def test_cross_room_model_stats_strict_denominator_and_metrics(tmp_path: Path) -
     neon = by_model["gemini-4-neon"]
     assert neon["total_claims"] == 1
     assert neon["reviewed_claims"] == 0  # C3 had zero peer examination!
+
+
+def test_free_exploration_brief_and_side_channel_translation_overlay(tmp_path: Path) -> None:
+    store = DeliberationStore(tmp_path / "rooms.db")
+    specs = _participants()[:2]
+
+    # 1) Room with starting hints & default zh-CN side-channel translation enabled
+    created = store.create_room(
+        title="Cache Invalidation Audit",
+        topic="Evaluate write-through invalidation vs versioned keys.",
+        participants=specs,
+        context_paths=["src/cache.py"],
+    )
+    room_id = created["room_id"]
+    assert created["translation_lang"] == "zh-CN"
+    assert created["translator_brief"] is not None
+    assert "room_translation_pull" in created["translator_brief"]
+    assert "room_translation_push" in created["translator_brief"]
+
+    brief_with_hints = store.get_brief(room_id=room_id, participant_id="opus")
+    assert "NEVER an exploration boundary" in brief_with_hints["context_paths_note"]
+    assert "starting hints ONLY" in brief_with_hints["instruction"]
+
+    # Room without context_paths & translation disabled
+    no_tr = store.create_room(
+        title="全仓架构审阅",
+        topic="评估系统可维护性与演进边界。",
+        participants=specs,
+        translation_lang="",
+    )
+    assert no_tr["translator_brief"] is None
+    brief_open = store.get_brief(room_id=no_tr["room_id"], participant_id="opus")
+    assert "No file paths are restricted" in brief_open["instruction"]
+
+    # 2) Blind commit: opus writes English claim, astra writes native Chinese claim
+    store.commit_blind_review(
+        room_id=room_id,
+        participant_id="opus",
+        summary="Race condition found.",
+        claims=[
+            ClaimInput(
+                kind="RISK",
+                severity="P0",
+                track="correctness",
+                title="Stale read repopulates deleted key",
+                statement="Concurrent read misses during DB commit can repopulate stale data.",
+                grounding=[
+                    Grounding(
+                        type="code_ref",
+                        ref="src/cache.py:42",
+                        detail="Unversioned delete followed by concurrent set",
+                        tier="static",
+                    )
+                ],
+                mitigation="Use immutable versioned cache keys.",
+            )
+        ],
+    )
+
+    # During blind lock, non-god-mode snapshot must NOT leak hidden blind claim counts
+    snap_locked = store.get_viewer_snapshot(room_id=room_id, god_mode=False)
+    assert snap_locked["claims_visible"] is False
+    assert snap_locked["translation_status"]["pending_count"] == 1  # only room metadata!
+
+    # Native Chinese claim by astra auto-unlocks room and should be skipped as native zh-CN
+    store.commit_blind_review(
+        room_id=room_id,
+        participant_id="astra",
+        summary="缓存命中与监控建议",
+        claims=[
+            ClaimInput(
+                kind="RISK",
+                severity="P2",
+                track="quick_win",
+                title="补充 `cache_miss` 指标监控",
+                statement="当前 `src/cache.py:10` 未统计缓存穿透率，建议增加计数埋点。",
+                grounding=[
+                    Grounding(
+                        type="code_ref",
+                        ref="src/cache.py:10",
+                        detail="缺少计数埋点",
+                        tier="static",
+                    )
+                ],
+                mitigation="补充 Prometheus 计数指标。",
+            )
+        ],
+    )
+
+    pulled = store.pull_pending_translations(room_id=room_id)
+    assert pulled["target_lang"] == "zh-CN"
+    assert pulled["status"]["skipped_native_count"] == 1  # C2 already Chinese!
+    pending_keys = {(p["entity_type"], p["entity_id"]) for p in pulled["pending"]}
+    assert pending_keys == {("room", room_id), ("claim", "C1")}
+
+    seq_before = store.get_room_seq(room_id)
+    assert seq_before is not None
+
+    c1_item = next(p for p in pulled["pending"] if p["entity_id"] == "C1")
+    room_item = next(p for p in pulled["pending"] if p["entity_type"] == "room")
+    saved = store.save_translations(
+        room_id=room_id,
+        translator_model="gemini-4-neon",
+        items=[
+            TranslationItemInput(
+                entity_type="room",
+                entity_id=room_id,
+                source_hash=room_item["source_hash"],
+                fields={
+                    "title": "缓存失效方案审阅",
+                    "topic": "评估直写失效与版本化键的取舍。",
+                },
+            ),
+            TranslationItemInput(
+                entity_type="claim",
+                entity_id="C1",
+                source_hash=c1_item["source_hash"],
+                fields={
+                    "title": "并发读回填已删除的旧缓存键",
+                    "statement": "数据库提交期间的并发读未命中可能把旧数据回填进缓存。",
+                    "mitigation": "改用不可变的版本化缓存键。",
+                    "grounding_details": ["无版本删除后遭遇并发写入"],
+                },
+            ),
+        ],
+    )
+    assert saved["saved"] == 2
+    assert saved["stale_skipped"] == 0
+
+    # rooms.seq MUST NOT change (peer incremental reads unaffected), ONLY translation_seq bumps!
+    seq_after = store.get_room_seq(room_id)
+    assert seq_after is not None
+    assert seq_after[0] == seq_before[0]
+    assert seq_after[2] == seq_before[2] + 1
+
+    # Peer agent board MUST still receive unmodified original English text!
+    board = store.get_board(room_id=room_id, participant_id="astra")
+    c1_board = next(c for c in board["claims"] if c["claim_id"] == "C1")
+    assert c1_board["title"] == "Stale read repopulates deleted key"
+
+    # Human viewer snapshot receives matched Chinese overlay!
+    snap = store.get_viewer_snapshot(room_id=room_id, god_mode=False)
+    assert snap["room_translation"]["title"] == "缓存失效方案审阅"
+    c1_snap = next(c for c in snap["claims"] if c["claim_id"] == "C1")
+    assert c1_snap["translation"]["title"] == "并发读回填已删除的旧缓存键"
+    assert c1_snap["translation"]["translator_model"] == "gemini-4-neon"
+    assert snap["translation_status"]["pending_count"] == 0
+    assert snap["translation_status"]["translated_count"] == 2
+
+    # 3) REFINE updates C1 mitigation -> source_hash changes -> re-queued & stale push skipped!
+    store.act_on_claim(
+        room_id=room_id,
+        participant_id="opus",
+        claim_id="C1",
+        action="REFINE",
+        note="Clarified TTL bound alongside versioned keys.",
+        updated_mitigation="Use immutable versioned cache keys with 15m TTL.",
+    )
+    stale_res = store.save_translations(
+        room_id=room_id,
+        translator_model="gemini-4-neon",
+        items=[
+            TranslationItemInput(
+                entity_type="claim",
+                entity_id="C1",
+                source_hash=c1_item["source_hash"],  # old hash!
+                fields={"title": "旧译文不应覆盖"},
+            )
+        ],
+    )
+    assert stale_res["saved"] == 0
+    assert stale_res["stale_skipped"] == 1
+
+    pulled_after_refine = store.pull_pending_translations(room_id=room_id)
+    pending_keys2 = {(p["entity_type"], p["entity_id"]) for p in pulled_after_refine["pending"]}
+    assert ("claim", "C1") in pending_keys2
+    assert any(et == "action" for et, _ in pending_keys2)

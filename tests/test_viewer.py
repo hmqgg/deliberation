@@ -15,7 +15,12 @@ from pathlib import Path
 
 from starlette.testclient import TestClient
 
-from deliberation_mcp.models import ClaimInput, Grounding, ParticipantSpec
+from deliberation_mcp.models import (
+    ClaimInput,
+    Grounding,
+    ParticipantSpec,
+    TranslationItemInput,
+)
 from deliberation_mcp.store import DeliberationStore
 from deliberation_mcp.viewer import (
     _viewer_state_path,
@@ -157,6 +162,36 @@ def test_lazy_single_instance_viewer_and_live_sse_push(tmp_path: Path, monkeypat
             snap2 = json.loads(second_data)
             assert snap2["seq"] >= 1
             assert snap2["progress"]["blind_committed"] == 1
+
+            # Side-channel translation push must ALSO trigger live SSE push without changing seq!
+            seq_before_tr = snap2["seq"]
+            pulled = store.pull_pending_translations(room_id=room_id)
+            room_item = next(p for p in pulled["pending"] if p["entity_type"] == "room")
+            store.save_translations(
+                room_id=room_id,
+                translator_model="gemini-4-neon",
+                items=[
+                    TranslationItemInput(
+                        entity_type="room",
+                        entity_id=room_id,
+                        source_hash=room_item["source_hash"],
+                        fields={
+                            "title": "看板测试房间",
+                            "topic": "验证只读 Web UI、上帝视角与实时 SSE 推送。",
+                        },
+                    )
+                ],
+            )
+            third_data = ""
+            for raw in resp:
+                line = raw.decode("utf-8").strip()
+                if line.startswith("data: "):
+                    third_data = line[6:]
+                    break
+            snap3 = json.loads(third_data)
+            assert snap3["seq"] == seq_before_tr
+            assert snap3["translation_seq"] >= 1
+            assert snap3["room_translation"]["title"] == "看板测试房间"
     finally:
         try:
             os.kill(pid, signal.SIGTERM)

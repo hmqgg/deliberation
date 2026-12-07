@@ -11,6 +11,7 @@ import asyncio
 import fcntl
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -63,16 +64,26 @@ def _viewer_lock_path(db_path: Path) -> Path:
     return db_path.parent / "viewer.lock"
 
 
-def _probe_health(port: int, expected_db: str) -> bool:
+def _fetch_health(port: int) -> dict[str, Any] | None:
     url = f"http://127.0.0.1:{port}/healthz"
     try:
         with urllib.request.urlopen(url, timeout=0.4) as resp:
             if resp.status != 200:
-                return False
+                return None
             data = json.loads(resp.read().decode("utf-8"))
-            return bool(data.get("ok")) and str(data.get("db_path")) == expected_db
+            return data if isinstance(data, dict) else None
     except (OSError, ValueError, urllib.error.URLError):
-        return False
+        return None
+
+
+def _probe_health(port: int, expected_db: str) -> bool:
+    data = _fetch_health(port)
+    return (
+        data is not None
+        and bool(data.get("ok"))
+        and str(data.get("db_path")) == expected_db
+        and str(data.get("version")) == __version__
+    )
 
 
 def _pick_free_port(preferred: int = DEFAULT_VIEWER_PORT) -> int:
@@ -106,8 +117,29 @@ def ensure_viewer_running(db_path: Path | str | None = None) -> str | None:
                     try:
                         saved = json.loads(state_file.read_text(encoding="utf-8"))
                         port = int(saved.get("port", 0))
-                        if port > 0 and _probe_health(port, str(resolved_db)):
-                            return f"http://127.0.0.1:{port}"
+                        saved_pid = int(saved.get("pid", 0))
+                        if port > 0:
+                            health = _fetch_health(port)
+                            if (
+                                health is not None
+                                and bool(health.get("ok"))
+                                and str(health.get("db_path")) == str(resolved_db)
+                            ):
+                                if str(health.get("version")) == __version__:
+                                    return f"http://127.0.0.1:{port}"
+                                # Cleanly restart an older-version viewer bound to the same DB.
+                                if saved_pid > 0 and int(health.get("pid", -1)) == saved_pid:
+                                    try:
+                                        os.kill(saved_pid, signal.SIGTERM)
+                                    except OSError:
+                                        pass
+                                    stop_deadline = time.monotonic() + 1.5
+                                    while time.monotonic() < stop_deadline:
+                                        try:
+                                            os.kill(saved_pid, 0)
+                                        except (ProcessLookupError, PermissionError):
+                                            break
+                                        time.sleep(0.05)
                     except (OSError, ValueError):
                         pass
 
@@ -242,7 +274,7 @@ def create_viewer_app(
 
         async def _events() -> AsyncIterator[bytes]:
             state["active_streams"] += 1
-            last_marker: tuple[int, str] | None = None
+            last_marker: tuple[int, str, int] | None = None
             last_ping = time.monotonic()
             try:
                 while True:

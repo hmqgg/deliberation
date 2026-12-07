@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import secrets
 import sqlite3
 import time
@@ -52,6 +53,8 @@ from deliberation_mcp.models import (
     SignoffStatus,
     Stance,
     Track,
+    TranslationEntityType,
+    TranslationItemInput,
     VerificationTier,
 )
 
@@ -68,6 +71,8 @@ CREATE TABLE IF NOT EXISTS rooms (
     threat_model TEXT NOT NULL DEFAULT '',
     non_goals_json TEXT NOT NULL DEFAULT '[]',
     max_claim_rounds INTEGER NOT NULL DEFAULT 4,
+    translation_lang TEXT NOT NULL DEFAULT 'zh-CN',
+    translation_seq INTEGER NOT NULL DEFAULT 0,
     anonymous INTEGER NOT NULL,
     phase TEXT NOT NULL,
     max_rounds INTEGER NOT NULL,
@@ -150,9 +155,23 @@ CREATE TABLE IF NOT EXISTS actions (
     FOREIGN KEY (room_id, claim_id) REFERENCES claims(room_id, claim_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS translations (
+    room_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    target_lang TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    fields_json TEXT NOT NULL,
+    translator_model TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (room_id, entity_type, entity_id, target_lang),
+    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_claims_room_seq ON claims(room_id, updated_seq);
 CREATE INDEX IF NOT EXISTS idx_actions_room_claim ON actions(room_id, claim_id, id);
 CREATE INDEX IF NOT EXISTS idx_actions_room_seq ON actions(room_id, seq);
+CREATE INDEX IF NOT EXISTS idx_translations_room_lang ON translations(room_id, target_lang);
 """
 
 # Forward-compatible column upgrades for existing local DBs created with earlier schemas.
@@ -160,6 +179,8 @@ COLUMN_UPGRADES: list[tuple[str, str, str]] = [
     ("rooms", "threat_model", "TEXT NOT NULL DEFAULT ''"),
     ("rooms", "non_goals_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("rooms", "max_claim_rounds", "INTEGER NOT NULL DEFAULT 4"),
+    ("rooms", "translation_lang", "TEXT NOT NULL DEFAULT 'zh-CN'"),
+    ("rooms", "translation_seq", "INTEGER NOT NULL DEFAULT 0"),
     ("participants", "stance", "TEXT NOT NULL DEFAULT 'neutral'"),
     ("participants", "clean_attestation_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("participants", "cross_exam_priority_ids_json", "TEXT"),
@@ -316,6 +337,120 @@ def _latin_square_order(
     rng.shuffle(ordered)
     shift = seat_index % len(ordered)
     return ordered[shift:] + ordered[:shift]
+
+
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.S)
+_INLINE_CODE_RE = re.compile(r"`[^`]+`")
+_URL_RE = re.compile(r"https?://\S+")
+_PATH_TOKEN_RE = re.compile(r"\b[\w./-]+\.[A-Za-z]{1,6}(?::\d+(?:-\d+)?)?\b")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+
+
+def _source_hash(fields: dict[str, Any]) -> str:
+    canonical = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _collect_text_leaves(value: Any, out: list[str]) -> None:
+    if isinstance(value, str):
+        if value.strip():
+            out.append(value)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_text_leaves(item, out)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_text_leaves(item, out)
+
+
+def _needs_translation(fields: dict[str, Any], target_lang: str) -> bool:
+    leaves: list[str] = []
+    _collect_text_leaves(fields, leaves)
+    raw = " ".join(leaves).strip()
+    if not raw:
+        return False
+    stripped = _FENCED_CODE_RE.sub(" ", raw)
+    stripped = _INLINE_CODE_RE.sub(" ", stripped)
+    stripped = _URL_RE.sub(" ", stripped)
+    stripped = _PATH_TOKEN_RE.sub(" ", stripped)
+    if target_lang.lower().startswith("zh"):
+        cjk = len(_CJK_RE.findall(stripped))
+        latin_words = len(_LATIN_WORD_RE.findall(stripped))
+        if latin_words < 3:
+            return False
+        if cjk >= 4 and (cjk / (cjk + latin_words)) >= 0.45:
+            return False
+        return True
+    return bool(stripped.strip())
+
+
+def _extract_room_fields(room: sqlite3.Row) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "title": str(room["title"]),
+        "topic": str(room["topic"]),
+    }
+    threat = str(room["threat_model"] or "")
+    if threat:
+        fields["threat_model"] = threat
+    non_goals: list[str] = json.loads(room["non_goals_json"] or "[]")
+    if non_goals:
+        fields["non_goals"] = non_goals
+    return fields
+
+
+def _extract_claim_fields(row: sqlite3.Row) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "title": str(row["title"]),
+        "statement": str(row["statement"]),
+    }
+    mitigation = str(row["mitigation"] or "")
+    if mitigation:
+        fields["mitigation"] = mitigation
+    options = json.loads(row["options_json"] or "[]")
+    if options:
+        fields["options"] = [
+            {
+                "option": str(o.get("option", "")),
+                "pros": str(o.get("pros", "")),
+                "cons": str(o.get("cons", "")),
+            }
+            for o in options
+        ]
+    grounding = json.loads(row["grounding_json"] or "[]")
+    if grounding:
+        fields["grounding_details"] = [str(g.get("detail", "")) for g in grounding]
+    return fields
+
+
+def _extract_action_fields(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    return {"note": str(row["note"])}
+
+
+def _extract_verdict_fields(verdict: dict[str, Any]) -> dict[str, Any]:
+    return {"markdown_report": str(verdict.get("markdown_report") or "")}
+
+
+def _build_translator_brief(room_id: str, target_lang: str) -> str:
+    return (
+        f"You are an ISOLATED side-channel translator sub-agent for deliberation room `{room_id}` "
+        f"(target language: `{target_lang}`).\n"
+        "Strict isolation rules:\n"
+        "- Do NOT inspect code, do NOT review/judge claims, and do NOT call room_board, "
+        "room_commit_blind, or room_act.\n"
+        f"- Loop: call `room_translation_pull(room_id='{room_id}', target_lang='{target_lang}', "
+        "wait_seconds=20)`.\n"
+        "- For each item in `pending`, translate the natural-language prose in `fields` faithfully "
+        f"into natural, concise `{target_lang}` while preserving code identifiers, file paths, "
+        "symbol names, CLI commands, UPPER_SNAKE error codes, JSON keys, and list lengths verbatim.\n"
+        f"- Save translations with `room_translation_push(room_id='{room_id}', "
+        f"target_lang='{target_lang}', translator_model='<your model id>', items=[...])`, "
+        "passing each item's `entity_type`, `entity_id`, `source_hash`, and translated `fields`.\n"
+        "- Stop as soon as `room_finalized=true` and `pending=[]` (or after 12 consecutive empty "
+        "waits). Reply ONLY with a single-line count (e.g. "
+        f"`Translated N items to {target_lang} for {room_id}`) — NEVER quote or summarize any "
+        "claim or action text in your reply so the caller's conversation stays completely clean."
+    )
 
 
 class DeliberationStore:
@@ -489,6 +624,7 @@ class DeliberationStore:
         threat_model: str = "",
         non_goals: list[str] | None = None,
         max_claim_rounds: int = 4,
+        translation_lang: str = "zh-CN",
         anonymous: bool = True,
         rubric: list[str] | None = None,
         max_rounds: int = 2,
@@ -520,6 +656,7 @@ class DeliberationStore:
         cleaned_paths = [p.strip() for p in (context_paths or []) if p.strip()]
         cleaned_non_goals = [g.strip() for g in (non_goals or []) if g.strip()]
         cleaned_threat = threat_model.strip()
+        cleaned_lang = translation_lang.strip()
         effective_rubric = (
             [r.strip() for r in rubric if r.strip()]
             if rubric is not None
@@ -542,8 +679,9 @@ class DeliberationStore:
                 INSERT INTO rooms (
                     id, title, topic, mode, context_paths_json, rubric_json,
                     threat_model, non_goals_json, max_claim_rounds,
+                    translation_lang, translation_seq,
                     anonymous, phase, max_rounds, seq, claim_counter, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'blind', ?, 0, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'blind', ?, 0, 0, ?)
                 """,
                 (
                     room_id,
@@ -555,6 +693,7 @@ class DeliberationStore:
                     cleaned_threat,
                     json.dumps(cleaned_non_goals, ensure_ascii=False),
                     max_claim_rounds,
+                    cleaned_lang,
                     1 if anonymous else 0,
                     max_rounds,
                     now,
@@ -570,6 +709,7 @@ class DeliberationStore:
                     (room_id, spec.id, seat, spec.role, spec.stance, spec.model),
                 )
 
+        translator_brief = _build_translator_brief(room_id, cleaned_lang) if cleaned_lang else None
         return {
             "room_id": room_id,
             "title": clean_title,
@@ -578,6 +718,7 @@ class DeliberationStore:
             "anonymous": anonymous,
             "max_rounds": max_rounds,
             "max_claim_rounds": max_claim_rounds,
+            "translation_lang": cleaned_lang,
             "threat_model": cleaned_threat,
             "non_goals": cleaned_non_goals,
             "rubric": effective_rubric,
@@ -592,11 +733,16 @@ class DeliberationStore:
                 }
                 for spec, seat in sorted(seat_assignments, key=lambda x: x[1])
             ],
+            "translator_brief": translator_brief,
             "next_step": (
-                "Share `board_url` with the human if present, then dispatch each participant "
-                "independently (do NOT share other participants' claims or seat mappings). "
-                "Instruct each to call room_brief(room_id, participant_id), investigate "
-                "independently, then call room_commit_blind(...)."
+                "1) Share `board_url` with the human if present. "
+                "2) Optional side-channel translation: inject ONE isolated translator sub-agent "
+                "using YOUR OWN current model ID (no parent history, low effort) with "
+                "`translator_brief` so English entries translate live into the Web UI without "
+                "polluting any reviewer or this conversation. "
+                "3) Dispatch each participant independently with minimal neutral instructions "
+                "(ONLY room_id + participant_id; do NOT leak your own summaries/hypotheses, "
+                "seat mappings, or restrict file paths). Let each agent explore freely."
             ),
         }
 
@@ -642,16 +788,16 @@ class DeliberationStore:
                 )
             return results
 
-    def get_room_seq(self, room_id: str) -> tuple[int, str] | None:
+    def get_room_seq(self, room_id: str) -> tuple[int, str, int] | None:
         """Ultra-lightweight poll helper used by the SSE viewer loop."""
         with self._transaction(write=False) as conn:
             row = conn.execute(
-                "SELECT seq, phase FROM rooms WHERE id = ?",
+                "SELECT seq, phase, translation_seq FROM rooms WHERE id = ?",
                 (room_id,),
             ).fetchone()
             if row is None:
                 return None
-            return int(row["seq"]), str(row["phase"])
+            return int(row["seq"]), str(row["phase"]), int(row["translation_seq"] or 0)
 
     def get_brief(self, *, room_id: str, participant_id: str) -> dict[str, Any]:
         with self._transaction(write=False) as conn:
@@ -668,6 +814,7 @@ class DeliberationStore:
             threat_model = str(room["threat_model"] or "")
             non_goals: list[str] = json.loads(room["non_goals_json"] or "[]")
             max_claim_rounds = int(room["max_claim_rounds"] or 4)
+            context_paths: list[str] = json.loads(room["context_paths_json"])
 
             scope_guard = ""
             if threat_model or non_goals:
@@ -675,6 +822,20 @@ class DeliberationStore:
                     " SCOPE FENCE (respect strictly to avoid over-engineering): "
                     + (f"threat_model='{threat_model}'. " if threat_model else "")
                     + (f"non_goals={non_goals}. " if non_goals else "")
+                )
+
+            if context_paths:
+                exploration_guard = (
+                    " EXPLORATION FREEDOM: `context_paths` are optional starting hints ONLY — "
+                    "NEVER an exploration boundary. Freely search and inspect callers, callees, "
+                    "configs, migrations, tests, and runtime paths across the entire repository. "
+                    "Treat `rubric` as a baseline, not a ceiling. "
+                )
+            else:
+                exploration_guard = (
+                    " EXPLORATION FREEDOM: No file paths are restricted — explore the entire "
+                    "repository freely and follow evidence wherever it leads. Treat `rubric` as "
+                    "a baseline, not a ceiling. "
                 )
 
             if phase == "blind":
@@ -686,7 +847,7 @@ class DeliberationStore:
                     )
                 else:
                     instruction = (
-                        f"PHASE 1 (BLIND COMMIT): {stance_note}{scope_guard}"
+                        f"PHASE 1 (BLIND COMMIT): {stance_note}{scope_guard}{exploration_guard}"
                         "Investigate independently using your own tools (inspect code, run "
                         "commands/repros, trace failure paths). Tag each grounding anchor with "
                         "honest `tier` ('static' | 'mock_test' | 'live_repro'), calibrated "
@@ -704,6 +865,7 @@ class DeliberationStore:
                 else:
                     instruction = (
                         f"PHASE 2 (ADVERSARIAL CROSS-EXAM): {stance_note}{scope_guard}"
+                        f"{exploration_guard}"
                         "Call room_board(room_id, participant_id) and room_claim_detail(...) to "
                         "inspect ALL peer claims — especially P0/P1 and unexamined claims. "
                         "RULES: (1) Only CONCEDE your own claim if counter-evidence disproves "
@@ -732,7 +894,12 @@ class DeliberationStore:
                 "threat_model": threat_model,
                 "non_goals": non_goals,
                 "max_claim_rounds": max_claim_rounds,
-                "context_paths": json.loads(room["context_paths_json"]),
+                "context_paths": context_paths,
+                "context_paths_note": (
+                    "Optional starting hints only — NEVER an exploration boundary; freely "
+                    "explore callers, callees, configs, schemas, tests, and runtime paths "
+                    "across the entire repository."
+                ),
                 "rubric": json.loads(room["rubric_json"]),
                 "your_seat": str(me["seat"]),
                 "your_role": str(me["role"]),
@@ -2401,6 +2568,233 @@ class DeliberationStore:
                 "models": models_out,
             }
 
+    def _collect_translatable_entities(
+        self,
+        conn: sqlite3.Connection,
+        room: sqlite3.Row,
+        *,
+        include_blind: bool = True,
+    ) -> list[tuple[TranslationEntityType, str, dict[str, Any], str]]:
+        room_id = str(room["id"])
+        phase = str(room["phase"])
+        entities: list[tuple[TranslationEntityType, str, dict[str, Any], str]] = []
+
+        room_fields = _extract_room_fields(room)
+        entities.append(("room", room_id, room_fields, _source_hash(room_fields)))
+
+        if phase != "blind" or include_blind:
+            claim_rows = conn.execute(
+                "SELECT * FROM claims WHERE room_id = ? ORDER BY created_seq",
+                (room_id,),
+            ).fetchall()
+            for row in claim_rows:
+                cf = _extract_claim_fields(row)
+                entities.append(("claim", str(row["claim_id"]), cf, _source_hash(cf)))
+
+            action_rows = conn.execute(
+                "SELECT * FROM actions WHERE room_id = ? ORDER BY id",
+                (room_id,),
+            ).fetchall()
+            for row in action_rows:
+                af = _extract_action_fields(row)
+                entities.append(("action", str(row["id"]), af, _source_hash(af)))
+
+        if room["verdict_json"]:
+            verdict = json.loads(room["verdict_json"])
+            vf = _extract_verdict_fields(verdict)
+            if vf["markdown_report"]:
+                entities.append(("verdict", "final", vf, _source_hash(vf)))
+
+        return entities
+
+    def _load_translations_map(
+        self,
+        conn: sqlite3.Connection,
+        room_id: str,
+        target_lang: str,
+    ) -> dict[tuple[str, str], sqlite3.Row]:
+        rows = conn.execute(
+            """
+            SELECT * FROM translations
+            WHERE room_id = ? AND target_lang = ?
+            """,
+            (room_id, target_lang),
+        ).fetchall()
+        return {(str(r["entity_type"]), str(r["entity_id"])): r for r in rows}
+
+    def _evaluate_translations(
+        self,
+        entities: list[tuple[TranslationEntityType, str, dict[str, Any], str]],
+        existing: dict[tuple[str, str], sqlite3.Row],
+        target_lang: str,
+        *,
+        force: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        pending: list[dict[str, Any]] = []
+        translated_count = 0
+        skipped_native_count = 0
+        translator_models: set[str] = set()
+
+        for entity_type, entity_id, fields, src_hash in entities:
+            cached = existing.get((entity_type, entity_id))
+            if cached is not None and str(cached["source_hash"]) == src_hash:
+                translated_count += 1
+                if cached["translator_model"]:
+                    translator_models.add(str(cached["translator_model"]))
+                continue
+            if not force and not _needs_translation(fields, target_lang):
+                skipped_native_count += 1
+                continue
+            pending.append(
+                {
+                    "entity_type": entity_type,
+                    "entity_id": entity_id,
+                    "source_hash": src_hash,
+                    "fields": fields,
+                }
+            )
+
+        status = {
+            "target_lang": target_lang,
+            "translated_count": translated_count,
+            "pending_count": len(pending),
+            "skipped_native_count": skipped_native_count,
+            "translator_models": sorted(translator_models),
+        }
+        return pending, status
+
+    def pull_pending_translations(
+        self,
+        *,
+        room_id: str,
+        target_lang: str = "",
+        include_blind: bool = True,
+        limit: int = 40,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Pull untranslated or stale entries for an external side-channel translator sub-agent."""
+        clamped_limit = max(1, min(limit, 200))
+        with self._transaction(write=False) as conn:
+            room = self._get_room(conn, room_id)
+            lang = target_lang.strip() or str(room["translation_lang"] or "zh-CN")
+            phase = str(room["phase"])
+            entities = self._collect_translatable_entities(conn, room, include_blind=include_blind)
+            existing = self._load_translations_map(conn, room_id, lang)
+            pending, status = self._evaluate_translations(entities, existing, lang, force=force)
+            batch = pending[:clamped_limit]
+
+            room_finalized = phase == "finalized"
+            if batch:
+                instruction = (
+                    f"Translate these {len(batch)} item(s) faithfully into `{lang}` while keeping "
+                    "code identifiers, file paths, symbols, commands, error codes, JSON keys, and "
+                    "list lengths intact. Call room_translation_push(...) next. NEVER echo claim "
+                    "content back into your final reply."
+                )
+            elif room_finalized:
+                instruction = (
+                    "All items are translated and this room is finalized. Exit now and reply "
+                    f"ONLY with a single-line summary (e.g. 'Translated {status['translated_count']} "
+                    f"items to {lang} for {room_id}')."
+                )
+            else:
+                instruction = (
+                    "No pending items right now and room is still active. Poll again with "
+                    "`wait_seconds=20` or exit once idle limit is reached."
+                )
+
+            return {
+                "room_id": room_id,
+                "phase": phase,
+                "room_finalized": room_finalized,
+                "target_lang": lang,
+                "seq": int(room["seq"]),
+                "translation_seq": int(room["translation_seq"] or 0),
+                "pending": batch,
+                "has_more": len(pending) > len(batch),
+                "status": status,
+                "instruction": instruction,
+            }
+
+    def save_translations(
+        self,
+        *,
+        room_id: str,
+        items: list[TranslationItemInput],
+        target_lang: str = "",
+        translator_model: str = "",
+    ) -> dict[str, Any]:
+        """Persist side-channel translation overlays without touching room seq or peer views."""
+        if not items:
+            raise DeliberationError("INVALID_INPUT", "items must contain at least one translation.")
+
+        clean_model = translator_model.strip()
+        now = time.time()
+        with self._transaction(write=True) as conn:
+            room = self._get_room(conn, room_id)
+            lang = target_lang.strip() or str(room["translation_lang"] or "zh-CN")
+            entities = self._collect_translatable_entities(conn, room, include_blind=True)
+            valid_hashes: dict[tuple[str, str], str] = {
+                (etype, eid): shash for etype, eid, _fields, shash in entities
+            }
+
+            saved = 0
+            stale_skipped = 0
+            for item in items:
+                key = (item.entity_type, item.entity_id)
+                current_hash = valid_hashes.get(key)
+                if current_hash is None:
+                    raise DeliberationError(
+                        "TRANSLATION_TARGET_NOT_FOUND",
+                        f"Entity ({item.entity_type}, {item.entity_id}) does not exist in room '{room_id}'.",
+                    )
+                if item.source_hash and item.source_hash != current_hash:
+                    stale_skipped += 1
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO translations (
+                        room_id, entity_type, entity_id, target_lang,
+                        source_hash, fields_json, translator_model, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(room_id, entity_type, entity_id, target_lang) DO UPDATE SET
+                        source_hash = excluded.source_hash,
+                        fields_json = excluded.fields_json,
+                        translator_model = excluded.translator_model,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        room_id,
+                        item.entity_type,
+                        item.entity_id,
+                        lang,
+                        current_hash,
+                        json.dumps(item.fields, ensure_ascii=False),
+                        clean_model,
+                        now,
+                    ),
+                )
+                saved += 1
+
+            t_seq = int(room["translation_seq"] or 0)
+            if saved > 0:
+                t_seq += 1
+                conn.execute(
+                    "UPDATE rooms SET translation_seq = ? WHERE id = ?",
+                    (t_seq, room_id),
+                )
+
+            existing = self._load_translations_map(conn, room_id, lang)
+            _pending, status = self._evaluate_translations(entities, existing, lang, force=False)
+            return {
+                "room_id": room_id,
+                "target_lang": lang,
+                "saved": saved,
+                "stale_skipped": stale_skipped,
+                "translation_seq": t_seq,
+                "status": status,
+            }
+
     def get_viewer_snapshot(self, *, room_id: str, god_mode: bool = False) -> dict[str, Any]:
         """Read-only snapshot tailored for the human Live Blackboard Web UI.
 
@@ -2414,6 +2808,7 @@ class DeliberationStore:
             total = len(participants)
             committed = sum(int(p["blind_committed"]) for p in participants.values())
             max_claim_rounds = int(room["max_claim_rounds"] or 4)
+            target_lang = str(room["translation_lang"] or "")
 
             seats_out: list[dict[str, Any]] = []
             for pid, p in participants.items():
@@ -2450,6 +2845,31 @@ class DeliberationStore:
             claims_out: list[dict[str, Any]] = []
             feed_out: list[dict[str, Any]] = []
             verdict = json.loads(room["verdict_json"]) if room["verdict_json"] else None
+
+            translations_map: dict[tuple[str, str], sqlite3.Row] = {}
+            translation_status: dict[str, Any] | None = None
+            if target_lang:
+                translations_map = self._load_translations_map(conn, room_id, target_lang)
+                visible_entities = self._collect_translatable_entities(
+                    conn, room, include_blind=claims_visible
+                )
+                _, translation_status = self._evaluate_translations(
+                    visible_entities, translations_map, target_lang, force=False
+                )
+
+            def _matched_translation(
+                entity_type: str, entity_id: str, fields: dict[str, Any]
+            ) -> tuple[dict[str, Any] | None, str]:
+                if not target_lang:
+                    return None, ""
+                cached = translations_map.get((entity_type, entity_id))
+                if cached is None or str(cached["source_hash"]) != _source_hash(fields):
+                    return None, ""
+                return json.loads(cached["fields_json"]), str(cached["translator_model"] or "")
+
+            room_tr, _room_tr_model = _matched_translation(
+                "room", room_id, _extract_room_fields(room)
+            )
 
             if claims_visible:
                 actions_by_claim = self._load_claim_actions(conn, room_id)
@@ -2510,6 +2930,42 @@ class DeliberationStore:
                         corroborators=corroborators,
                         committed_total=committed,
                     )
+                    claim_tr, claim_tr_model = _matched_translation(
+                        "claim", cid, _extract_claim_fields(row)
+                    )
+                    if claim_tr is not None and claim_tr_model:
+                        claim_tr = {**claim_tr, "translator_model": claim_tr_model}
+
+                    acts_out: list[dict[str, Any]] = []
+                    for a in acts:
+                        act_tr, _ = _matched_translation(
+                            "action", str(a["id"]), _extract_action_fields(a)
+                        )
+                        acts_out.append(
+                            {
+                                "id": int(a["id"]),
+                                "seq": int(a["seq"]),
+                                "actor_label": self._display_actor_label(
+                                    room,
+                                    participants,
+                                    str(a["actor_participant_id"]),
+                                    force_reveal=reveal,
+                                ),
+                                "action": str(a["action"]),
+                                "challenge_reason": a["challenge_reason"],
+                                "note": str(a["note"]),
+                                "note_translated": (
+                                    str(act_tr["note"])
+                                    if act_tr and isinstance(act_tr.get("note"), str)
+                                    else None
+                                ),
+                                "grounding": a["grounding"],
+                                "refuted_by_action_id": a["refuted_by_action_id"],
+                                "target_claim_id": a["target_claim_id"],
+                                "created_at": float(a["created_at"]),
+                            }
+                        )
+
                     claims_out.append(
                         {
                             "claim_id": cid,
@@ -2531,6 +2987,7 @@ class DeliberationStore:
                             + (1 if str(row["origin_phase"]) == "blind" and not merged_into else 0),
                             "title": str(row["title"]),
                             "statement": str(row["statement"]),
+                            "translation": claim_tr,
                             "author_label": self._display_actor_label(
                                 room, participants, author_id, force_reveal=reveal
                             ),
@@ -2541,26 +2998,7 @@ class DeliberationStore:
                             "mitigation": str(row["mitigation"]),
                             "origin_phase": str(row["origin_phase"]),
                             "peer_review_count": len(peer_reviewers),
-                            "actions": [
-                                {
-                                    "id": int(a["id"]),
-                                    "seq": int(a["seq"]),
-                                    "actor_label": self._display_actor_label(
-                                        room,
-                                        participants,
-                                        str(a["actor_participant_id"]),
-                                        force_reveal=reveal,
-                                    ),
-                                    "action": str(a["action"]),
-                                    "challenge_reason": a["challenge_reason"],
-                                    "note": str(a["note"]),
-                                    "grounding": a["grounding"],
-                                    "refuted_by_action_id": a["refuted_by_action_id"],
-                                    "target_claim_id": a["target_claim_id"],
-                                    "created_at": float(a["created_at"]),
-                                }
-                                for a in acts
-                            ],
+                            "actions": acts_out,
                         }
                     )
 
@@ -2580,6 +3018,9 @@ class DeliberationStore:
                     (room_id,),
                 ).fetchall()
                 for a in recent_rows:
+                    act_tr, _ = _matched_translation(
+                        "action", str(a["id"]), _extract_action_fields(a)
+                    )
                     feed_out.append(
                         {
                             "id": int(a["id"]),
@@ -2594,14 +3035,39 @@ class DeliberationStore:
                                 force_reveal=reveal,
                             ),
                             "note": str(a["note"]),
+                            "note_translated": (
+                                str(act_tr["note"])
+                                if act_tr and isinstance(act_tr.get("note"), str)
+                                else None
+                            ),
                             "created_at": float(a["created_at"]),
                         }
                     )
+
+            verdict_out: dict[str, Any] | None = None
+            if verdict:
+                v_tr, _ = _matched_translation("verdict", "final", _extract_verdict_fields(verdict))
+                verdict_out = {
+                    "signoff_status": verdict["signoff_status"],
+                    "borda_priority_ranking": verdict.get("borda_priority_ranking", []),
+                    "decision_votes": verdict.get("decision_votes", {}),
+                    "telemetry": verdict.get("telemetry", {}),
+                    "markdown_report": verdict.get("markdown_report", ""),
+                    "markdown_report_translated": (
+                        str(v_tr["markdown_report"])
+                        if v_tr and isinstance(v_tr.get("markdown_report"), str)
+                        else None
+                    ),
+                }
 
             return {
                 "room_id": room_id,
                 "title": str(room["title"]),
                 "topic": str(room["topic"]),
+                "room_translation": room_tr,
+                "translation_lang": target_lang,
+                "translation_seq": int(room["translation_seq"] or 0),
+                "translation_status": translation_status,
                 "mode": str(room["mode"]),
                 "phase": phase,
                 "anonymous": bool(room["anonymous"]),
@@ -2624,15 +3090,7 @@ class DeliberationStore:
                 "seats": seats_out,
                 "claims": claims_out,
                 "recent_feed": feed_out,
-                "verdict": {
-                    "signoff_status": verdict["signoff_status"],
-                    "borda_priority_ranking": verdict.get("borda_priority_ranking", []),
-                    "decision_votes": verdict.get("decision_votes", {}),
-                    "telemetry": verdict.get("telemetry", {}),
-                    "markdown_report": verdict.get("markdown_report", ""),
-                }
-                if verdict
-                else None,
+                "verdict": verdict_out,
             }
 
 
