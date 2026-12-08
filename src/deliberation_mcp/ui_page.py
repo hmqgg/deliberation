@@ -490,7 +490,8 @@ UI_HTML = r"""<!doctype html>
   .standby p { margin: 0; font-size: 13px; color: var(--mut); max-width: 440px; }
 
   /* FLEET LEADERBOARD (STATS VIEW) */
-  .lb-top { display: grid; grid-template-columns: minmax(0, 1fr) 500px; gap: 14px; margin-bottom: 14px; }
+  .lb-top { display: grid; grid-template-columns: minmax(0, 1fr) 560px; gap: 14px; margin-bottom: 14px; }
+  .lb-kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
   .lb-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
   .podium { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
   .ace { display: flex; flex-direction: column; gap: 10px; }
@@ -498,26 +499,21 @@ UI_HTML = r"""<!doctype html>
   .ace-rank { font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: 1.5px; color: var(--ac); }
   .ace-name { font-family: var(--mono); font-size: 15px; font-weight: 800; color: #f7fcff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ace-sub { font-family: var(--mono); font-size: 11px; color: var(--mut); margin-top: 2px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-  .ace-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .ace-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
   .ace-stat { background: #081828; border: 1px solid #154059; padding: 6px 8px; }
-  .ace-stat b { display: block; font-family: var(--mono); font-size: 15px; font-weight: 800; color: var(--fg); line-height: 1.2; }
+  .ace-stat b { display: block; font-family: var(--mono); font-size: 14.5px; font-weight: 800; color: var(--fg); line-height: 1.2; }
   .ace-stat span { display: block; font-size: 10.5px; color: var(--mut); margin-top: 2px; }
 
   .tbl-wrap { overflow-x: auto; }
-  .lb-tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 1120px; }
-  .rare-cell { font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: nowrap; }
-  .rare-cell b { color: var(--fg); font-weight: 700; }
-  .rare-cell .hi-v { color: var(--vio); font-weight: 800; }
-  .rare-cell .hi-m { color: var(--mg); font-weight: 800; }
-  .rare-cell .hi-c { color: var(--cy); font-weight: 800; }
+  .lb-tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 1220px; }
   .lb-tbl th {
-    font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: 1px;
+    font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .8px;
     color: var(--cy); text-transform: uppercase; text-align: right;
-    padding: 9px 8px; border-bottom: 1px solid #1c5b78; white-space: nowrap;
+    padding: 9px 7px; border-bottom: 1px solid #1c5b78; white-space: nowrap;
   }
   .lb-tbl th:first-child, .lb-tbl th:nth-child(2) { text-align: left; }
   .lb-tbl td {
-    padding: 9px 8px; border-bottom: 1px dashed #133f57; text-align: right;
+    padding: 9px 7px; border-bottom: 1px dashed #133f57; text-align: right;
     vertical-align: middle; font-variant-numeric: tabular-nums; white-space: nowrap;
   }
   .lb-tbl td:first-child, .lb-tbl td:nth-child(2) { text-align: left; }
@@ -557,7 +553,7 @@ UI_HTML = r"""<!doctype html>
   .crown { color: #ffd166; font-weight: 800; }
   .crown::before { content: "👑 "; font-size: 11px; }
   .ci-txt { display: block; font-family: var(--mono); font-size: 9.5px; color: var(--dim); margin-top: 2px; white-space: nowrap; }
-  .mbar { display: inline-block; width: 38px; height: 5px; background: #0c2b3d; vertical-align: middle; margin-right: 5px; overflow: hidden; }
+  .mbar { display: inline-block; width: 32px; height: 5px; background: #0c2b3d; vertical-align: middle; margin-right: 5px; overflow: hidden; }
   .mbar i { display: block; height: 100%; background: var(--bc, var(--ok)); box-shadow: 0 0 6px var(--bc, var(--ok)); }
   .branch { font-family: var(--mono); color: var(--dim); margin: 0 8px 0 28px; }
 
@@ -580,7 +576,7 @@ UI_HTML = r"""<!doctype html>
     .clock-box { flex-direction: row; align-items: center; justify-content: space-between; text-align: left; }
     .stage { grid-template-columns: 1fr; }
     .radar-shell { width: 320px; height: 300px; }
-    .kpis { grid-template-columns: repeat(2, 1fr); }
+    .kpis, .lb-kpis { grid-template-columns: repeat(2, 1fr); }
     .ace-grid { grid-template-columns: repeat(2, 1fr); }
     .sync-grid { grid-template-columns: 1fr; }
   }
@@ -774,12 +770,13 @@ function crownSets(models) {
   return {
     agreement: best(m => m.agreement_rate, true, false),
     contested: best(m => m.reviewed_points > 0 ? m.contested_rate : null, false, true),
+    falsified: best(m => m.reviewed_points > 0 ? m.withdrawal_rate : null, false, true),
     overreaction: best(m => m.total_points > 0 ? m.overreaction_rate : null, false, true),
+    blind: best(m => m.blind_points > 0 ? m.blind_hit_rate : (m.blind_hits > 0 ? m.blind_hits : null), true, false),
     avgAgrees: best(m => m.avg_peer_agrees, true, false),
     challenge: best(m => m.replies_total > 0 ? m.challenge_rate : null, true, false),
+    upheld: best(m => m.challenges_issued > 0 ? m.challenge_upheld_rate : null, true, false),
     refine: best(m => m.replies_total > 0 ? m.refine_rate : null, true, false),
-    blind: best(m => m.blind_hits, true, false),
-    upheld: best(m => m.challenges_upheld > 0 ? m.challenge_upheld_rate : null, true, false),
   };
 }
 
@@ -789,18 +786,6 @@ function tagColor(t) {
   if (s.includes('factual') || s.includes('retract') || s.includes('refut') || s.includes('证伪') || s.includes('撤回')) return '#ff2bd6';
   if (s.includes('blind') || s.includes('dup') || s.includes('盲审')) return '#a970ff';
   return '#00e5ff';
-}
-
-function renderRareCell(row, crowns, modelObj) {
-  const bVal = row.blind_hits || 0;
-  const wVal = row.withdrawn_points || 0;
-  const uVal = row.challenges_upheld || 0;
-  const iVal = row.challenges_issued || 0;
-  const bHtml = modelObj && crowns.blind.has(modelObj.model) ? `<span class="crown">${bVal}</span>` : `<span class="${bVal ? 'hi-v' : ''}">${bVal}</span>`;
-  const wHtml = `<span class="${wVal ? 'hi-m' : ''}">${wVal}</span>`;
-  const uTxt = `${uVal}/${iVal}`;
-  const uHtml = modelObj && crowns.upheld.has(modelObj.model) ? `<span class="crown">${uTxt}</span>` : `<span class="${uVal ? 'hi-c' : ''}">${uTxt}</span>`;
-  return `<div class="rare-cell" title="独立盲审命中（merge_into / blind_overlap）· 事实证伪或撤回（withdraw / factual_error）· 有效质疑命中">盲审 ${bHtml} · 证伪 ${wHtml} · 命中 ${uHtml}</div>`;
 }
 
 function renderStatsView() {
@@ -823,8 +808,10 @@ function renderStatsView() {
     const init = String(m.model || '?').replace(/^[^a-zA-Z0-9]+/, '').charAt(0).toUpperCase() || '?';
     const agr = m.agreement_rate != null ? `${m.agreement_rate}%` : '—';
     const con = m.contested_rate != null ? `${m.contested_rate}%` : '—';
+    const fal = m.withdrawal_rate != null ? `${m.withdrawal_rate}%` : '—';
     const ovr = m.overreaction_rate != null ? `${m.overreaction_rate}%` : '—';
-    const chRate = m.challenge_rate != null ? `${m.challenge_rate}%` : '0%';
+    const bld = m.blind_hit_rate != null ? `${m.blind_hit_rate}%` : `${m.blind_hits || 0}`;
+    const uph = m.challenge_upheld_rate != null ? `${m.challenge_upheld_rate}%` : '—';
     const filled = Math.round(((m.agreement_rate || 0) / 100) * 12);
     const effs = (m.reasoning_efforts || []).map(e => `<span class="eff-tag ${esc(e.reasoning_effort)}">${esc(e.reasoning_effort)}</span>`).join('');
     return `<div class="frame ace" style="--accent:${pc};--ac:${pc}">
@@ -846,8 +833,10 @@ function renderStatsView() {
       <div class="ace-grid">
         <div class="ace-stat"><b style="color:var(--ok)">${agr}</b><span>共识率</span></div>
         <div class="ace-stat"><b style="color:var(--mg)">${con}</b><span>被质疑率</span></div>
+        <div class="ace-stat"><b style="color:#ff5478">${fal}</b><span>证伪率</span></div>
         <div class="ace-stat"><b style="color:#ff8a3d">${ovr}</b><span>过度反应</span></div>
-        <div class="ace-stat"><b style="color:var(--am)">${chRate}</b><span>质疑火力</span></div>
+        <div class="ace-stat"><b style="color:var(--vio)">${bld}</b><span>盲审合并</span></div>
+        <div class="ace-stat"><b style="color:var(--cy)">${uph}</b><span>质疑命中率</span></div>
       </div>
     </div>`;
   }).join('')}</div>` : '';
@@ -866,55 +855,65 @@ function renderStatsView() {
       : (efforts.length === 1 ? `<span class="eff-tag ${esc(efforts[0].reasoning_effort)}">${esc(efforts[0].reasoning_effort)}</span>` : '');
     const agrTxt = m.agreement_rate != null ? `${m.agreement_rate}%` : '—';
     const conTxt = m.contested_rate != null ? `${m.contested_rate}%` : '—';
+    const falTxt = m.withdrawal_rate != null ? `${m.withdrawal_rate}%` : '—';
     const ovrTxt = m.overreaction_rate != null ? `${m.overreaction_rate}%` : '—';
+    const bldPct = m.blind_hit_rate != null ? m.blind_hit_rate : 0;
+    const bldTxt = m.blind_hit_rate != null ? `${m.blind_hit_rate}%` : '—';
     const avgTxt = m.avg_peer_agrees != null ? m.avg_peer_agrees.toFixed(2) : '—';
     const chTxt = m.replies_total > 0 ? `${m.challenge_rate}%` : '—';
+    const uphPct = m.challenge_upheld_rate != null ? m.challenge_upheld_rate : 0;
+    const uphTxt = m.challenge_upheld_rate != null ? `${m.challenge_upheld_rate}%` : '—';
     const rfTxt = m.replies_total > 0 ? `${m.refine_rate}%` : '—';
     const tagTip = Object.entries(m.tags_received || {}).map(([k, v]) => `${k}×${v}`).join(', ');
     const parent = `<tr class="m-row ${canExp ? 'exp' : ''}" ${canExp ? `data-model="${esc(m.model)}"` : ''}>
       <td class="rk-num">#${String(idx + 1).padStart(2, '0')}</td>
       <td><div class="m-cell">${lead}<span class="m-hex" style="background:${mc}">${esc(init)}</span><b class="mono">${esc(m.model)}</b>${effPill}${!m.sufficient_sample ? `<span class="low-tag">小样本</span>` : ''}</div></td>
-      <td class="mono">${m.rooms_participated}</td>
-      <td class="mono"><b>${m.reviewed_points}</b> <span style="color:var(--dim)">/ ${m.total_points}</span></td>
+      <td class="mono"><b>${m.rooms_participated} 场</b><span class="ci-txt">${m.reviewed_points} / ${m.total_points} 点</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--ok)"><i style="width:${m.agreement_rate || 0}%"></i></span>${cr('agreement', m, `<b>${agrTxt}</b>`)}${fmtCi(m.agreement_rate_ci)}</td>
       <td class="mono"><span class="mbar" style="--bc:var(--mg)"><i style="width:${m.contested_rate || 0}%"></i></span>${cr('contested', m, `<b>${conTxt}</b>`)}${fmtCi(m.contested_rate_ci)}</td>
-      <td class="mono" title="${esc(tagTip || '结案 point_tags 标记的过度设计/过度防御占比')}"><span class="mbar" style="--bc:#ff8a3d"><i style="width:${m.overreaction_rate || 0}%"></i></span>${cr('overreaction', m, `<b>${ovrTxt}</b>`)}<span class="ci-txt">${m.overreaction_points || 0} / ${m.total_points} 点</span></td>
+      <td class="mono"><span class="mbar" style="--bc:#ff5478"><i style="width:${m.withdrawal_rate || 0}%"></i></span>${cr('falsified', m, `<b>${falTxt}</b>`)}<span class="ci-txt">${m.withdrawn_points || 0} / ${m.reviewed_points} 点</span></td>
+      <td class="mono" title="${esc(tagTip || '过度设计/过度防御占比')}"><span class="mbar" style="--bc:#ff8a3d"><i style="width:${m.overreaction_rate || 0}%"></i></span>${cr('overreaction', m, `<b>${ovrTxt}</b>`)}<span class="ci-txt">${m.overreaction_points || 0} / ${m.total_points} 点</span></td>
+      <td class="mono"><span class="mbar" style="--bc:var(--vio)"><i style="width:${bldPct}%"></i></span>${cr('blind', m, `<b>${bldTxt}</b>`)}<span class="ci-txt">${m.blind_hits || 0} / ${m.blind_points || 0} 盲审</span></td>
       <td class="mono">${cr('avgAgrees', m, `<b>${avgTxt}</b>`)}<span class="ci-txt">赞同 ${m.peer_agrees_received} 次</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--am)"><i style="width:${m.challenge_rate || 0}%"></i></span>${cr('challenge', m, `<b>${chTxt}</b>`)}<span class="ci-txt">${m.challenge_replies_issued} / ${m.replies_total} 回复</span></td>
-      <td class="mono"><span class="mbar" style="--bc:var(--cy)"><i style="width:${m.refine_rate || 0}%"></i></span>${cr('refine', m, `<b>${rfTxt}</b>`)}<span class="ci-txt">${m.refines_issued} / ${m.replies_total} 回复</span></td>
-      <td>${renderRareCell(m, crowns, m)}</td>
+      <td class="mono"><span class="mbar" style="--bc:var(--cy)"><i style="width:${uphPct}%"></i></span>${cr('upheld', m, `<b>${uphTxt}</b>`)}<span class="ci-txt">${m.challenges_upheld} / ${m.challenges_issued} 质疑</span></td>
+      <td class="mono"><span class="mbar" style="--bc:#38bdf8"><i style="width:${m.refine_rate || 0}%"></i></span>${cr('refine', m, `<b>${rfTxt}</b>`)}<span class="ci-txt">${m.refines_issued} / ${m.replies_total} 回复</span></td>
     </tr>`;
     if (!isExp) return parent;
     return parent + efforts.map((e, ei) => {
       const last = ei === efforts.length - 1;
       const eAgr = e.agreement_rate != null ? `${e.agreement_rate}%` : '—';
       const eCon = e.contested_rate != null ? `${e.contested_rate}%` : '—';
+      const eFal = e.withdrawal_rate != null ? `${e.withdrawal_rate}%` : '—';
       const eOvr = e.overreaction_rate != null ? `${e.overreaction_rate}%` : '—';
+      const eBld = e.blind_hit_rate != null ? `${e.blind_hit_rate}%` : '—';
       const eAvg = e.avg_peer_agrees != null ? e.avg_peer_agrees.toFixed(2) : '—';
       const eCh = e.replies_total > 0 ? `${e.challenge_rate}%` : '—';
+      const eUph = e.challenge_upheld_rate != null ? `${e.challenge_upheld_rate}%` : '—';
       const eRf = e.replies_total > 0 ? `${e.refine_rate}%` : '—';
       return `<tr class="e-row">
         <td></td>
         <td><span class="branch">${last ? '└' : '├'}</span><span class="eff-tag ${esc(e.reasoning_effort)}">${esc(e.reasoning_effort)}</span>${!e.sufficient_sample ? ` <span class="low-tag">小样本</span>` : ''}</td>
-        <td class="mono">${e.rooms_participated}</td>
-        <td class="mono">${e.reviewed_points} <span style="color:var(--dim)">/ ${e.total_points}</span></td>
+        <td class="mono">${e.rooms_participated} 场<span class="ci-txt">${e.reviewed_points} / ${e.total_points} 点</span></td>
         <td class="mono">${eAgr}${fmtCi(e.agreement_rate_ci)}</td>
         <td class="mono">${eCon}${fmtCi(e.contested_rate_ci)}</td>
+        <td class="mono">${eFal}<span class="ci-txt">${e.withdrawn_points || 0} / ${e.reviewed_points}</span></td>
         <td class="mono">${eOvr}<span class="ci-txt">${e.overreaction_points || 0} / ${e.total_points}</span></td>
+        <td class="mono">${eBld}<span class="ci-txt">${e.blind_hits || 0} / ${e.blind_points || 0}</span></td>
         <td class="mono">${eAvg}<span class="ci-txt">赞同 ${e.peer_agrees_received} 次</span></td>
         <td class="mono">${eCh}<span class="ci-txt">${e.challenge_replies_issued} / ${e.replies_total}</span></td>
+        <td class="mono">${eUph}<span class="ci-txt">${e.challenges_upheld} / ${e.challenges_issued}</span></td>
         <td class="mono">${eRf}<span class="ci-txt">${e.refines_issued} / ${e.replies_total}</span></td>
-        <td>${renderRareCell(e, crowns, null)}</td>
       </tr>`;
     }).join('');
-  }).join('') : `<tr><td colspan="11" style="text-align:center;padding:34px 12px;color:var(--mut)">暂无已复核历史战绩 — 当有房间进入公开交锋或结案后，这里会自动统计每个模型与不同思考强度的实战表现。</td></tr>`;
+  }).join('') : `<tr><td colspan="12" style="text-align:center;padding:34px 12px;color:var(--mut)">暂无已复核历史战绩 — 当有房间进入公开交锋或结案后，这里会自动统计每个模型与不同思考强度的实战表现。</td></tr>`;
 
   $('root').innerHTML = `
     <div class="lb-top">
       <div class="frame mission">
         <div class="lbl">FLEET LEADERBOARD <span>CROSS-ROOM EMPIRICAL TELEMETRY</span></div>
         <h1>模型统计与实战排行榜</h1>
-        <p class="topic">严格口径：结构指标（共识率/被质疑率/均获背书/质疑火力/建设性补充）由 SQLite 自动派生；语义指标由结案 <code>point_tags</code> 据实归因（<code>over_engineering</code> / <code>over_defensive</code> → 过度反应率，<code>factual_error</code> → 证伪与质疑命中，<code>blind_overlap</code> → 盲审命中）。👑 仅在存在区分度时颁发。</p>
+        <p class="topic">严格口径：结构指标（共识率/被质疑率/均获背书/质疑提出率/建设性补充）由 SQLite 自动派生；语义指标由结案 <code>point_tags</code> 据实归因（<code>over_engineering</code> / <code>over_defensive</code> → 过度反应率，<code>factual_error</code> → 证伪率与质疑命中率，<code>blind_overlap</code> → 盲审合并）。👑 仅在存在区分度时颁发。</p>
         <div class="lb-actions">
           ${expandable.length ? `<button id="toggleAllExpBtn" class="tool-btn">${allExp ? '− 全部收起' : '+ 全部展开强度'}</button>` : ''}
           <button id="refreshStatsBtn" class="tool-btn">↻ 刷新统计</button>
@@ -923,10 +922,11 @@ function renderStatsView() {
       </div>
       <div class="frame">
         <div class="lbl">FLEET TOTALS <span>MIN SAMPLE ≥ ${minS}</span></div>
-        <div class="kpis">
+        <div class="lb-kpis">
           <div class="kpi" style="--c:#00e5ff"><b>${d.rooms_scanned}</b><span>ROOMS</span></div>
           <div class="kpi" style="--c:#26ffa0"><b>${d.overall_agreement_rate_pct}%</b><span>CONSENSUS</span></div>
           <div class="kpi" style="--c:#ff2bd6"><b>${d.overall_contested_rate_pct}%</b><span>CONTESTED</span></div>
+          <div class="kpi" style="--c:#ff5478"><b>${d.overall_withdrawal_rate_pct ?? 0}%</b><span>FALSIFIED</span></div>
           <div class="kpi" style="--c:#ff8a3d"><b>${d.overall_overreaction_rate_pct ?? 0}%</b><span>OVERREACT</span></div>
         </div>
       </div>
@@ -940,15 +940,16 @@ function renderStatsView() {
             <tr>
               <th>RANK</th>
               <th>MODEL / EFFORT</th>
-              <th>ROOMS</th>
-              <th>复核 / 总点</th>
+              <th>场次 · 复核</th>
               <th>共识率</th>
               <th>被质疑率</th>
+              <th>证伪率</th>
               <th>过度反应率</th>
+              <th>盲审合并</th>
               <th>均获背书</th>
-              <th>质疑火力</th>
+              <th>质疑提出率</th>
+              <th>质疑命中率</th>
               <th>建设性补充</th>
-              <th>盲审 · 证伪 · 命中</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>

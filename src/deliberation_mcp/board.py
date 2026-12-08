@@ -1586,6 +1586,8 @@ class DiscussionBoard:
                     "withdrawn_points": 0,
                     "overreaction_points": 0,
                     "peer_agrees_received": 0,
+                    "blind_points": 0,
+                    "blind_matched_points": 0,
                     "blind_hits": 0,
                     "challenges_issued": 0,
                     "challenges_upheld": 0,
@@ -1653,6 +1655,8 @@ class DiscussionBoard:
                     b = _bucket(*ident[author_id])
                     b["total_points"] += 1
                     total_points_all += 1
+                    if str(p["origin_phase"]) == "blind":
+                        b["blind_points"] += 1
 
                     pt_tags = [str(t).strip() for t in p.get("tags", []) if str(t).strip()]
                     pt_tags_lower = {tag.lower() for tag in pt_tags}
@@ -1698,6 +1702,7 @@ class DiscussionBoard:
                                 and str(canon["origin_phase"]) == "blind"
                             ):
                                 b["blind_hits"] += 1
+                                b["blind_matched_points"] += 1
                         continue
 
                     # Canonical point
@@ -1708,8 +1713,10 @@ class DiscussionBoard:
                     )
                     if explicit_blind_hits > 0:
                         b["blind_hits"] += explicit_blind_hits
+                        b["blind_matched_points"] += 1
                     elif has_blind_overlap and not is_refuted and str(p["origin_phase"]) == "blind":
                         b["blind_hits"] += 1
+                        b["blind_matched_points"] += 1
 
                     peer_actors: set[str] = set()
                     for ch_id in p.get("merged_from", []):
@@ -1779,6 +1786,8 @@ class DiscussionBoard:
             "withdrawn_points",
             "overreaction_points",
             "peer_agrees_received",
+            "blind_points",
+            "blind_matched_points",
             "blind_hits",
             "challenges_issued",
             "challenges_upheld",
@@ -1797,6 +1806,8 @@ class DiscussionBoard:
             con = totals["contested_points"]
             wdr = totals["withdrawn_points"]
             ovr = totals["overreaction_points"]
+            bpts = totals["blind_points"]
+            bmatch = totals["blind_matched_points"]
             disputed = con + wdr
             iss = totals["challenges_issued"]
             uph = totals["challenges_upheld"]
@@ -1812,6 +1823,7 @@ class DiscussionBoard:
                 "contested_rate_ci": _wilson_ci_95(disputed, rev),
                 "overreaction_rate": round((ovr / tot) * 100.0, 1) if tot > 0 else None,
                 "overreaction_rate_ci": _wilson_ci_95(ovr, tot),
+                "blind_hit_rate": round((bmatch / bpts) * 100.0, 1) if bpts > 0 else None,
                 "avg_peer_agrees": round(totals["peer_agrees_received"] / rev, 2) if rev > 0 else None,
                 "challenge_rate": round((totals["challenge_replies_issued"] / reps) * 100.0, 1) if reps > 0 else None,
                 "refine_rate": round((totals["refines_issued"] / reps) * 100.0, 1) if reps > 0 else None,

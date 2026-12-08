@@ -606,10 +606,14 @@ def test_semantic_preset_tags_drive_factual_error_upheld_and_blind_overlap(tmp_p
     assert opus["disputed_points"] == 1
     assert opus["contested_rate"] == 50.0
     assert opus["withdrawal_rate"] == 50.0
+    assert opus["blind_points"] == 2
     assert opus["blind_hits"] == 1  # via blind_overlap tag on P1
+    assert opus["blind_hit_rate"] == 50.0
 
     # Astra's active challenge on P2 automatically becomes upheld!
     assert astra["challenges_issued"] == 1
     assert astra["challenges_upheld"] == 1
     assert astra["challenge_upheld_rate"] == 100.0
+    assert astra["blind_points"] == 1
     assert astra["blind_hits"] == 1  # via blind_overlap tag on P3
+    assert astra["blind_hit_rate"] == 100.0
