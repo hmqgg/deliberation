@@ -39,6 +39,46 @@ _EFFORT_ORDER: dict[str, int] = {
     "default": 60,
 }
 
+_OVERREACTION_TAGS: frozenset[str] = frozenset(
+    {
+        "over_engineering",
+        "over-engineering",
+        "overengineering",
+        "over_defensive",
+        "over-defensive",
+        "overdefensive",
+        "overreaction",
+        "over_reaction",
+        "over-reaction",
+        "过度设计",
+        "过度防御",
+        "过度反应",
+    }
+)
+
+_FACTUAL_ERROR_TAGS: frozenset[str] = frozenset(
+    {
+        "factual_error",
+        "factual-error",
+        "retracted",
+        "refuted",
+        "事实错误",
+        "证伪",
+        "撤回",
+    }
+)
+
+_BLIND_OVERLAP_TAGS: frozenset[str] = frozenset(
+    {
+        "blind_overlap",
+        "blind-overlap",
+        "duplicate",
+        "盲审命中",
+        "盲审重叠",
+        "独立盲审",
+    }
+)
+
 
 def _wilson_ci_95(successes: int, total: int) -> list[float] | None:
     if total <= 0:
@@ -406,6 +446,7 @@ class DiscussionBoard:
                 "kind": str(p["kind"]),
                 "body": str(p["body"]),
                 "refs": json.loads(p["refs_json"] or "[]"),
+                "tags": json.loads(p["tags_json"] or "[]"),
                 "origin_phase": str(p["origin_phase"]),
                 "author": self._actor_obj(room, participants, author_id, viewer_id, reveal=reveal),
                 "author_label": self._actor_label(room, participants, author_id, reveal=reveal),
@@ -1315,14 +1356,50 @@ class DiscussionBoard:
         room_id: str,
         decision: str = "",
         summary: str = "",
+        point_tags: Mapping[str, Sequence[str]] | None = None,
     ) -> dict[str, Any]:
-        """Close the room, reveal participant identities, and return a concise high-signal digest."""
+        """Close the room, reveal participant identities, optionally attach settlement point tags, and return a digest."""
         now = time.time()
         clean_decision = decision.strip()
         clean_summary = summary.strip()
+        clean_point_tags: dict[str, list[str]] | None = None
+        if point_tags is not None:
+            clean_point_tags = {}
+            for raw_pid, raw_tags in point_tags.items():
+                pid_clean = str(raw_pid).strip()
+                if not pid_clean:
+                    continue
+                deduped: list[str] = []
+                seen_t: set[str] = set()
+                for t in raw_tags:
+                    ct = str(t).strip()
+                    if ct and ct.lower() not in seen_t:
+                        seen_t.add(ct.lower())
+                        deduped.append(ct)
+                clean_point_tags[pid_clean] = deduped
 
         with transaction(self.db_path, write=True) as conn:
             room = self._get_room(conn, room_id)
+            if clean_point_tags:
+                existing_points = {
+                    str(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM entries WHERE room_id = ? AND parent_id IS NULL",
+                        (room_id,),
+                    ).fetchall()
+                }
+                for pid_clean in clean_point_tags:
+                    if pid_clean not in existing_points:
+                        raise BoardError(
+                            "POINT_NOT_FOUND",
+                            f"Point '{pid_clean}' does not exist in room '{room_id}'.",
+                        )
+                for pid_clean, tags_list in clean_point_tags.items():
+                    conn.execute(
+                        "UPDATE entries SET tags_json = ? WHERE room_id = ? AND id = ? AND parent_id IS NULL",
+                        (json.dumps(tags_list, ensure_ascii=False), room_id, pid_clean),
+                    )
+
             if str(room["phase"]) != "closed":
                 seq = int(room["seq"]) + 1
                 conn.execute(
@@ -1339,14 +1416,15 @@ class DiscussionBoard:
                     (clean_decision, clean_summary, now, seq, room_id),
                 )
                 room = self._get_room(conn, room_id)
-            elif clean_decision or clean_summary:
+            elif clean_decision or clean_summary or clean_point_tags:
                 seq = int(room["seq"]) + 1
                 conn.execute(
                     """
                     UPDATE rooms
                     SET decision = CASE WHEN ? != '' THEN ? ELSE decision END,
                         summary = CASE WHEN ? != '' THEN ? ELSE summary END,
-                        seq = ?
+                        seq = ?,
+                        presence_seq = presence_seq + 1
                     WHERE id = ?
                     """,
                     (clean_decision, clean_decision, clean_summary, clean_summary, seq, room_id),
@@ -1365,6 +1443,7 @@ class DiscussionBoard:
                 "kind": p["kind"],
                 "author": p["author_label"],
                 "status": p["status"],
+                "tags": p["tags"],
                 "independent_blind_hits": p["independent_blind_hits"],
                 "stances": p["stances"],
                 "merged_into": p["merged_into"],
@@ -1404,9 +1483,10 @@ class DiscussionBoard:
             for item in subset:
                 st = item["stances"]
                 hits = f" · blind×{item['independent_blind_hits']}" if item["independent_blind_hits"] >= 2 else ""
+                tags_suffix = f" · tags={','.join(item['tags'])}" if item.get("tags") else ""
                 counts = f"agree {len(st['agree'])} / challenge {len(st['challenge'])}"
                 md_lines.append(
-                    f"- **`{item['id']}`** {item['title']} ({item['author']} · {counts}{hits})"
+                    f"- **`{item['id']}`** {item['title']} ({item['author']} · {counts}{hits}{tags_suffix})"
                 )
 
         _append_section("Contested", contested)
@@ -1504,17 +1584,25 @@ class DiscussionBoard:
                     "agreed_points": 0,
                     "contested_points": 0,
                     "withdrawn_points": 0,
+                    "overreaction_points": 0,
+                    "peer_agrees_received": 0,
                     "blind_hits": 0,
                     "challenges_issued": 0,
                     "challenges_upheld": 0,
+                    "challenge_replies_issued": 0,
+                    "refines_issued": 0,
+                    "agrees_issued": 0,
                     "replies_total": 0,
+                    "_tags": {},
                 }
             return buckets[key]
 
         total_points_all = 0
         total_reviewed_all = 0
         total_agreed_all = 0
+        total_contested_all = 0
         total_withdrawn_all = 0
+        total_overreaction_all = 0
 
         with transaction(self.db_path, write=False) as conn:
             rooms = conn.execute(
@@ -1547,7 +1635,15 @@ class DiscussionBoard:
                     else:
                         replies_by_parent.setdefault(str(e["parent_id"]), []).append(e)
                         if aid in ident:
-                            _bucket(*ident[aid])["replies_total"] += 1
+                            rb = _bucket(*ident[aid])
+                            rb["replies_total"] += 1
+                            rst = str(e["stance"] or "")
+                            if rst == "agree":
+                                rb["agrees_issued"] += 1
+                            elif rst == "refine":
+                                rb["refines_issued"] += 1
+                            elif rst == "challenge":
+                                rb["challenge_replies_issued"] += 1
 
                 for p in points:
                     pid_key = str(p["id"])
@@ -1558,19 +1654,43 @@ class DiscussionBoard:
                     b["total_points"] += 1
                     total_points_all += 1
 
+                    pt_tags = [str(t).strip() for t in p.get("tags", []) if str(t).strip()]
+                    pt_tags_lower = {tag.lower() for tag in pt_tags}
+                    has_factual_error = bool(pt_tags_lower & _FACTUAL_ERROR_TAGS)
+                    has_blind_overlap = bool(pt_tags_lower & _BLIND_OVERLAP_TAGS)
+                    if pt_tags:
+                        tmap: dict[str, int] = b["_tags"]
+                        for tag in pt_tags:
+                            tmap[tag] = tmap.get(tag, 0) + 1
+                        if pt_tags_lower & _OVERREACTION_TAGS:
+                            b["overreaction_points"] += 1
+                            total_overreaction_all += 1
+
                     status = str(p["status"])
+                    is_refuted = status == "withdrawn" or has_factual_error
                     merged_into = p.get("merged_into")
                     if merged_into is not None:
                         canon = point_index.get(str(merged_into))
                         canon_author = point_author.get(str(merged_into))
+                        canon_refuted = (
+                            canon is not None
+                            and (
+                                str(canon["status"]) == "withdrawn"
+                                or bool(
+                                    {str(t).strip().lower() for t in canon.get("tags", [])}
+                                    & _FACTUAL_ERROR_TAGS
+                                )
+                            )
+                        )
                         if (
                             canon is not None
                             and canon_author is not None
                             and canon_author != author_id
-                            and str(canon["status"]) != "withdrawn"
+                            and not canon_refuted
                         ):
                             b["reviewed_points"] += 1
                             b["agreed_points"] += 1
+                            b["peer_agrees_received"] += 1
                             total_reviewed_all += 1
                             total_agreed_all += 1
                             if (
@@ -1581,9 +1701,15 @@ class DiscussionBoard:
                         continue
 
                     # Canonical point
-                    hits = int(p.get("independent_blind_hits") or 0)
-                    if hits >= 2 and status != "withdrawn" and str(p["origin_phase"]) == "blind":
-                        b["blind_hits"] += hits - 1
+                    explicit_blind_hits = (
+                        max(0, int(p.get("independent_blind_hits") or 0) - 1)
+                        if not is_refuted and str(p["origin_phase"]) == "blind"
+                        else 0
+                    )
+                    if explicit_blind_hits > 0:
+                        b["blind_hits"] += explicit_blind_hits
+                    elif has_blind_overlap and not is_refuted and str(p["origin_phase"]) == "blind":
+                        b["blind_hits"] += 1
 
                     peer_actors: set[str] = set()
                     for ch_id in p.get("merged_from", []):
@@ -1616,21 +1742,29 @@ class DiscussionBoard:
                     if peer_actors:
                         b["reviewed_points"] += 1
                         total_reviewed_all += 1
-                        if status == "agreed":
-                            b["agreed_points"] += 1
-                            total_agreed_all += 1
-                        elif status == "contested":
-                            b["contested_points"] += 1
-                        elif status == "withdrawn":
+                        author_seat = str(participants[author_id]["seat"])
+                        peer_agrees = sum(
+                            1
+                            for lbl in p.get("stances", {}).get("agree", [])
+                            if str(lbl).split(" ")[0] != author_seat
+                        )
+                        b["peer_agrees_received"] += peer_agrees
+                        if is_refuted:
                             b["withdrawn_points"] += 1
                             total_withdrawn_all += 1
+                        elif status == "contested":
+                            b["contested_points"] += 1
+                            total_contested_all += 1
+                        elif status == "agreed":
+                            b["agreed_points"] += 1
+                            total_agreed_all += 1
 
                     for challenger_id in challenged_by:
                         if challenger_id not in ident:
                             continue
                         cb = _bucket(*ident[challenger_id])
                         cb["challenges_issued"] += 1
-                        if status == "withdrawn" and challenger_id in active_challengers:
+                        if is_refuted and challenger_id in active_challengers:
                             cb["challenges_upheld"] += 1
 
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -1643,30 +1777,50 @@ class DiscussionBoard:
             "agreed_points",
             "contested_points",
             "withdrawn_points",
+            "overreaction_points",
+            "peer_agrees_received",
             "blind_hits",
             "challenges_issued",
             "challenges_upheld",
+            "challenge_replies_issued",
+            "refines_issued",
+            "agrees_issued",
             "replies_total",
         )
 
         def _finalize_metrics(
-            totals: Mapping[str, int], rooms_cnt: int
+            totals: Mapping[str, int], rooms_cnt: int, tags_map: Mapping[str, int]
         ) -> dict[str, Any]:
+            tot = totals["total_points"]
             rev = totals["reviewed_points"]
             agr = totals["agreed_points"]
+            con = totals["contested_points"]
             wdr = totals["withdrawn_points"]
+            ovr = totals["overreaction_points"]
+            disputed = con + wdr
             iss = totals["challenges_issued"]
             uph = totals["challenges_upheld"]
+            reps = totals["replies_total"]
             return {
                 "rooms_participated": rooms_cnt,
                 "sufficient_sample": rev >= threshold,
                 **{k: totals[k] for k in additive},
+                "disputed_points": disputed,
                 "agreement_rate": round((agr / rev) * 100.0, 1) if rev > 0 else None,
                 "agreement_rate_ci": _wilson_ci_95(agr, rev),
+                "contested_rate": round((disputed / rev) * 100.0, 1) if rev > 0 else None,
+                "contested_rate_ci": _wilson_ci_95(disputed, rev),
+                "overreaction_rate": round((ovr / tot) * 100.0, 1) if tot > 0 else None,
+                "overreaction_rate_ci": _wilson_ci_95(ovr, tot),
+                "avg_peer_agrees": round(totals["peer_agrees_received"] / rev, 2) if rev > 0 else None,
+                "challenge_rate": round((totals["challenge_replies_issued"] / reps) * 100.0, 1) if reps > 0 else None,
+                "refine_rate": round((totals["refines_issued"] / reps) * 100.0, 1) if reps > 0 else None,
+                "agree_rate_given": round((totals["agrees_issued"] / reps) * 100.0, 1) if reps > 0 else None,
                 "withdrawal_rate": round((wdr / rev) * 100.0, 1) if rev > 0 else None,
                 "withdrawal_rate_ci": _wilson_ci_95(wdr, rev),
                 "challenge_upheld_rate": round((uph / iss) * 100.0, 1) if iss > 0 else None,
                 "challenge_upheld_rate_ci": _wilson_ci_95(uph, iss),
+                "tags_received": dict(sorted(tags_map.items(), key=lambda kv: (-kv[1], kv[0]))),
             }
 
         models_out: list[dict[str, Any]] = []
@@ -1680,23 +1834,27 @@ class DiscussionBoard:
             model_rooms: set[str] = set()
             effort_rows: list[dict[str, Any]] = []
             totals: dict[str, int] = {k: 0 for k in additive}
+            model_tags: dict[str, int] = {}
 
             for b in model_buckets:
                 model_rooms.update(b["_rooms"])
                 bt = {k: int(b[k]) for k in additive}
                 for k in additive:
                     totals[k] += bt[k]
+                b_tags: dict[str, int] = b["_tags"]
+                for tk, tv in b_tags.items():
+                    model_tags[tk] = model_tags.get(tk, 0) + tv
                 effort_rows.append(
                     {
                         "reasoning_effort": str(b["reasoning_effort"]),
-                        **_finalize_metrics(bt, len(b["_rooms"])),
+                        **_finalize_metrics(bt, len(b["_rooms"]), b_tags),
                     }
                 )
 
             models_out.append(
                 {
                     "model": model_name,
-                    **_finalize_metrics(totals, len(model_rooms)),
+                    **_finalize_metrics(totals, len(model_rooms), model_tags),
                     "reasoning_efforts": effort_rows,
                 }
             )
@@ -1705,24 +1863,38 @@ class DiscussionBoard:
             key=lambda m: (
                 not bool(m["sufficient_sample"]),
                 -(float(m["agreement_rate"]) if m["agreement_rate"] is not None else -1.0),
-                float(m["withdrawal_rate"]) if m["withdrawal_rate"] is not None else 101.0,
-                -int(m["blind_hits"]),
-                -int(m["challenges_upheld"]),
+                float(m["contested_rate"]) if m["contested_rate"] is not None else 101.0,
+                float(m["overreaction_rate"]) if m["overreaction_rate"] is not None else 101.0,
+                -(float(m["avg_peer_agrees"]) if m["avg_peer_agrees"] is not None else -1.0),
+                -int(m["challenges_issued"]),
                 -int(m["reviewed_points"]),
                 str(m["model"]),
             )
         )
 
+        total_disputed_all = total_contested_all + total_withdrawn_all
         return {
             "rooms_scanned": len(rooms),
             "min_sample_threshold": threshold,
             "total_points": total_points_all,
             "total_reviewed_points": total_reviewed_all,
             "total_agreed_points": total_agreed_all,
+            "total_contested_points": total_contested_all,
             "total_withdrawn_points": total_withdrawn_all,
+            "total_overreaction_points": total_overreaction_all,
             "overall_agreement_rate_pct": (
                 round((total_agreed_all / total_reviewed_all) * 100.0, 1)
                 if total_reviewed_all > 0
+                else 0.0
+            ),
+            "overall_contested_rate_pct": (
+                round((total_disputed_all / total_reviewed_all) * 100.0, 1)
+                if total_reviewed_all > 0
+                else 0.0
+            ),
+            "overall_overreaction_rate_pct": (
+                round((total_overreaction_all / total_points_all) * 100.0, 1)
+                if total_points_all > 0
                 else 0.0
             ),
             "overall_withdrawal_rate_pct": (

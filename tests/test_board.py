@@ -338,8 +338,61 @@ def test_legacy_unversioned_db_clean_reset_and_concurrent_init(tmp_path: Path) -
     check = sqlite3.connect(str(db_path))
     tables = {r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert tables == {"rooms", "participants", "entries"}
-    assert check.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert check.execute("PRAGMA user_version").fetchone()[0] == 2
     check.close()
+
+
+def test_v1_to_v2_lossless_migration_preserves_existing_rooms(tmp_path: Path) -> None:
+    db_path = tmp_path / "v1.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE rooms (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, topic TEXT NOT NULL,
+            guidelines TEXT NOT NULL DEFAULT '', blind INTEGER NOT NULL DEFAULT 1,
+            anonymous INTEGER NOT NULL DEFAULT 1, phase TEXT NOT NULL,
+            seq INTEGER NOT NULL DEFAULT 0, presence_seq INTEGER NOT NULL DEFAULT 0,
+            point_counter INTEGER NOT NULL DEFAULT 0, reply_counter INTEGER NOT NULL DEFAULT 0,
+            decision TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL, unlocked_at REAL, unlocked_seq INTEGER NOT NULL DEFAULT 0,
+            closed_at REAL
+        );
+        CREATE TABLE participants (
+            room_id TEXT NOT NULL, participant_id TEXT NOT NULL, seat TEXT NOT NULL,
+            model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '',
+            first_read_at REAL, last_read_at REAL, last_read_seq INTEGER NOT NULL DEFAULT 0,
+            last_active_at REAL, last_action TEXT NOT NULL DEFAULT '',
+            blind_done INTEGER NOT NULL DEFAULT 0, blind_summary TEXT NOT NULL DEFAULT '',
+            done INTEGER NOT NULL DEFAULT 0, final_summary TEXT NOT NULL DEFAULT '',
+            excluded_at REAL, PRIMARY KEY (room_id, participant_id)
+        );
+        CREATE TABLE entries (
+            id TEXT NOT NULL, room_id TEXT NOT NULL, parent_id TEXT, author_id TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT '', stance TEXT NOT NULL DEFAULT '', target_id TEXT,
+            title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, refs_json TEXT NOT NULL DEFAULT '[]',
+            origin_phase TEXT NOT NULL, client_msg_id TEXT, seq INTEGER NOT NULL,
+            created_at REAL NOT NULL, PRIMARY KEY (room_id, id)
+        );
+        INSERT INTO rooms (id, title, topic, phase, seq, point_counter, created_at)
+        VALUES ('rm_keep', 'Existing v1 Room', 'Must survive migration', 'closed', 1, 1, 1000.0);
+        INSERT INTO participants (room_id, participant_id, seat, model, effort)
+        VALUES ('rm_keep', 'a', 'Seat-A', 'claude-opus-5-5', 'high');
+        INSERT INTO entries (id, room_id, parent_id, author_id, title, body, origin_phase, seq, created_at)
+        VALUES ('P1', 'rm_keep', NULL, 'a', 'Keep me', 'Preserved body', 'open', 1, 1000.0);
+        PRAGMA user_version = 1;
+        """
+    )
+    conn.close()
+
+    board = DiscussionBoard(db_path)
+    rooms = board.list_rooms()
+    assert len(rooms) == 1 and rooms[0]["room_id"] == "rm_keep"
+    # Retroactive settlement tagging works on migrated closed room
+    closed = board.close_room(room_id="rm_keep", point_tags={"P1": ["over_defensive"]})
+    assert closed["open"][0]["tags"] == ["over_defensive"]
+    stats = board.get_model_stats(min_sample_threshold=1)
+    assert stats["total_overreaction_points"] == 1
+    assert stats["models"][0]["overreaction_rate"] == 100.0
 
 
 def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
@@ -410,7 +463,15 @@ def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
         participant_id="g2",
         replies=[ReplyItem(target_id="P3", stance="withdraw", body="Retracting P3.")],
     )
-    board.close_room(room_id=r2, decision="Use versioned keys")
+    with pytest.raises(BoardError, match="POINT_NOT_FOUND"):
+        board.close_room(room_id=r2, point_tags={"P999": ["over_engineering"]})
+
+    closed_r2 = board.close_room(
+        room_id=r2,
+        decision="Use versioned keys",
+        point_tags={"P3": ["over_engineering", "over_defensive"], "P4": ["out_of_scope"]},
+    )
+    assert any(item["id"] == "P3" and item["tags"] == ["over_engineering", "over_defensive"] for item in closed_r2["withdrawn_or_merged"])
 
     # Room 3: same model `claude-opus-5-5` with a DIFFERENT effort (`max`)
     r3 = board.open_room(
@@ -439,9 +500,14 @@ def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
     assert claude["agreed_points"] == 2
     assert claude["agreement_rate"] == 100.0
     assert claude["agreement_rate_ci"] is not None
+    assert claude["contested_rate"] == 0.0
+    assert claude["avg_peer_agrees"] == 1.0
     assert claude["blind_hits"] == 1
     assert claude["challenges_issued"] == 1
     assert claude["challenges_upheld"] == 0  # Flipped to agree before withdrawal
+    assert claude["challenge_replies_issued"] == 1
+    assert claude["agrees_issued"] == 1
+    assert claude["challenge_rate"] == 50.0
     assert claude["sufficient_sample"] is True
     assert [e["reasoning_effort"] for e in claude["reasoning_efforts"]] == ["high", "max"]
 
@@ -449,13 +515,101 @@ def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
     assert gemini["reviewed_points"] == 2  # P2 (merged agreed) + P3 (withdrawn)
     assert gemini["agreed_points"] == 1
     assert gemini["withdrawn_points"] == 1
+    assert gemini["disputed_points"] == 1
+    assert gemini["contested_rate"] == 50.0
     assert gemini["withdrawal_rate"] == 50.0
+    assert gemini["overreaction_points"] == 1  # Deduplicated even with 2 overreaction tags on P3
+    assert gemini["overreaction_rate"] == 50.0
+    assert gemini["tags_received"] == {"over_defensive": 1, "over_engineering": 1}
     assert gemini["blind_hits"] == 1
 
     astra = by_model["gpt-6.2-astra"]
     assert astra["total_points"] == 1
     assert astra["reviewed_points"] == 0  # Solo unreviewed point excluded from denominator
     assert astra["agreement_rate"] is None
+    assert astra["contested_rate"] is None
+    assert astra["overreaction_points"] == 0  # out_of_scope is tracked in tags_received, not overreaction
+    assert astra["overreaction_rate"] == 0.0
+    assert astra["tags_received"] == {"out_of_scope": 1}
+    assert astra["avg_peer_agrees"] is None
     assert astra["challenges_issued"] == 1
     assert astra["challenges_upheld"] == 1
     assert astra["challenge_upheld_rate"] == 100.0
+    assert astra["challenge_rate"] == 50.0  # 1 challenge + 1 agree = 2 replies
+    assert stats["overall_contested_rate_pct"] == 25.0
+    assert stats["total_overreaction_points"] == 1
+
+
+def test_semantic_preset_tags_drive_factual_error_upheld_and_blind_overlap(tmp_path: Path) -> None:
+    board = DiscussionBoard(tmp_path / "semantic.db")
+    rid = board.open_room(
+        title="Semantic Tag Attribution",
+        topic="Test factual_error and blind_overlap without withdraw/merge_into buttons.",
+        participants=[
+            ParticipantInput(id="opus", model="claude-opus-5-5", effort="high"),
+            ParticipantInput(id="astra", model="gpt-6.2-astra", effort="max"),
+        ],
+        blind=True,
+    )["room_id"]
+    board.post(
+        room_id=rid,
+        participant_id="opus",
+        items=[
+            PostItem(body="Shared blind insight"),
+            PostItem(body="Incorrect claim orally retracted later"),
+        ],
+    )
+    board.post(
+        room_id=rid,
+        participant_id="astra",
+        items=[PostItem(body="Same blind insight independently")],
+    )
+    # Peers discuss naturally with agree/challenge (NO withdraw or merge_into stances!)
+    board.reply(
+        room_id=rid,
+        participant_id="astra",
+        replies=[
+            ReplyItem(target_id="P1", stance="agree", body="Same as my P3!"),
+            ReplyItem(target_id="P2", stance="challenge", body="Code check disproves this."),
+        ],
+    )
+    board.reply(
+        room_id=rid,
+        participant_id="opus",
+        replies=[
+            ReplyItem(target_id="P3", stance="agree", body="Matches P1."),
+            ReplyItem(target_id="P2", stance="refine", body="Fair, I orally retract P2."),
+        ],
+    )
+
+    # Chair records post-hoc semantic tags grounded in the peer exchange
+    board.close_room(
+        room_id=rid,
+        decision="Converged on P1/P3, dropped P2.",
+        point_tags={
+            "P1": ["blind_overlap"],
+            "P2": ["factual_error"],
+            "P3": ["blind_overlap"],
+        },
+    )
+
+    stats = board.get_model_stats(min_sample_threshold=1)
+    by_model = {m["model"]: m for m in stats["models"]}
+    opus = by_model["claude-opus-5-5"]
+    astra = by_model["gpt-6.2-astra"]
+
+    # P2 tagged factual_error -> counted in withdrawn_points, NOT double-counted in disputed_points!
+    assert opus["reviewed_points"] == 2
+    assert opus["agreed_points"] == 1
+    assert opus["contested_points"] == 0
+    assert opus["withdrawn_points"] == 1
+    assert opus["disputed_points"] == 1
+    assert opus["contested_rate"] == 50.0
+    assert opus["withdrawal_rate"] == 50.0
+    assert opus["blind_hits"] == 1  # via blind_overlap tag on P1
+
+    # Astra's active challenge on P2 automatically becomes upheld!
+    assert astra["challenges_issued"] == 1
+    assert astra["challenges_upheld"] == 1
+    assert astra["challenge_upheld_rate"] == 100.0
+    assert astra["blind_hits"] == 1  # via blind_overlap tag on P3

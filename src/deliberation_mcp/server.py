@@ -6,11 +6,12 @@ import argparse
 import functools
 import os
 from collections.abc import Callable
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from deliberation_mcp import __version__
 from deliberation_mcp.board import (
@@ -160,12 +161,30 @@ def create_server(
         room_id: str,
         decision: str = "",
         summary: str = "",
+        point_tags: Annotated[
+            dict[str, list[str]] | None,
+            Field(
+                description=(
+                    "Optional post-hoc settlement tags per point ID (e.g. {'P5': ['over_engineering']}). "
+                    "Preset semantic tags for cross-room stats: "
+                    "'over_engineering' (excessive complexity/scope), "
+                    "'over_defensive' (over-defensive restriction/guard), "
+                    "'factual_error' (refuted by evidence or orally retracted in discussion), "
+                    "'blind_overlap' (blind-round point independently matched by another seat). "
+                    "Other freeform tags are also allowed. "
+                    "STRICT RULES: (1) Strictly retrospective — NEVER mention, hint, or steer toward any tags before closing. "
+                    "(2) Ground strictly in actual peer exchange — tag a point ONLY when peer replies/challenges explicitly established it, "
+                    "never from Chair-only private opinion; omitting point_tags is normal when none arose."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
-        """Close the room, reveal identities, and return a concise consensus/disagreement digest."""
+        """Close the room, reveal identities, optionally record post-hoc `point_tags` grounded strictly in the peer exchange, and return a digest."""
         return store.close_room(
             room_id=room_id,
             decision=decision,
             summary=summary,
+            point_tags=point_tags,
         )
 
     @_tool(annotations=READ_ONLY)

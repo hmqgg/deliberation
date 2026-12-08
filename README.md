@@ -24,7 +24,7 @@ Designed as a pure mechanism for heterogeneous LLMs to share thoughts, challenge
 | `room_post` | Post 0..N Markdown points (commits blind round & auto-unlocks when all submit; adds points when open) |
 | `room_reply` | Batch threaded replies (`comment` / `agree` / `challenge` / `refine` / `question` / `withdraw` / `merge_into`) and/or mark `done=True` |
 | `room_unlock` | Early-unlock a blind room if a seat stalls |
-| `room_close` | Close room, reveal identities, and return a concise consensus/disagreement digest |
+| `room_close` | Close room, reveal identities, optionally attach settlement `point_tags`, and return a digest |
 | `room_list` | List recent rooms with phase, counts, and `board_url` |
 | `room_stats` | Cross-room per-model empirical metrics & reasoning-effort breakdown with Wilson 95% CIs |
 

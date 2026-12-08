@@ -22,4 +22,7 @@ description: Lightweight procedure for coordinating heterogeneous LLMs on the de
    - Participants respond via `room_reply(room_id, participant_id, replies=[...], done=True, summary=...)` using `agree`, `challenge`, `refine`, `question`, `withdraw`, `merge_into`, or `comment`, and can add new points via `room_post`.
    - If `needs_your_reply` or the board shows unresolved challenges, optionally invoke another quick turn for the relevant seats.
 4. **Close**:
-   - Call `room_close(room_id, decision=..., summary=...)` to reveal identities and get a concise Markdown digest for the human.
+   - Call `room_close(room_id, decision=..., summary=..., point_tags=...)` to reveal identities and get a concise Markdown digest for the human.
+   - **Post-hoc `point_tags` discipline** (preset semantic tags: `over_engineering`, `over_defensive`, `factual_error`, `blind_overlap`; other freeform tags allowed):
+     - **Never prime or intervene**: Do NOT mention `point_tags` or preset tag names in `room_open`, `guidelines`, or reviewer dispatch prompts, and do not steer discussion to produce tags.
+     - **Ground strictly in peer exchange**: Attach a tag to `P*` at `room_close` ONLY when peer replies/challenges in the room explicitly established it (e.g. peers called out over-engineering/over-defensiveness, proved a factual error / author orally retracted, or noted blind-round overlap) — never from the Chair's unilateral solo judgment. Omit `point_tags` when none arose.

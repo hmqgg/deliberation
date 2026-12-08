@@ -17,7 +17,7 @@ except ImportError:  # pragma: no cover - Windows / non-POSIX fallback
     _fcntl = None
 
 DEFAULT_DB_PATH = Path.home() / ".deliberation-mcp" / "rooms.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS rooms (
@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS entries (
     title TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL,
     refs_json TEXT NOT NULL DEFAULT '[]',
+    tags_json TEXT NOT NULL DEFAULT '[]',
     origin_phase TEXT NOT NULL,
     client_msg_id TEXT,
     seq INTEGER NOT NULL,
@@ -150,7 +151,7 @@ def init_schema(db_path: Path) -> None:
                     conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("BEGIN IMMEDIATE")
                 version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
-                if version != SCHEMA_VERSION:
+                if version == 0:
                     tables = [
                         str(r["name"])
                         for r in conn.execute(
@@ -162,6 +163,15 @@ def init_schema(db_path: Path) -> None:
                         for tbl in tables:
                             conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
                         conn.execute("PRAGMA foreign_keys=ON;")
+                elif version == 1:
+                    cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(entries)").fetchall()
+                    }
+                    if "tags_json" not in cols:
+                        conn.execute(
+                            "ALTER TABLE entries ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"
+                        )
                 for stmt in statements:
                     conn.execute(stmt)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
