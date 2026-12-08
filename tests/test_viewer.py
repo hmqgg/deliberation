@@ -41,6 +41,7 @@ def test_viewer_readonly_api_and_live_presence_snapshot(tmp_path: Path) -> None:
     with TestClient(app) as client:
         health = client.get("/healthz").json()
         assert health["ok"] is True
+        assert health["managed"] is False
         assert health["mcp_path"] == "/mcp"
         for page in ("/", "/stats", f"/rooms/{rid}"):
             html = client.get(page).text
@@ -148,6 +149,7 @@ def test_ensure_reuses_viewer_and_failed_bind_preserves_discovery(
         with urllib.request.urlopen(f"{url1}/healthz", timeout=2.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             assert data["ok"] is True
+            assert data["managed"] is True
             assert data["db_path"] == str(db_path.resolve())
             assert data["pid"] == pid
             assert data["host"] == "127.0.0.1"
@@ -165,6 +167,23 @@ def test_shutdown_leaves_replacement_discovery(tmp_path: Path) -> None:
     with viewer._publish_viewer(tmp_path / "rooms.db", 43821):
         discovery.write_bytes(replacement)
     assert discovery.read_bytes() == replacement
+
+
+@pytest.mark.parametrize("managed", [False, None, True], ids=["manual", "legacy", "managed"])
+def test_version_mismatch_retires_only_managed_viewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: bool | None
+) -> None:
+    db = tmp_path / "rooms.db"
+    health = {"ok": True, "pid": 42, "db_path": str(db), "version": "older"}
+    if managed is not None:
+        health["managed"] = managed
+    monkeypatch.setattr(viewer, "_fetch_health", lambda port: health)
+    terminate = Mock()
+    monkeypatch.setattr(viewer, "_terminate_pid", terminate)
+    assert viewer._try_reuse_or_retire(1234, resolved_db=db, state_file=tmp_path / "viewer.json") is None
+    assert terminate.call_count == int(managed is True)
+    if managed:
+        assert terminate.call_args.args == (42,)
 
 
 @pytest.mark.asyncio

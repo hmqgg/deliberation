@@ -99,7 +99,7 @@ Ben's empty blind submission unlocks the board. The close result includes the de
 | Variable | Default | Effect |
 |---|---|---|
 | `DELIBERATION_DB_PATH` | `~/.deliberation-mcp/rooms.db` | Shared SQLite file. An explicit `--db` takes precedence. |
-| `DELIBERATION_HOST` | `127.0.0.1` | Bind address for HTTP and the automatically launched viewer. |
+| `DELIBERATION_HOST` | `127.0.0.1` | HTTP bind address. The automatic viewer requires IPv4 loopback. If unavailable, room tools return a null `board_url`. |
 | `DELIBERATION_PORT` | `43821` | HTTP port. The automatic viewer tries another available port if needed. |
 | `DELIBERATION_DISABLE_VIEWER` | unset | `1`, `true` or `yes` disables automatic viewer startup and discovery in stdio mode. |
 | `DELIBERATION_PUBLIC_URL` | unset | Base URL for returned board links. Set this when an existing service serves the same database. |

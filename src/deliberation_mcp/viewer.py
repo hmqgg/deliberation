@@ -65,7 +65,10 @@ def viewer_host_from_env() -> str:
 
 
 def viewer_port_from_env() -> int:
-    return int(os.environ.get("DELIBERATION_PORT", "").strip() or DEFAULT_VIEWER_PORT)
+    port = int(os.environ.get("DELIBERATION_PORT", "").strip() or DEFAULT_VIEWER_PORT)
+    if not 0 <= port <= 65535:
+        raise ValueError("DELIBERATION_PORT must be between 0 and 65535")
+    return port
 
 
 def _state_path(db_path: Path) -> Path:
@@ -183,7 +186,7 @@ def _try_reuse_or_retire(
             except OSError:
                 pass
         return f"http://127.0.0.1:{port}"
-    if hpid > 0 and (expected_pid is None or hpid == expected_pid):
+    if health.get("managed") is True and hpid > 0 and (expected_pid is None or hpid == expected_pid):
         _terminate_pid(hpid, grace=1.5)
     return None
 
@@ -193,26 +196,25 @@ def ensure_viewer_running(
     *,
     startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
 ) -> str | None:
-    """Ensure a single HTTP viewer/service serves `db_path`; reuse resident daemon if running."""
+    """Discover or launch a viewer on IPv4 loopback. Return None if unavailable."""
     if _viewer_disabled():
         return None
-    resolved_db = (
-        Path(db_path).expanduser() if db_path is not None else default_db_path()
-    ).resolve()
-    resolved_db.parent.mkdir(parents=True, exist_ok=True)
-    state_file = _state_path(resolved_db)
-    preferred_port = viewer_port_from_env()
-    bind_host = viewer_host_from_env()
-
     try:
+        resolved_db = (
+            Path(db_path).expanduser() if db_path is not None else default_db_path()
+        ).resolve()
+        resolved_db.parent.mkdir(parents=True, exist_ok=True)
+        state_file = _state_path(resolved_db)
+        preferred_port = viewer_port_from_env()
+        bind_host = viewer_host_from_env()
         with _viewer_lock(_lock_path(resolved_db)):
             probed: set[int] = set()
             if state_file.exists():
                 try:
                     saved = json.loads(state_file.read_text(encoding="utf-8"))
-                    port = int(saved.get("port", 0))
+                    port = int(saved["port"])
                     spid = int(saved.get("pid", 0))
-                    if port > 0:
+                    if 0 < port <= 65535:
                         probed.add(port)
                         url = _try_reuse_or_retire(
                             port,
@@ -222,10 +224,10 @@ def ensure_viewer_running(
                         )
                         if url is not None:
                             return url
-                except (OSError, ValueError):
+                except (OSError, KeyError, TypeError, ValueError):
                     pass
 
-            if preferred_port not in probed:
+            if preferred_port > 0 and preferred_port not in probed:
                 url = _try_reuse_or_retire(
                     preferred_port, resolved_db=resolved_db, state_file=state_file
                 )
@@ -241,6 +243,7 @@ def ensure_viewer_running(
                     sys.executable,
                     "-m",
                     "deliberation_mcp.viewer",
+                    "--managed",
                     "--db",
                     str(resolved_db),
                     "--host",
@@ -280,7 +283,8 @@ def ensure_viewer_running(
 
             _terminate_pid(vpid, grace=0.5)
             return None
-    except (OSError, subprocess.SubprocessError):
+    except Exception:
+        # The optional viewer can fail after room_open has already committed.
         return None
 
 
@@ -292,6 +296,7 @@ def create_viewer_app(
     base_url: str | None = None,
     mount_mcp: bool = True,
     publish_discovery: bool = False,
+    managed: bool = False,
     idle_seconds: int = DEFAULT_IDLE_SECONDS,
     poll_interval: float = 0.6,
     settled_grace_seconds: float = DEFAULT_SETTLED_GRACE_SECONDS,
@@ -375,6 +380,7 @@ def create_viewer_app(
                 "ok": True,
                 "pid": os.getpid(),
                 "version": __version__,
+                "managed": managed,
                 "host": host,
                 "port": port,
                 "mcp_path": "/mcp" if mount_mcp else None,
@@ -535,13 +541,15 @@ def run_http_server(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_VIEWER_PORT,
     idle_seconds: int = DEFAULT_IDLE_SECONDS,
+    managed: bool = False,
 ) -> None:
     """Run the unified HTTP server (Web UI + SSE + Streamable HTTP `/mcp`)."""
     board = DiscussionBoard(db_path)
     with _listen_sockets(host, port) as listen_socks:
         port = listen_socks[0].getsockname()[1]
         app = create_viewer_app(
-            board, host=host, port=port, idle_seconds=idle_seconds, publish_discovery=True
+            board, host=host, port=port, idle_seconds=idle_seconds,
+            publish_discovery=True, managed=managed,
         )
         config = uvicorn.Config(
             app,
@@ -563,6 +571,7 @@ def main() -> None:
         description="Deliberation Blackboard HTTP service (read-only Web UI + Streamable HTTP /mcp)."
     )
     parser.add_argument("--db", default="", help="Path to SQLite rooms.db")
+    parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--host", default=viewer_host_from_env())
     parser.add_argument("--port", type=int, default=viewer_port_from_env())
     parser.add_argument(
@@ -576,6 +585,7 @@ def main() -> None:
         host=args.host,
         port=args.port,
         idle_seconds=args.idle_seconds,
+        managed=args.managed,
     )
 
 

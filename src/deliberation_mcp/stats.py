@@ -220,7 +220,7 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
             merged_into = p["merged_into"]
             if merged_into is not None:
                 canon = point_index.get(merged_into)
-                if canon is None or canon["author_id"] == author_id:
+                if canon is None:
                     continue
                 if is_refuted or tags_by_point[merged_into] & _FACTUAL_ERROR_TAGS:
                     status = "withdrawn"
@@ -230,8 +230,8 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
                     status = "contested"
                 else:
                     status = canon["status"]
-                reviewed = True
-                blind_hits = int(canon["independent_blind_hits"] >= 2)
+                reviewed = canon["author_id"] != author_id
+                blind_hits = int(canon["independent_blind_hits"] >= 2 and not p["author_withdrawn"])
             else:
                 canon = p
                 status = "withdrawn" if is_refuted else p["status"]

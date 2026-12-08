@@ -139,7 +139,7 @@ def create_server(
         since_seq: int = 0,
         wait_seconds: int = 0,
     ) -> dict[str, Any]:
-        """Read topic, progress, and board (`since_seq` for inline new entries; `wait_seconds` ≤45 to wait for news)."""
+        """Read the board. Start with since_seq=0, then use the last room_read seq for updates. wait_seconds ≤45."""
 
         async def _read(since: int) -> dict[str, Any]:
             return await asyncio.to_thread(
@@ -149,7 +149,7 @@ def create_server(
         wait = min(max(wait_seconds, 0), MAX_WAIT_SECONDS)
         if wait <= 0:
             return await _read(since_seq)
-        marker = await asyncio.to_thread(store.get_room_marker, room_id)
+        marker = await asyncio.to_thread(store.get_room_marker, room_id, participant_id)
         if marker is None:
             return await _read(since_seq)
         start_phase = marker[1]
@@ -270,7 +270,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Deliberation Blackboard MCP server.")
     parser.add_argument("--http", action="store_true", help="Serve Streamable HTTP MCP + Web UI.")
     parser.add_argument("--host", default=viewer_host_from_env())
-    parser.add_argument("--port", type=int, default=viewer_port_from_env())
+    parser.add_argument("--port", type=int)
     parser.add_argument("--db", default="", help="Path to SQLite rooms.db")
     parser.add_argument("--idle-seconds", type=int, default=0, help="Idle auto-exit (0 = forever).")
     args = parser.parse_args()
@@ -281,7 +281,7 @@ def main() -> None:
         run_http_server(
             db_path=args.db or None,
             host=args.host,
-            port=args.port,
+            port=args.port if args.port is not None else viewer_port_from_env(),
             idle_seconds=args.idle_seconds,
         )
         return

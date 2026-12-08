@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -11,6 +12,8 @@ from typing import Any
 import pytest
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
+
+from deliberation_mcp import viewer
 
 
 def _parse_tool_result(result: Any) -> Any:
@@ -146,17 +149,47 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_streamable_http_mcp_endpoint_mounted_with_viewer(tmp_path: Path) -> None:
-    import asyncio
+@pytest.mark.parametrize(
+    ("host", "port"), [("127.0.0.1", "bad"), ("127.0.0.1", "65536"), ("::1", "0")]
+)
+async def test_stdio_rooms_survive_unavailable_viewer(tmp_path: Path, host: str, port: str) -> None:
+    params = StdioServerParameters(
+        command=str(Path(sys.executable).with_name("deliberation-mcp")),
+        env={
+            **os.environ,
+            "DELIBERATION_DB_PATH": str(tmp_path / "board.db"),
+            "DELIBERATION_DISABLE_VIEWER": "",
+            "DELIBERATION_PUBLIC_URL": "",
+            "DELIBERATION_HOST": host,
+            "DELIBERATION_PORT": port,
+        },
+    )
+    async with stdio_client(params) as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        result = await client.call_tool("room_open", {"title": "t", "topic": "x", "participants": ["a", "b"]})
+        assert not result.is_error
+        opened = _parse_tool_result(result)
+        assert opened["board_url"] is None
+        listed = _parse_tool_result(await client.call_tool("room_list", {}))["result"]
+        assert [(r["room_id"], r["board_url"]) for r in listed] == [(opened["room_id"], None)]
 
+
+@pytest.mark.asyncio
+async def test_streamable_http_mcp_endpoint_mounted_with_viewer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from mcp.client.streamable_http import streamable_http_client
 
     db_path = tmp_path / "http_mcp.db"
     discovery = tmp_path / "viewer.json"
     daemon = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "deliberation_mcp.server", "--http",
+        sys.executable, "-c",
+        "import deliberation_mcp; deliberation_mcp.__version__ = 'previous-build'; "
+        "from deliberation_mcp.server import main; main()",
+        "--http",
         "--host", "0.0.0.0", "--port", "0", "--db", str(db_path),
     )
+    sidecar_pid = None
     try:
         async with asyncio.timeout(8):
             while not discovery.exists() or not discovery.stat().st_size:
@@ -186,7 +219,20 @@ async def test_streamable_http_mcp_endpoint_mounted_with_viewer(tmp_path: Path) 
                 )
                 assert opened["phase"] == "open"
                 assert opened["board_url"] == f"http://127.0.0.1:{port}/rooms/{opened['room_id']}"
+
+        monkeypatch.delenv("DELIBERATION_DISABLE_VIEWER", raising=False)
+        monkeypatch.setenv("DELIBERATION_HOST", "127.0.0.1")
+        monkeypatch.setenv("DELIBERATION_PORT", str(port))
+        fallback = await asyncio.to_thread(viewer.ensure_viewer_running, db_path)
+        replacement = json.loads(discovery.read_text())
+        assert replacement["pid"] != daemon.pid
+        sidecar_pid = replacement["pid"]
+        assert replacement["port"] != port and fallback == f"http://127.0.0.1:{replacement['port']}"
+        manual = viewer._fetch_health(port)
+        assert manual and manual["pid"] == daemon.pid and manual["managed"] is False
     finally:
+        if sidecar_pid is not None:
+            await asyncio.to_thread(viewer._terminate_pid, sidecar_pid)
         if daemon.returncode is None:
             daemon.terminate()
         await daemon.wait()
@@ -227,8 +273,6 @@ def test_wrap_errors_keeps_async_tools_as_coroutine_functions() -> None:
     assert not inspect.iscoroutinefunction(_wrap_errors(sync_ok))
     assert _wrap_errors(sync_ok)().structured_content == {"result": [1, 2]}
     with pytest.raises(ToolError, match="ROOM_NOT_FOUND"):
-        import asyncio
-
         asyncio.run(_wrap_errors(boom)())
 
 
@@ -272,6 +316,13 @@ async def test_compact_json_text_and_room_list_shapes(tmp_path: Path) -> None:
 
         missing = await client.call_tool("room_read", {"room_id": "nope", "wait_seconds": 2})
         assert missing.is_error is True and "ROOM_NOT_FOUND" in missing.content[0].text
+        marker = board.get_room_marker(rid)
+        async with asyncio.timeout(2):
+            unknown = await client.call_tool(
+                "room_read", {"room_id": rid, "participant_id": "unknown", "wait_seconds": 45},
+            )
+        assert unknown.is_error and "UNKNOWN_PARTICIPANT" in unknown.content[0].text
+        assert board.get_room_marker(rid) == marker
 
 
 async def _call(server: Any, args: dict[str, Any]) -> dict[str, Any]:
@@ -284,8 +335,6 @@ async def _call(server: Any, args: dict[str, Any]) -> dict[str, Any]:
 async def test_room_read_wait_blind_unlock_returns_full_board(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import asyncio
-
     import deliberation_mcp.server as srv
 
     monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.05)
@@ -306,10 +355,27 @@ async def test_room_read_wait_blind_unlock_returns_full_board(
 
 
 @pytest.mark.asyncio
+async def test_last_blind_post_receipt_precedes_unlock_cursor(tmp_path: Path) -> None:
+    board, server = _inproc(tmp_path)
+    rid = board.open_room(title="t", topic="x", participants=["a", "b"])["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "A"}])
+    receipt = board.post(room_id=rid, participant_id="b", items=[{"body": "B1"}, {"body": "B2"}])
+    args = {"room_id": rid, "participant_id": "b"}
+    first = await _call(server, {**args, "since_seq": 0})
+    assert first["points"][-1]["seq"] == receipt["seq"] == first["seq"] - 1
+    assert [p["id"] for p in first["points"]] == ["P1", "P2", "P3"]
+    for wait in (0, 45):
+        async with asyncio.timeout(2):
+            read = await _call(server, {**args, "since_seq": receipt["seq"], "wait_seconds": wait})
+        assert read["cursor_reset"] and read["points"] == first["points"]
+    delta = await _call(server, {**args, "since_seq": first["seq"]})
+    assert delta["cursor_reset"] is False and delta["new_entries"] == []
+
+
+@pytest.mark.asyncio
 async def test_room_read_wait_open_wakes_on_new_reply_and_closed_returns_now(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import asyncio
     import time
 
     import deliberation_mcp.server as srv
@@ -384,8 +450,6 @@ async def test_room_read_wait_timeout_is_side_effect_free_and_clamped(
 async def test_room_read_wait_is_cancellable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import asyncio
-
     import deliberation_mcp.server as srv
 
     monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.05)

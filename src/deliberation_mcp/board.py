@@ -255,23 +255,30 @@ class DiscussionBoard:
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         """Pure derivation separating historical blind provenance from latest stance per participant."""
         active_ids = {pid for pid, p in participants.items() if p["excluded_at"] is None}
-        points_raw: list[sqlite3.Row] = []
+        point_by_id: dict[str, sqlite3.Row] = {}
         replies_by_parent: dict[str, list[sqlite3.Row]] = {}
         merge_direct: dict[str, str] = {}
+        peer_challenge_ids: set[str] = set()
+        withdrawn_points: set[str] = set()
 
         for row in entries:
             if row["parent_id"] is None:
-                points_raw.append(row)
+                point_by_id[str(row["id"])] = row
             else:
                 pid = str(row["parent_id"])
                 replies_by_parent.setdefault(pid, []).append(row)
                 if str(row["stance"]) == "merge_into" and row["target_id"]:
                     merge_direct[pid] = str(row["target_id"])
+                elif row["stance"] == "challenge":
+                    # Judge authorship when the reply was written, before any later merge.
+                    challenged_point = _resolve_merge_target(pid, merge_direct)
+                    if row["author_id"] != point_by_id[challenged_point]["author_id"]:
+                        peer_challenge_ids.add(str(row["id"]))
+                elif row["stance"] == "withdraw" and row["author_id"] == point_by_id[pid]["author_id"]:
+                    withdrawn_points.add(pid)
 
-        point_by_id = {str(p["id"]): p for p in points_raw}
         merged_children: dict[str, list[sqlite3.Row]] = {}
-        for p in points_raw:
-            cid = str(p["id"])
+        for cid, p in point_by_id.items():
             if cid in merge_direct:
                 canon = _resolve_merge_target(cid, merge_direct)
                 if canon in point_by_id and canon != cid:
@@ -280,8 +287,7 @@ class DiscussionBoard:
         points_out: list[dict[str, Any]] = []
         point_index: dict[str, dict[str, Any]] = {}
 
-        for p in points_raw:
-            pid = str(p["id"])
+        for pid, p in point_by_id.items():
             author_id = str(p["author_id"])
             merged_into = (
                 _resolve_merge_target(pid, merge_direct) if pid in merge_direct else None
@@ -309,12 +315,12 @@ class DiscussionBoard:
                         combined_replies.append((r, ch_id))
             combined_replies.sort(key=lambda pair: int(pair[0]["seq"]))
 
-            author_withdrawn = False
+            author_withdrawn = pid in withdrawn_points
             peer_reviewed = False
             ever_challenged_ids: set[str] = set()
             latest_stance: dict[str, str] = {}
             if merged_into is None:
-                if author_id in active_ids:
+                if author_id in active_ids and not author_withdrawn:
                     latest_stance[author_id] = "agree"
                 for ch in children:
                     ch_author = str(ch["author_id"])
@@ -322,23 +328,20 @@ class DiscussionBoard:
                         latest_stance[ch_author] = "agree"
                         peer_reviewed = True
 
-                for rep, from_id in combined_replies:
+                for rep, _ in combined_replies:
                     actor = str(rep["author_id"])
                     if actor not in active_ids:
                         continue
                     st = str(rep["stance"])
+                    if rep["id"] in peer_challenge_ids:
+                        ever_challenged_ids.add(actor)
                     if actor == author_id:
-                        if from_id is None and st == "withdraw":
-                            author_withdrawn = True
-                            latest_stance.pop(actor, None)
-                    else:
-                        peer_reviewed = True
-                        if st == "challenge":
-                            ever_challenged_ids.add(actor)
-                        if st in ("agree", "challenge", "question"):
-                            latest_stance[actor] = st
-                        elif st == "withdraw":
-                            latest_stance.pop(actor, None)
+                        continue
+                    peer_reviewed = True
+                    if st in ("agree", "challenge", "question"):
+                        latest_stance[actor] = st
+                    elif st == "withdraw":
+                        latest_stance.pop(actor, None)
 
             agree_ids = {a for a, s in latest_stance.items() if s == "agree"}
             challenge_ids = {a for a, s in latest_stance.items() if s == "challenge"}
@@ -423,6 +426,7 @@ class DiscussionBoard:
             point_index[pid] = {
                 **entry_obj,
                 "author_id": author_id,
+                "author_withdrawn": author_withdrawn,
                 "agree_ids": agree_ids,
                 "challenge_ids": challenge_ids,
                 "ever_challenged_ids": ever_challenged_ids,
@@ -693,8 +697,10 @@ class DiscussionBoard:
                 )
             return results
 
-    def get_room_marker(self, room_id: str) -> tuple[int, str, int] | None:
-        """Lightweight marker polled by SSE viewer (covers both content seq and live presence)."""
+    def get_room_marker(
+        self, room_id: str, participant_id: str | None = None
+    ) -> tuple[int, str, int] | None:
+        """Read the content and presence marker, optionally checking the reader's seat."""
         with transaction(self.db_path, write=False) as conn:
             row = conn.execute(
                 "SELECT seq, phase, presence_seq FROM rooms WHERE id = ?",
@@ -702,6 +708,9 @@ class DiscussionBoard:
             ).fetchone()
             if row is None:
                 return None
+            if participant_id is not None:
+                participants = self._get_participants(conn, room_id)
+                self._require_participant(participants, participant_id, room_id)
             return int(row["seq"]), str(row["phase"]), int(row["presence_seq"] or 0)
 
     def read_room(
@@ -957,12 +966,12 @@ class DiscussionBoard:
                     f"Participant '{participant_id}' already submitted blind round; wait for unlock.",
                 )
 
-            seq = int(room["seq"])
+            write_seq = int(room["seq"])
             point_counter = int(room["point_counter"])
             created_ids: list[str] = []
 
             for item in parsed_items:
-                seq += 1
+                write_seq += 1
                 point_counter += 1
                 pid = f"P{point_counter}"
                 created_ids.append(pid)
@@ -982,13 +991,13 @@ class DiscussionBoard:
                         item.body,
                         json.dumps(item.refs, ensure_ascii=False),
                         phase,
-                        seq,
+                        write_seq,
                         now,
                     ),
                 )
 
             if not parsed_items:
-                seq += 1
+                write_seq += 1
 
             unlocked = False
             new_phase = phase
@@ -1034,6 +1043,8 @@ class DiscussionBoard:
                     ),
                 )
 
+            # Unlock is a separate board change after the last blind submission.
+            room_seq = write_seq + 1 if unlocked else write_seq
             conn.execute(
                 """
                 UPDATE rooms
@@ -1043,13 +1054,13 @@ class DiscussionBoard:
                 WHERE id = ?
                 """,
                 (
-                    seq,
+                    room_seq,
                     point_counter,
                     new_phase,
                     1 if unlocked else 0,
                     now,
                     1 if unlocked else 0,
-                    seq,
+                    room_seq,
                     room_id,
                 ),
             )
@@ -1068,7 +1079,7 @@ class DiscussionBoard:
                     "blind_done": sum(int(p["blind_done"]) for p in active_refreshed),
                     "done": sum(int(p["done"]) for p in active_refreshed),
                 },
-                "seq": seq,
+                "seq": write_seq,
             }
 
         return self._write_with_receipt("room_post", room_id, participant_id, client_msg_id, write)
@@ -1110,6 +1121,7 @@ class DiscussionBoard:
                 """
                 SELECT parent_id, target_id FROM entries
                 WHERE room_id = ? AND stance = 'merge_into' AND target_id IS NOT NULL
+                ORDER BY seq
                 """,
                 (room_id,),
             ).fetchall()
@@ -1148,6 +1160,14 @@ class DiscussionBoard:
                         raise BoardError("INVALID_MERGE_TARGET", "Circular merge is not allowed.")
                     merge_target = resolved
                     merge_map[item.target_id] = resolved
+                elif item.stance in ("challenge", "question"):
+                    canonical_id = _resolve_merge_target(item.target_id, merge_map)
+                    if point_authors[canonical_id] == participant_id:
+                        raise BoardError(
+                            "SELF_REVIEW",
+                            f"You authored '{canonical_id}'. Use withdraw or refine on that point, "
+                            "or post a new point.",
+                        )
 
                 seq += 1
                 reply_counter += 1

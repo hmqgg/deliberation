@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from deliberation_mcp import db
 from deliberation_mcp.board import (
     BoardError,
     DiscussionBoard,
@@ -248,6 +249,50 @@ def test_canonical_author_must_withdraw_on_the_canonical_point(tmp_path: Path) -
         ],
     )
     assert board.read_room(room_id=rid)["points"][0]["status"] == "withdrawn"
+
+
+def test_canonical_author_challenge_before_and_after_merge(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Merge", topic="History", participants=["a", "b"], blind=False)["room_id"]
+    for seat in ("a", "b"):
+        board.post(room_id=rid, participant_id=seat, items=[{"body": seat}])
+    reply = partial(board.reply, room_id=rid)
+    reply(participant_id="a", replies=[{"target_id": "P2", "stance": "challenge", "body": "Disagree"}])
+    merge = ReplyItem(target_id="P2", stance="merge_into", merge_target_id="P1", body="Same")
+    reply(participant_id="b", replies=[merge])
+    for target in ("P1", "P2"):
+        for stance in ("challenge", "question"):
+            with pytest.raises(BoardError, match="SELF_REVIEW.*P1.*withdraw.*refine"):
+                reply(participant_id="a", replies=[{"target_id": target, "stance": stance, "body": stance}])
+    main = board.read_room(room_id=rid)["points"][0]
+    assert main["status"] == "agreed" and len(main["stances"]["agree"]) == 2
+    board.close_room(room_id=rid)
+    author = next(m for m in board.get_model_stats()["models"] if m["model"] == "a")
+    assert author["challenges_issued"] == author["challenge_replies_issued"] == 1
+    assert author["challenges_upheld"] == 0
+
+
+def test_merge_validation_uses_latest_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    board = _board(tmp_path)
+    connect = db.connect_sqlite
+
+    def reverse_order(path: Path) -> sqlite3.Connection:
+        conn = connect(path)
+        conn.execute("PRAGMA reverse_unordered_selects = 1")
+        return conn
+
+    monkeypatch.setattr(db, "connect_sqlite", reverse_order)
+    rid = board.open_room(title="Merge", topic="Retarget", participants=["a", "b"], blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": body} for body in ("One", "Two", "Three")])
+
+    def merge(child: str, target: str) -> None:
+        item = ReplyItem(target_id=child, stance="merge_into", merge_target_id=target, body="Same")
+        board.reply(room_id=rid, participant_id="a", replies=[item])
+
+    merge("P1", "P2")
+    merge("P1", "P3")
+    with pytest.raises(BoardError, match="Circular merge"):
+        merge("P3", "P1")
 
 
 def test_incremental_read_includes_canonical_target_after_merge_and_child_replies(
@@ -528,6 +573,7 @@ def test_empty_receipts_across_auto_unlock_and_later_submissions(tmp_path: Path)
     assert post(participant_id="a") == {**first, "deduplicated": True}
     last = post(participant_id="b")
     assert (last["phase"], last["seq"]) == ("open", first["seq"] + 1)
+    assert board.read_room(room_id=rid)["seq"] == last["seq"] + 1
 
     reply = partial(board.reply, room_id=rid, replies=[], done=True, client_msg_id="round")
     done = reply(participant_id="a")
@@ -882,6 +928,35 @@ def test_independent_blind_drafts_merged_into_open_syntheses(tmp_path: Path) -> 
         for m in board.get_model_stats()["models"]
     }
     assert counts == {"alice": (2, 1, 1), "bob": (1, 1, 1), "editor": (0, 0, 0)}
+
+
+@pytest.mark.parametrize(
+    ("withdraw", "error"), [(None, None), ("P1", None), ("P3", None), (None, "P1"), (None, "P3")]
+)
+def test_blind_draft_merged_into_own_synthesis(
+    tmp_path: Path, withdraw: str | None, error: str | None
+) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Blind drafts", topic="Synthesis", participants=["a", "b"])["room_id"]
+    post = partial(board.post, room_id=rid)
+    post(participant_id="a", items=[{"body": "Draft A"}])
+    post(participant_id="b", items=[{"body": "Draft B"}])
+    post(participant_id="a", items=[{"body": "Synthesis"}])
+    reply = partial(board.reply, room_id=rid)
+    if withdraw:
+        reply(participant_id="a", replies=[{"target_id": withdraw, "stance": "withdraw", "body": "Retracted"}])
+    for seat, child in (("a", "P1"), ("b", "P2")):
+        merge = ReplyItem(target_id=child, stance="merge_into", merge_target_id="P3", body="Same")
+        reply(participant_id=seat, replies=[merge])
+    board.close_room(room_id=rid, point_tags={error: ["factual_error"]} if error else None)
+    models = {m["model"]: m for m in board.get_model_stats()["models"]}
+    a = models["a"]
+    assert a["blind_points"] == 1
+    assert a["blind_hits"] == a["blind_matched_points"] == int(not withdraw and not error)
+    assert a["reviewed_points"] == a["peer_agrees_possible"] == a["peer_agrees_received"] == 1
+    assert a["agreed_points"] == int("P3" not in (withdraw, error))
+    if not withdraw and not error:
+        assert models["b"]["blind_hits"] == models["b"]["blind_matched_points"] == 1
 
 
 def test_challenge_changed_to_question_before_withdrawal(tmp_path: Path) -> None:
