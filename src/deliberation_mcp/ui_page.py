@@ -157,29 +157,54 @@ UI_HTML = r"""<!doctype html>
   .live-pill.warn i { background: var(--am); animation: blink .9s infinite; }
   @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
 
-  /* COMMAND HEADER */
+  /* COMMAND HEADER — Always compact & balanced; long briefing/decision expand cleanly full-width below */
   .top {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto auto;
     gap: 14px;
-    margin-bottom: 14px;
+    margin-bottom: 12px;
+    align-items: stretch;
   }
+  .mission { display: flex; flex-direction: column; justify-content: center; }
   .mission h1 {
-    margin: 1px 0 5px;
-    font-size: 18.5px; font-weight: 700; color: #f6fbff; letter-spacing: .2px; line-height: 1.35;
+    margin: 1px 0 4px;
+    font-size: 18px; font-weight: 700; color: #f6fbff; letter-spacing: .2px; line-height: 1.32;
   }
-  .mission .topic { margin: 0; font-size: 13px; color: var(--fg2); white-space: pre-wrap; opacity: .88; }
+  .topic-clamp {
+    margin: 0; font-size: 12.5px; color: var(--fg2); opacity: .86;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .brief-toggles { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 7px; }
+  .mini-btn {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: .5px;
+    padding: 2px 9px; background: #0a2034; border: 1px solid #236587; color: #9fdcf5;
+    transition: .15s;
+  }
+  .mini-btn:hover { border-color: var(--cy); color: #ffffff; }
+  .mini-btn.on { border-color: var(--cy); background: rgba(0, 229, 255, 0.16); color: #ffffff; }
+  .mini-btn.ok { border-color: rgba(38, 255, 160, 0.55); color: var(--ok); background: rgba(38, 255, 160, 0.08); }
+
+  .drawer { margin-bottom: 12px; }
+  .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
   .guidelines {
-    margin-top: 8px; padding: 7px 10px;
-    background: #081828; border: 1px solid #154059; border-left: 2px solid var(--cy);
-    font-size: 12px; color: var(--mut); white-space: pre-wrap;
+    margin-top: 10px; padding: 9px 12px;
+    background: #081828; border: 1px solid #154059; border-left: 3px solid var(--cy);
+    font-size: 12.5px; color: var(--fg2);
   }
-  .outcome-banner {
-    margin-top: 9px; padding: 9px 12px;
-    background: #072222; border: 1px solid rgba(38, 255, 160, 0.5); border-left: 3px solid var(--ok);
-    font-size: 13px; color: #eafff6; white-space: pre-wrap;
+  .outcome-strip {
+    margin-bottom: 12px; padding: 10px 14px;
+    background: linear-gradient(90deg, #072222 0%, #061822 100%);
+    border: 1px solid rgba(38, 255, 160, 0.48); border-left: 3px solid var(--ok);
+    clip-path: polygon(0 8px, 8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%);
   }
-  .outcome-banner b { color: var(--ok); font-family: var(--mono); letter-spacing: 1px; margin-right: 6px; }
+  .outcome-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .outcome-title { font-size: 13.5px; color: #eafff6; font-weight: 600; }
+  .outcome-title b { color: var(--ok); font-family: var(--mono); letter-spacing: 1px; margin-right: 8px; }
+  .outcome-preview {
+    margin-top: 5px; font-size: 12.5px; color: #cdebe0;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .outcome-full { margin-top: 8px; padding-top: 8px; border-top: 1px dashed rgba(38, 255, 160, 0.25); }
 
   .status-box { display: flex; align-items: center; gap: 14px; padding-right: 20px; min-width: 264px; }
   .hex-lg-wrap {
@@ -219,7 +244,7 @@ UI_HTML = r"""<!doctype html>
     display: grid;
     grid-template-columns: 312px minmax(0, 1fr) 420px;
     gap: 16px;
-    align-items: start;
+    align-items: stretch;
   }
 
   /* OPERATIVES WING */
@@ -387,7 +412,7 @@ UI_HTML = r"""<!doctype html>
 
   /* RIGHT TARGET LOCK WING */
   .tgt-frame { display: flex; flex-direction: column; }
-  .tgt-scroll { max-height: 640px; overflow-y: auto; padding-right: 4px; }
+  .tgt-scroll { max-height: 760px; overflow-y: auto; padding-right: 4px; }
   .tgt-scroll::-webkit-scrollbar { width: 5px; }
   .tgt-scroll::-webkit-scrollbar-thumb { background: #1b5674; border-radius: 3px; }
   .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
@@ -408,11 +433,11 @@ UI_HTML = r"""<!doctype html>
   .align-bar i.bad { background: var(--mg); box-shadow: 0 0 7px rgba(255, 43, 214, 0.85); }
   .align-bar i.q { background: var(--am); box-shadow: 0 0 6px rgba(255, 176, 32, 0.72); }
 
-  .seat-matrix { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 6px; margin-bottom: 11px; }
+  .seat-matrix { display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 6px; margin-bottom: 11px; }
   .s-cell {
-    display: flex; align-items: center; justify-content: space-between; gap: 5px;
-    padding: 4px 8px; background: #071828; border: 1px solid #16445d; border-left: 3px solid var(--sc);
-    font-family: var(--mono); font-size: 11px;
+    display: flex; align-items: center; justify-content: space-between; gap: 4px; white-space: nowrap;
+    padding: 4px 6px; background: #071828; border: 1px solid #16445d; border-left: 3px solid var(--sc);
+    font-family: var(--mono); font-size: 10.5px;
   }
   .s-cell b { color: var(--fg); font-weight: 700; }
   .s-cell span { color: var(--sc); font-weight: 700; font-size: 10.5px; }
@@ -638,6 +663,8 @@ const state = {
   selId: null,
   filter: 'all',
   focusSeat: null,
+  briefOpen: false,
+  outcomeOpen: false,
   showIds: true,
   es: null,
 };
@@ -1002,6 +1029,10 @@ function switchView(nextView) {
   }
 }
 
+function isBlindHit(p) {
+  return (p.independent_blind_hits || 0) >= 2 || (p.tags || []).some(t => /blind|dup|盲审/i.test(String(t)));
+}
+
 function render() {
   if (state.view === 'stats') { renderStatsView(); return; }
   const s = state.snap;
@@ -1196,13 +1227,13 @@ function render() {
     const st = p.stances || {};
     const seatMatch = !state.focusSeat || p.author?.seat === state.focusSeat || (st.challenge || []).some(l => seatKey(l) === state.focusSeat);
     const isDim = !matchFilter(p) || !seatMatch;
-    const r = p.independent_blind_hits >= 2 ? 7.6 : 6;
+    const r = isBlindHit(p) ? 7.6 : 6;
     const lx = isSel ? 23 : r + 8;
     const ly = isSel ? -15 : 4;
     const lblW = Math.max(22, p.id.length * 8 + 8);
     blipsSvg += `<g class="blip ${isDim ? 'dimmed' : ''}" data-id="${esc(p.id)}" transform="translate(${x.toFixed(1)},${y.toFixed(1)})">
       ${p.status === 'contested' ? `<circle class="shock" r="${r + 4}" fill="none" stroke="${col}" stroke-width="1.5"/>` : ''}
-      ${p.independent_blind_hits >= 2 ? `<circle r="${r + 5.5}" fill="none" stroke="#a970ff" stroke-width="1.4" stroke-dasharray="3 2.5"/>` : ''}
+      ${isBlindHit(p) ? `<circle r="${r + 5.5}" fill="none" stroke="#a970ff" stroke-width="1.4" stroke-dasharray="3 2.5"/>` : ''}
       <circle r="${(r * 1.9).toFixed(1)}" fill="${col}" opacity="0.24"/>
       <circle class="bcore" r="${r}" fill="${col}" style="filter:drop-shadow(0 0 10px ${col})"/>
       <circle r="${(r * 0.38).toFixed(1)}" fill="#ffffff" opacity="0.96"/>
@@ -1273,7 +1304,7 @@ function render() {
     const chalSet = new Set((st.challenge || []).map(seatKey));
     const qSet = new Set((st.question || []).map(seatKey));
     const matrixHtml = activeParts.map(p => {
-      let sl = '待表态', sc = '#5e849d';
+      let sl = '待定', sc = '#5e849d';
       if (chalSet.has(p.seat)) { sl = '质疑'; sc = '#ff2bd6'; }
       else if (qSet.has(p.seat)) { sl = '提问'; sc = '#ffb020'; }
       else if (agreeSet.has(p.seat)) { sl = '赞同'; sc = '#26ffa0'; }
@@ -1335,13 +1366,39 @@ function render() {
   }).join('') : '<div style="padding:8px 6px;color:var(--mut)">尚无发言动态，等待评审提交…</div>';
 
   // Telemetry KPIs
-  const blindHits = points.filter(p => p.independent_blind_hits >= 2).length;
+  const blindHits = points.filter(isBlindHit).length;
   const activePts = points.filter(p => p.status !== 'withdrawn' && p.status !== 'merged').length;
   const convPct = activePts ? Math.round((counts.agreed / activePts) * 100) : 0;
   const donePct = activeParts.length ? Math.round((doneCnt / activeParts.length) * 100) : 0;
   const progLabel = s.phase === 'blind' ? 'BLIND LOCKED IN' : 'REVIEWERS DONE';
   const fillP = Math.round((donePct / 100) * 12);
   const fillC = Math.round((convPct / 100) * 12);
+
+  const hasLongBrief = Boolean((s.topic && (s.topic.length > 130 || s.topic.includes('\n'))) || s.guidelines);
+  const hasLongOutcome = Boolean(s.summary && (s.summary.length > 170 || s.summary.includes('\n')));
+  const firstTopicLine = String(s.topic || '').replace(/\s+/g, ' ').trim();
+  const firstSummaryLine = String(s.summary || '').replace(/\s+/g, ' ').trim();
+
+  const briefDrawerHtml = (hasLongBrief && state.briefOpen) ? `
+    <div class="frame drawer">
+      <div class="drawer-head">
+        <div class="lbl" style="margin:0">MISSION BRIEFING // FULL CONTEXT <span>${esc(s.room_id)}</span></div>
+        <button id="closeBriefBtn" class="mini-btn">收起议题 ▴</button>
+      </div>
+      <div class="md-body">${renderMd(s.topic)}</div>
+      ${s.guidelines ? `<div class="guidelines"><div class="mono" style="font-size:10.5px;color:var(--cy);margin-bottom:4px;letter-spacing:1.2px">GUIDELINES</div><div class="md-body">${renderMd(s.guidelines)}</div></div>` : ''}
+    </div>` : '';
+
+  const outcomeHtml = (s.decision || s.summary) ? `
+    <div class="outcome-strip">
+      <div class="outcome-top">
+        <div class="outcome-title">${s.decision ? `<b>DECISION</b>${esc(s.decision)}` : '<b>SUMMARY</b>'}</div>
+        ${hasLongOutcome ? `<button id="toggleOutcomeBtn" class="mini-btn ok">${state.outcomeOpen ? '收起结案总结 ▴' : '展开完整结案总结 ▾'}</button>` : ''}
+      </div>
+      ${s.summary ? (state.outcomeOpen || !hasLongOutcome
+        ? `<div class="outcome-full md-body">${renderMd(s.summary)}</div>`
+        : `<div class="outcome-preview">${esc(firstSummaryLine)}</div>`) : ''}
+    </div>` : '';
 
   const prevScroll = document.querySelector('.tgt-scroll')?.scrollTop || 0;
   const prevTermScroll = document.querySelector('.term')?.scrollTop || 0;
@@ -1351,9 +1408,10 @@ function render() {
       <div class="frame mission">
         <div class="lbl">MISSION BRIEFING <span>${esc(s.room_id)} · ${modeBits.join(' · ')}</span></div>
         <h1>${esc(s.title)}</h1>
-        <p class="topic">${esc(s.topic)}</p>
-        ${s.guidelines ? `<div class="guidelines"><b>GUIDELINES:</b> ${esc(s.guidelines)}</div>` : ''}
-        ${(s.decision || s.summary) ? `<div class="outcome-banner">${s.decision ? `<div><b>DECISION</b>${esc(s.decision)}</div>` : ''}${s.summary ? `<div style="margin-top:4px">${esc(s.summary)}</div>` : ''}</div>` : ''}
+        ${firstTopicLine ? `<p class="topic-clamp">${esc(firstTopicLine)}</p>` : ''}
+        ${hasLongBrief ? `<div class="brief-toggles">
+          <button id="toggleBriefBtn" class="mini-btn ${state.briefOpen ? 'on' : ''}">${state.briefOpen ? '收起议题与约束 ▴' : '展开完整议题与约束 ▾'}</button>
+        </div>` : ''}
       </div>
       <div class="frame status-box" style="--accent:${phaseMeta[1]}">
         <div class="hex-lg-wrap" style="--hc:${phaseMeta[1]}"><div class="hex-lg" style="background:${phaseMeta[1]}">${phaseMeta[0]}</div></div>
@@ -1369,6 +1427,8 @@ function render() {
         <div class="clock-sub">PRESENCE #${s.presence_seq || 0}</div>
       </div>
     </div>
+    ${briefDrawerHtml}
+    ${outcomeHtml}
 
     <div class="stage">
       <div class="frame ops-frame">
@@ -1435,6 +1495,10 @@ function render() {
   const newTerm = document.querySelector('.term');
   if (newTerm) newTerm.scrollTop = prevTermScroll;
 
+  const tb = $('toggleBriefBtn'), cb = $('closeBriefBtn'), ob = $('toggleOutcomeBtn');
+  if (tb) tb.onclick = () => { state.briefOpen = !state.briefOpen; render(); };
+  if (cb) cb.onclick = () => { state.briefOpen = false; render(); };
+  if (ob) ob.onclick = () => { state.outcomeOpen = !state.outcomeOpen; render(); };
   document.querySelectorAll('.blip, .qchip').forEach(el => el.onclick = () => { state.selId = el.dataset.id; render(); });
   document.querySelectorAll('.term-ln').forEach(el => el.onclick = () => { if (points.some(p => p.id === el.dataset.pid)) { state.selId = el.dataset.pid; render(); } });
   document.querySelectorAll('.fbtn').forEach(el => el.onclick = () => { state.filter = el.dataset.f; render(); });
@@ -1489,6 +1553,8 @@ function connect(roomId) {
   state.roomId = roomId;
   state.selId = null;
   state.focusSeat = null;
+  state.briefOpen = false;
+  state.outcomeOpen = false;
   state.filter = 'all';
   if (state.view === 'board') history.replaceState(null, '', `${BASE}/rooms/${roomId}`);
   setLive('warn', 'LINKING');
