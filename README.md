@@ -88,7 +88,7 @@ Ben's empty blind submission unlocks the board. The close result includes the de
 | `room_open` | Open a room (`blind=True`, `anonymous=True` by default, optional `guidelines`); returns `room_id` & `board_url` |
 | `room_read` | Read topic/guidelines/board, record live presence, fetch inline deltas with `since_seq`, or optionally wait for news with `wait_seconds` (default `0`, max `45`) |
 | `room_post` | Post 0..N Markdown points (commits blind round & auto-unlocks when all submit; adds points when open) |
-| `room_reply` | Batch threaded replies (`comment` / `agree` / `challenge` / `refine` / `question` / `withdraw` / `merge_into`) and/or mark `done=True` |
+| `room_reply` | Batch threaded replies (`comment` / `agree` / `challenge` / `refine` / `question` / `withdraw` / `merge_into`) and/or mark `done=True` (read everything, nothing more for now: another seat's new entry clears it, and it counts only after you read the newest peer entry) |
 | `room_unlock` | Early-unlock a blind room if a seat stalls |
 | `room_close` | Close room, reveal identities, optionally attach settlement `point_tags`, and return a digest |
 | `room_list` | List recent rooms with phase, counts, and `board_url` |

@@ -514,6 +514,7 @@ def test_idempotency_withdraw_unlock_and_concise_close(tmp_path: Path) -> None:
     assert rep1["created_ids"] == ["R1"]
     assert rep1["phase"] == "open"
 
+    board.read_room(room_id=rid, participant_id="b")
     board.reply(
         room_id=rid,
         participant_id="b",
@@ -586,6 +587,72 @@ def test_empty_receipts_across_auto_unlock_and_later_submissions(tmp_path: Path)
     assert post(participant_id="b") == {**last, "deduplicated": True}
     assert reply(participant_id="a") == {**done, "deduplicated": True}
     assert board.get_room_marker(rid) == marker
+
+
+def test_new_entries_clear_peer_done_but_bare_passes_do_not(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Done", topic="Quiescence", participants=["a", "b"], blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "A point"}])
+    for seat in ("a", "b"):
+        board.read_room(room_id=rid, participant_id=seat)
+
+    bare_post = partial(board.post, room_id=rid, participant_id="b", items=[], done=True, client_msg_id="pass")
+    passed = bare_post()
+    assert (passed["created_ids"], passed["done"], passed["progress"]["done"]) == ([], True, 1)
+    # A bare pass clears nobody, so the second pass reaches quiescence.
+    assert board.reply(room_id=rid, participant_id="a", done=True)["progress"]["all_done"] is True
+
+    # A new reply keeps the writer done and clears every other seat.
+    refined = board.reply(
+        room_id=rid, participant_id="a", done=True,
+        replies=[{"target_id": "P1", "stance": "refine", "body": "Narrower claim"}],
+    )
+    assert (refined["done"], refined["progress"]["done"], refined["progress"]["all_done"]) == (True, 1, False)
+    states = {p["participant_id"]: p["state"] for p in board.get_viewer_snapshot(room_id=rid)["participants"]}
+    assert states == {"a": "done", "b": "discussing"}
+    assert bare_post() == {**passed, "deduplicated": True}
+
+    # A new point clears the peer the same way.
+    board.read_room(room_id=rid, participant_id="b")
+    point = board.post(room_id=rid, participant_id="b", items=[{"body": "B point"}], done=True)
+    assert (point["done"], point["progress"]["done"]) == (True, 1)
+    assert board.read_room(room_id=rid)["progress"]["done"] == 1
+
+
+def test_done_counts_only_after_reading_the_newest_peer_entry(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Done", topic="Stale passes", participants=["a", "b"], blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "A point"}])
+
+    # b replies without reading: the reply lands but done=True does not count.
+    unread = board.reply(
+        room_id=rid, participant_id="b", done=True,
+        replies=[{"target_id": "P1", "stance": "challenge", "body": "Counterexample"}],
+    )
+    assert (unread["created_ids"], unread["done"]) == (["R1"], False)
+    # Unread challenges take precedence over done/discussing in the seat state.
+    a_state = {p["participant_id"]: p for p in board.get_viewer_snapshot(room_id=rid)["participants"]}["a"]
+    assert (a_state["state"], a_state["done"], a_state["unread_mentions_count"]) == ("needs_reply", False, 1)
+
+    # a's addendum lands between b's read and b's pass.
+    for seat in ("a", "b"):
+        board.read_room(room_id=rid, participant_id=seat)
+    board.reply(
+        room_id=rid, participant_id="a", done=True,
+        replies=[{"target_id": "P1", "stance": "refine", "body": "Addendum"}],
+    )
+    for stale in (
+        board.reply(room_id=rid, participant_id="b", done=True),
+        board.post(room_id=rid, participant_id="b", items=[], done=True),
+    ):
+        assert (stale["done"], stale["progress"]["done"]) == (False, 1)
+    b_state = {p["participant_id"]: p for p in board.get_viewer_snapshot(room_id=rid)["participants"]}["b"]
+    assert (b_state["done"], b_state["last_action"]) == (False, "replied:P1")
+
+    board.read_room(room_id=rid, participant_id="b")
+    final = board.reply(room_id=rid, participant_id="b", done=True, summary="P1 stays contested.")
+    assert (final["done"], final["progress"]["all_done"]) == (True, True)
+    assert board.read_room(room_id=rid)["points"][0]["status"] == "contested"
 
 
 def test_receipt_failure_rolls_back_the_post(tmp_path: Path) -> None:

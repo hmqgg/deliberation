@@ -128,7 +128,14 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
                     "room_id": rid, "participant_id": seat, "done": True,
                     "replies": [{"target_id": target, "stance": "agree", "body": "Good point."}],
                 }))
-                assert reply["progress"]["all_done"] == (seat == "p2")
+                # Each new reply clears the peer's done, so neither reply ends the room.
+                assert reply["done"] is True and reply["progress"]["all_done"] is False
+            # p1 must read p2's reply before its pass counts.
+            await session.call_tool("room_read", {"room_id": rid, "participant_id": "p1"})
+            final_pass = _parse_tool_result(await session.call_tool(
+                "room_reply", {"room_id": rid, "participant_id": "p1", "done": True},
+            ))
+            assert final_pass["created_ids"] == [] and final_pass["progress"]["all_done"] is True
             closed = _parse_tool_result(
                 await session.call_tool(
                     "room_close",
@@ -405,6 +412,98 @@ async def test_room_read_wait_open_wakes_on_new_reply_and_closed_returns_now(
     closed = await _call(server, {"room_id": rid, "since_seq": 10_000, "wait_seconds": 45})
     assert closed["phase"] == "closed"
     assert time.monotonic() - started < 1.0
+
+
+@pytest.mark.asyncio
+async def test_bare_pass_wakes_waiter_with_all_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    import deliberation_mcp.server as srv
+
+    monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.05)
+    board, server = _inproc(tmp_path)
+    rid = board.open_room(title="t", topic="x", participants=["a", "b"], blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "A"}], done=True)
+    b_args = {"room_id": rid, "participant_id": "b"}
+    b_cursor = (await _call(server, {**b_args, "since_seq": 0}))["seq"]
+    challenge = board.reply(
+        room_id=rid, participant_id="b", done=True,
+        replies=[{"target_id": "P1", "stance": "challenge", "body": "No."}],
+    )
+    assert challenge["progress"]["done"] == 1  # b's challenge cleared a
+    echo = await _call(server, {**b_args, "since_seq": b_cursor, "wait_seconds": 5})
+    assert [e["author"]["is_self"] for e in echo["new_entries"]] == [True]
+    await _call(server, {"room_id": rid, "participant_id": "a", "since_seq": 0})
+
+    task = asyncio.create_task(_call(server, {**b_args, "since_seq": echo["seq"], "wait_seconds": 5}))
+    await asyncio.sleep(0.2)
+    assert not task.done()
+    started = time.monotonic()
+    assert board.reply(room_id=rid, participant_id="a", done=True)["progress"]["all_done"] is True
+    out = await asyncio.wait_for(task, 3)
+    assert time.monotonic() - started < 1.0
+    assert out["new_entries"] == [] and out["progress"]["done"] == 2
+    assert board.read_room(room_id=rid)["points"][0]["status"] == "contested"
+
+
+async def _seat_loop(server: Any, board: Any, rid: str, me: str, script: list[list[dict[str, str]]]) -> int:
+    """Follow the orchestrator loop: exit when all done, answer or pass while not done, else wait."""
+    args = {"room_id": rid, "participant_id": me}
+    view = await _call(server, {**args, "since_seq": 0, "wait_seconds": 5})
+    cursor, timeouts = view["seq"], 0
+    while view["phase"] != "closed" and view["progress"]["done"] < view["progress"]["participants_total"]:
+        wait = 5
+        if not next(p for p in view["participants"] if p["is_self"])["done"]:
+            receipt = board.reply(room_id=rid, participant_id=me, replies=script.pop(0) if script else [], done=True)
+            if receipt["progress"]["all_done"]:
+                break
+            wait = 5 if receipt["done"] else 0  # done=false: a peer wrote after our read
+        out = await _call(server, {**args, "since_seq": cursor, "wait_seconds": wait})
+        if out.get("timed_out"):
+            timeouts += 1
+            assert timeouts < 3, f"{me} stalled"
+            continue
+        view, cursor = out, out["seq"]
+    return cursor
+
+
+@pytest.mark.asyncio
+async def test_blind_room_rounds_converge_on_final_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import deliberation_mcp.server as srv
+
+    monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.02)
+    board, server = _inproc(tmp_path)
+    rid = board.open_room(title="t", topic="x", participants=["a", "b"])["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "A claim"}])
+    board.post(room_id=rid, participant_id="b", items=[{"body": "B claim"}])
+
+    def say(target: str, stance: str) -> list[dict[str, str]]:
+        return [{"target_id": target, "stance": stance, "body": f"{stance} {target}"}]
+
+    # A seat speaks only when a peer entry cleared its done, so how many lines get used depends
+    # on interleaving (4 or 5); each seat answers at least twice.
+    scripts = {
+        "a": [say("P2", "challenge"), say("P1", "refine")],
+        "b": [say("P1", "challenge"), say("P2", "refine"), say("P1", "comment")],
+    }
+    async with asyncio.timeout(10):
+        cursors = dict(zip(scripts, await asyncio.gather(
+            *(_seat_loop(server, board, rid, seat, script) for seat, script in scripts.items())
+        ), strict=True))
+
+    final = board.read_room(room_id=rid)
+    assert final["progress"]["done"] == final["progress"]["participants_total"] == 2
+    spoken = 5 - sum(len(script) for script in scripts.values())
+    assert spoken >= 4 and sum(len(p["replies"]) for p in final["points"]) == spoken
+    assert [p["status"] for p in final["points"]] == ["contested", "contested"]
+    entries = [e for p in board.get_viewer_snapshot(room_id=rid)["points"] for e in (p, *p["replies"])]
+    for seat, cursor in cursors.items():
+        newest_peer = max(e["seq"] for e in entries if e["author"]["participant_id"] != seat)
+        assert cursor >= newest_peer, f"{seat} exited before reading the last peer entry"
 
 
 @pytest.mark.asyncio

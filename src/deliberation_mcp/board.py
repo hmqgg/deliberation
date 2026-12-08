@@ -527,7 +527,7 @@ class DiscussionBoard:
                 else:
                     state = "waiting"
             else:
-                if done and unread:
+                if unread:
                     state = "needs_reply"
                 elif done:
                     state = "done"
@@ -938,6 +938,37 @@ class DiscussionBoard:
             )
             return response
 
+    def _settle_done(
+        self,
+        conn: sqlite3.Connection,
+        room_id: str,
+        me: sqlite3.Row,
+        *,
+        done: bool,
+        wrote: bool,
+    ) -> bool:
+        """`done` means "read everything, nothing more for now".
+
+        A new entry clears every other active seat's `done`. A `done=True` request counts
+        only once the caller has read the newest entry by another seat.
+        """
+        participant_id = str(me["participant_id"])
+        if wrote:
+            conn.execute(
+                """
+                UPDATE participants SET done = 0
+                WHERE room_id = ? AND participant_id != ? AND excluded_at IS NULL
+                """,
+                (room_id, participant_id),
+            )
+        if not done:
+            return False
+        newest_peer_seq = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM entries WHERE room_id = ? AND author_id != ?",
+            (room_id, participant_id),
+        ).fetchone()[0]
+        return int(me["last_read_seq"] or 0) >= int(newest_peer_seq)
+
     def post(
         self,
         *,
@@ -1020,7 +1051,13 @@ class DiscussionBoard:
                     new_phase = "open"
                     unlocked = True
             else:
-                action = "done" if done else ("posted" if created_ids else "summary_updated")
+                settled = self._settle_done(conn, room_id, me, done=done, wrote=bool(created_ids))
+                if settled:
+                    action = "done"
+                elif created_ids:
+                    action = "posted"
+                else:
+                    action = "summary_updated" if clean_summary else str(me["last_action"] or "")
                 conn.execute(
                     """
                     UPDATE participants
@@ -1032,7 +1069,7 @@ class DiscussionBoard:
                     WHERE room_id = ? AND participant_id = ?
                     """,
                     (
-                        1 if done else 0,
+                        1 if settled else 0,
                         clean_summary,
                         clean_summary,
                         now,
@@ -1074,6 +1111,7 @@ class DiscussionBoard:
                 "created_ids": created_ids,
                 "phase": new_phase,
                 "unlocked": unlocked or new_phase == "open",
+                "done": bool(refreshed[participant_id]["done"]),
                 "progress": {
                     "participants_total": len(active_refreshed),
                     "blind_done": sum(int(p["blind_done"]) for p in active_refreshed),
@@ -1197,9 +1235,13 @@ class DiscussionBoard:
             if not parsed:
                 seq += 1
 
-            action = f"replied:{parsed[-1].target_id}" if parsed else "summary_updated"
-            if done:
+            settled = self._settle_done(conn, room_id, me, done=done, wrote=bool(created_ids))
+            if settled:
                 action = "done"
+            elif parsed:
+                action = f"replied:{parsed[-1].target_id}"
+            else:
+                action = "summary_updated" if clean_summary else str(me["last_action"] or "")
 
             conn.execute(
                 """
@@ -1212,7 +1254,7 @@ class DiscussionBoard:
                 WHERE room_id = ? AND participant_id = ?
                 """,
                 (
-                    1 if done else 0,
+                    1 if settled else 0,
                     clean_summary,
                     clean_summary,
                     now,
@@ -1240,7 +1282,7 @@ class DiscussionBoard:
                 "your_seat": str(me["seat"]),
                 "created_ids": created_ids,
                 "phase": phase,
-                "done": done or bool(me["done"]),
+                "done": bool(refreshed[participant_id]["done"]),
                 "progress": {
                     "participants_total": len(active_refreshed),
                     "done": done_cnt,

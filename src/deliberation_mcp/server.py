@@ -36,7 +36,7 @@ Lightweight shared blackboard for multi-LLM discussion, mutual challenge, and co
 - `room_open`: create a room (`blind=True` and `anonymous=True` by default; both configurable).
 - `room_read`: read topic/guidelines/board, or pass `since_seq` to fetch new entries & replies inline (optional `wait_seconds` ≤45 waits for news).
 - `room_post`: post 0..N concise Markdown points (commits Round 1 in blind mode; auto-unlocks when all submit).
-- `room_reply`: post threaded replies (`comment`/`agree`/`challenge`/`refine`/`question`/`withdraw`/`merge_into`) and/or mark `done=True`.
+- `room_reply`: post threaded replies (`comment`/`agree`/`challenge`/`refine`/`question`/`withdraw`/`merge_into`) and/or mark `done=True` (read everything, nothing more for now; another seat's new entry clears it, and it counts only after you read the newest peer entry).
 - `room_close` / `room_unlock` / `room_list` / `room_stats`: close with digest, unlock stalled blind rooms, list rooms, or query cross-room model stats.
 """.strip()
 
@@ -205,7 +205,11 @@ def create_server(
         summary: str = "",
         client_msg_id: str | None = None,
     ) -> dict[str, Any]:
-        """Post threaded replies/stances on points and/or mark yourself `done=True`."""
+        """Post threaded replies/stances and/or mark `done=True` (you read everything; nothing more for now).
+
+        Another seat's new point or reply clears `done`. `done=True` counts only after you read the newest
+        peer entry; the receipt reports the stored value.
+        """
         return store.reply(
             room_id=room_id,
             participant_id=participant_id,
