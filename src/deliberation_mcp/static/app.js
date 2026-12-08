@@ -187,6 +187,7 @@ function crownSets(models) {
   return {
     agreement: best(m => m.agreement_rate, true, false),
     contested: best(m => m.reviewed_points > 0 ? m.contested_rate : null, false, true),
+    factualError: best(m => m.total_points > 0 ? m.factual_error_rate : null, false, true),
     blind: best(m => m.blind_points > 0 ? m.blind_hit_rate : null),
     peerApproval: best(m => m.peer_approval_rate, true, false),
     challenge: best(m => m.replies_total > 0 ? m.challenge_rate : null, true, false),
@@ -202,8 +203,10 @@ function tagColor(t) {
   return '#00e5ff';
 }
 
-function tagCounts(tags) {
-  return Object.entries(tags || {}).map(([tag, n]) => `${esc(tag)} × ${n}`).join(' · ') || '—';
+function tagTip(tags) {
+  return Object.entries(tags || {})
+    .filter(([tag]) => !BLIND_OVERLAP_TAGS.has(String(tag).trim().toLowerCase()))
+    .map(([tag, n]) => `${tag}×${n}`).join(', ');
 }
 
 function renderStatsView() {
@@ -226,6 +229,8 @@ function renderStatsView() {
     const init = String(m.model || '?').replace(/^[^a-zA-Z0-9]+/, '').charAt(0).toUpperCase() || '?';
     const agr = m.agreement_rate != null ? `${m.agreement_rate}%` : '—';
     const con = m.contested_rate != null ? `${m.contested_rate}%` : '—';
+    const err = m.factual_error_rate != null ? `${m.factual_error_rate}%` : '—';
+    const awd = m.author_withdrawal_rate != null ? `${m.author_withdrawal_rate}%` : '—';
     const uph = m.challenge_upheld_rate != null ? `${m.challenge_upheld_rate}%` : '—';
     const filled = Math.round(((m.agreement_rate || 0) / 100) * 12);
     const effs = (m.reasoning_efforts || []).map(e => `<span class="eff-tag ${esc(e.reasoning_effort)}">${esc(e.reasoning_effort)}</span>`).join('');
@@ -248,8 +253,8 @@ function renderStatsView() {
       <div class="ace-grid">
         <div class="ace-stat"><b style="color:var(--ok)">${agr}</b><span>同行支持率</span></div>
         <div class="ace-stat"><b style="color:var(--mg)">${con}</b><span>争议率</span></div>
-        <div class="ace-stat"><b style="color:#ff5478">${m.author_withdrawn_points}</b><span>作者撤回</span></div>
-        <div class="ace-stat"><b style="color:#ff8a3d">${m.factual_error_tagged_points}</b><span>事实错误标签</span></div>
+        <div class="ace-stat"><b style="color:#ff5478">${err}</b><span>事实错误率</span></div>
+        <div class="ace-stat"><b style="color:#ff8a3d">${awd}</b><span>主动撤回率</span></div>
         <div class="ace-stat"><b style="color:var(--vio)">${blindRateText(m)}</b><span>盲审命中率</span></div>
         <div class="ace-stat"><b style="color:var(--cy)">${uph}</b><span>质疑命中率</span></div>
       </div>
@@ -270,6 +275,8 @@ function renderStatsView() {
       : (efforts.length === 1 ? `<span class="eff-tag ${esc(efforts[0].reasoning_effort)}">${esc(efforts[0].reasoning_effort)}</span>` : '');
     const agrTxt = m.agreement_rate != null ? `${m.agreement_rate}%` : '—';
     const conTxt = m.contested_rate != null ? `${m.contested_rate}%` : '—';
+    const errTxt = m.factual_error_rate != null ? `${m.factual_error_rate}%` : '—';
+    const awdTxt = m.author_withdrawal_rate != null ? `${m.author_withdrawal_rate}%` : '—';
     const bldPct = m.blind_hit_rate != null ? m.blind_hit_rate : 0;
     const paPct = m.peer_approval_rate != null ? m.peer_approval_rate : 0;
     const paTxt = m.peer_approval_rate != null ? `${m.peer_approval_rate}%` : '—';
@@ -277,55 +284,57 @@ function renderStatsView() {
     const uphPct = m.challenge_upheld_rate != null ? m.challenge_upheld_rate : 0;
     const uphTxt = m.challenge_upheld_rate != null ? `${m.challenge_upheld_rate}%` : '—';
     const rfTxt = m.replies_total > 0 ? `${m.refine_rate}%` : '—';
+    const tip = tagTip(m.tags_received);
 
     const parent = `<tr class="m-row ${canExp ? 'exp' : ''}" ${canExp ? `data-model="${esc(m.model)}"` : ''}>
       <td class="rk-num">#${String(idx + 1).padStart(2, '0')}</td>
-      <td><div class="m-cell">${lead}<span class="m-hex" style="background:${mc}">${esc(init)}</span><b class="mono">${esc(m.model)}</b>${effPill}${!m.sufficient_sample ? `<span class="low-tag">小样本</span>` : ''}</div></td>
+      <td><div class="m-cell" ${tip ? `title="结案标签：${esc(tip)}"` : ''}>${lead}<span class="m-hex" style="background:${mc}">${esc(init)}</span><b class="mono">${esc(m.model)}</b>${effPill}${!m.sufficient_sample ? `<span class="low-tag">小样本</span>` : ''}</div></td>
       <td class="mono"><b>${m.rooms_participated} 场</b><span class="ci-txt">${m.reviewed_points} / ${m.total_points} 点</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--ok)"><i style="width:${m.agreement_rate || 0}%"></i></span>${cr('agreement', m, `<b>${agrTxt}</b>`)}${fmtCi(m.agreement_rate_ci)}</td>
       <td class="mono"><span class="mbar" style="--bc:var(--mg)"><i style="width:${m.contested_rate || 0}%"></i></span>${cr('contested', m, `<b>${conTxt}</b>`)}${fmtCi(m.contested_rate_ci)}</td>
-      <td class="mono">${m.author_withdrawn_points}</td>
-      <td class="mono">${m.factual_error_tagged_points}</td>
+      <td class="mono" ${tip ? `title="结案标签：${esc(tip)}"` : ''}><span class="mbar" style="--bc:#ff5478"><i style="width:${m.factual_error_rate || 0}%"></i></span>${cr('factualError', m, `<b>${errTxt}</b>`)}<span class="ci-txt">${m.factual_error_tagged_points || 0} / ${m.total_points || 0} 点</span></td>
+      <td class="mono"><span class="mbar" style="--bc:#ff8a3d"><i style="width:${m.author_withdrawal_rate || 0}%"></i></span><b>${awdTxt}</b><span class="ci-txt">${m.author_withdrawn_points || 0} / ${m.total_points || 0} 点</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--vio)"><i style="width:${bldPct}%"></i></span>${cr('blind', m, `<b>${blindRateText(m)}</b>`)}<span class="ci-txt">${m.blind_matched_points || 0} / ${m.blind_points || 0} 盲审</span></td>
       <td class="mono"><span class="mbar" style="--bc:#2dd4bf"><i style="width:${paPct}%"></i></span>${cr('peerApproval', m, `<b>${paTxt}</b>`)}<span class="ci-txt">${m.peer_agrees_received} / ${m.peer_agrees_possible || 0} 票</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--am)"><i style="width:${m.challenge_rate || 0}%"></i></span>${cr('challenge', m, `<b>${chTxt}</b>`)}<span class="ci-txt">${m.challenge_replies_issued} / ${m.replies_total} 回复</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--cy)"><i style="width:${uphPct}%"></i></span>${cr('upheld', m, `<b>${uphTxt}</b>`)}<span class="ci-txt">${m.challenges_upheld} / ${m.challenges_issued} 质疑</span></td>
       <td class="mono"><span class="mbar" style="--bc:#38bdf8"><i style="width:${m.refine_rate || 0}%"></i></span>${cr('refine', m, `<b>${rfTxt}</b>`)}<span class="ci-txt">${m.refines_issued} / ${m.replies_total} 回复</span></td>
-      <td>${tagCounts(m.tags_received)}</td>
     </tr>`;
     if (!isExp) return parent;
     return parent + efforts.map((e, ei) => {
       const last = ei === efforts.length - 1;
       const eAgr = e.agreement_rate != null ? `${e.agreement_rate}%` : '—';
       const eCon = e.contested_rate != null ? `${e.contested_rate}%` : '—';
+      const eErr = e.factual_error_rate != null ? `${e.factual_error_rate}%` : '—';
+      const eAwd = e.author_withdrawal_rate != null ? `${e.author_withdrawal_rate}%` : '—';
       const ePa = e.peer_approval_rate != null ? `${e.peer_approval_rate}%` : '—';
       const eCh = e.replies_total > 0 ? `${e.challenge_rate}%` : '—';
       const eUph = e.challenge_upheld_rate != null ? `${e.challenge_upheld_rate}%` : '—';
       const eRf = e.replies_total > 0 ? `${e.refine_rate}%` : '—';
+      const eTip = tagTip(e.tags_received);
       return `<tr class="e-row">
         <td></td>
         <td><span class="branch">${last ? '└' : '├'}</span><span class="eff-tag ${esc(e.reasoning_effort)}">${esc(e.reasoning_effort)}</span>${!e.sufficient_sample ? ` <span class="low-tag">小样本</span>` : ''}</td>
         <td class="mono">${e.rooms_participated} 场<span class="ci-txt">${e.reviewed_points} / ${e.total_points} 点</span></td>
         <td class="mono">${eAgr}${fmtCi(e.agreement_rate_ci)}</td>
         <td class="mono">${eCon}${fmtCi(e.contested_rate_ci)}</td>
-        <td class="mono">${e.author_withdrawn_points}</td>
-        <td class="mono">${e.factual_error_tagged_points}</td>
+        <td class="mono" ${eTip ? `title="结案标签：${esc(eTip)}"` : ''}>${eErr}<span class="ci-txt">${e.factual_error_tagged_points || 0} / ${e.total_points || 0}</span></td>
+        <td class="mono">${eAwd}<span class="ci-txt">${e.author_withdrawn_points || 0} / ${e.total_points || 0}</span></td>
         <td class="mono">${blindRateText(e)}<span class="ci-txt">${e.blind_matched_points || 0} / ${e.blind_points || 0}</span></td>
         <td class="mono">${ePa}<span class="ci-txt">${e.peer_agrees_received} / ${e.peer_agrees_possible || 0}</span></td>
         <td class="mono">${eCh}<span class="ci-txt">${e.challenge_replies_issued} / ${e.replies_total}</span></td>
         <td class="mono">${eUph}<span class="ci-txt">${e.challenges_upheld} / ${e.challenges_issued}</span></td>
         <td class="mono">${eRf}<span class="ci-txt">${e.refines_issued} / ${e.replies_total}</span></td>
-        <td>${tagCounts(e.tags_received)}</td>
       </tr>`;
     }).join('');
-  }).join('') : `<tr><td colspan="13" style="text-align:center;padding:34px 12px;color:var(--mut)">暂无已结案房间的模型战绩。</td></tr>`;
+  }).join('') : `<tr><td colspan="12" style="text-align:center;padding:34px 12px;color:var(--mut)">暂无已结案房间的模型战绩。</td></tr>`;
 
   $('root').innerHTML = `
     <div class="lb-top">
       <div class="frame mission">
         <div class="lbl">FLEET LEADERBOARD <span>CROSS-ROOM EMPIRICAL TELEMETRY</span></div>
         <h1>模型统计与实战排行榜</h1>
-        <p class="topic">排行榜只统计已结案房间。同行支持率按已复核的观点计算。争议率包含仍受质疑、撤回或按标签判为事实错误的已复核观点。作者撤回按观点最终状态计数；事实错误按结案时直接标注 <code>factual_error</code> 或历史别名的观点计数。同一观点可同时计入两项。盲审命中率按观点计算，每条命中的观点只计一次。👑 表示该项有可比较的模型且成绩领先。</p>
+        <p class="topic">排行榜只统计已结案房间。同行支持率与争议率按已复核观点计算；事实错误率按结案 <code>factual_error</code> 标签占总观点数计算；主动撤回率按作者撤回占总观点数计算（不混入事实错误）；盲审命中率按盲审观点计算，每条命中只计一次。👑 表示该项有可比较的模型且成绩领先。</p>
         <div class="lb-actions">
           ${expandable.length ? `<button id="toggleAllExpBtn" class="tool-btn">${allExp ? '− 全部收起' : '+ 全部展开强度'}</button>` : ''}
           <button id="refreshStatsBtn" class="tool-btn">↻ 刷新统计</button>
@@ -338,8 +347,8 @@ function renderStatsView() {
           <div class="kpi" style="--c:#00e5ff"><b>${d.rooms_scanned}</b><span>ROOMS</span></div>
           <div class="kpi" style="--c:#26ffa0"><b>${d.overall_agreement_rate_pct}%</b><span>PEER SUPPORTED</span></div>
           <div class="kpi" style="--c:#ff2bd6"><b>${d.overall_contested_rate_pct}%</b><span>CONTESTED</span></div>
-          <div class="kpi" style="--c:#ff5478"><b>${d.total_author_withdrawn_points}</b><span>作者撤回</span></div>
-          <div class="kpi" style="--c:#ff8a3d"><b>${d.total_factual_error_tagged_points}</b><span>事实错误标签</span></div>
+          <div class="kpi" style="--c:#ff5478"><b>${d.overall_factual_error_rate_pct ?? 0}%</b><span>FACTUAL ERROR</span></div>
+          <div class="kpi" style="--c:#ff8a3d"><b>${d.overall_author_withdrawal_rate_pct ?? 0}%</b><span>WITHDRAWN</span></div>
         </div>
       </div>
     </div>
@@ -355,14 +364,13 @@ function renderStatsView() {
               <th>场次 · 复核</th>
               <th>同行支持率</th>
               <th>争议率</th>
-              <th>作者撤回</th>
-              <th>事实错误标签</th>
+              <th>事实错误率</th>
+              <th>主动撤回率</th>
               <th>盲审命中率</th>
               <th>同行赞同率</th>
               <th>质疑提出率</th>
               <th>质疑命中率</th>
               <th>建设性补充</th>
-              <th>结案标签 · 次数</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>

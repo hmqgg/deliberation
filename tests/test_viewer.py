@@ -408,15 +408,34 @@ def test_convergence_requires_all_active_votes_and_no_questions() -> None:
     """)
 
 
-def test_stats_show_withdrawals_and_closing_tags_separately() -> None:
+def test_stats_show_factual_error_and_withdrawal_rates() -> None:
     _check_viewer_js("""
-        state.stats = {total_author_withdrawn_points: 2, total_factual_error_tagged_points: 1,
-          models: [{model: 'Model A', author_withdrawn_points: 2, factual_error_tagged_points: 1,
-            tags_received: {'过度防御': 2, '<custom>': 1}}]};
+        state.stats = {
+          overall_factual_error_rate_pct: 10.0,
+          overall_author_withdrawal_rate_pct: 20.0,
+          models: [
+            {
+              model: 'Model A', total_points: 10,
+              factual_error_tagged_points: 1, factual_error_rate: 10.0,
+              author_withdrawn_points: 2, author_withdrawal_rate: 20.0,
+              tags_received: {'blind_overlap': 5, 'factual_error': 1, '<custom>': 2},
+            },
+            {
+              model: 'Model B', total_points: 10,
+              factual_error_tagged_points: 0, factual_error_rate: 0.0,
+              author_withdrawn_points: 0, author_withdrawal_rate: 0.0,
+              tags_received: {},
+            },
+          ],
+        };
         renderStatsView();
         const html = $('root').innerHTML;
-        assert.ok(html.includes('>2</b><span>作者撤回'));
-        assert.ok(html.includes('>1</b><span>事实错误标签'));
-        assert.ok(html.includes('过度防御 × 2') && html.includes('&lt;custom&gt; × 1'));
-        assert.doesNotMatch(html, /FALSIFIED|被证伪率|OVERREACT|过度反应率/i);
+        assert.ok(html.includes('>10%</b><span>FACTUAL ERROR'));
+        assert.ok(html.includes('>20%</b><span>WITHDRAWN'));
+        assert.ok(html.includes('>10%</b><span class="ci-txt">1 / 10 点</span>'));
+        assert.ok(html.includes('>20%</b><span class="ci-txt">2 / 10 点</span>'));
+        assert.ok(html.includes('结案标签：factual_error×1, &lt;custom&gt;×2'));
+        assert.ok(!html.includes('blind_overlap×5'));
+        assert.deepEqual([...crownSets(state.stats.models).factualError], ['Model B']);
+        assert.doesNotMatch(html, /FALSIFIED|被证伪率|OVERREACT|过度反应率|结案标签 · 次数/i);
     """)

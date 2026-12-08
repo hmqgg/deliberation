@@ -106,6 +106,8 @@ def _finalize_metrics(
     agr = totals["agreed_points"]
     con = totals["contested_points"]
     wdr = totals["withdrawn_points"]
+    awdr = totals["author_withdrawn_points"]
+    ferr = totals["factual_error_tagged_points"]
     ovr = totals["overreaction_points"]
     bpts = totals["blind_points"]
     bmatch = totals["blind_matched_points"]
@@ -132,6 +134,10 @@ def _finalize_metrics(
         "agree_rate_given": _percentage(totals["agrees_issued"], reps),
         "withdrawal_rate": _percentage(wdr, rev),
         "withdrawal_rate_ci": _wilson_ci_95(wdr, rev),
+        "author_withdrawal_rate": _percentage(awdr, tot),
+        "author_withdrawal_rate_ci": _wilson_ci_95(awdr, tot),
+        "factual_error_rate": _percentage(ferr, tot),
+        "factual_error_rate_ci": _wilson_ci_95(ferr, tot),
         "challenge_upheld_rate": _percentage(uph, iss),
         "challenge_upheld_rate_ci": _wilson_ci_95(uph, iss),
         "tags_received": dict(sorted(tags_map.items(), key=lambda kv: (-kv[1], kv[0]))),
@@ -325,5 +331,11 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
         "overall_contested_rate_pct": _percentage(disputed, reviewed) or 0.0,
         "overall_overreaction_rate_pct": _percentage(overall["overreaction_points"], points) or 0.0,
         "overall_withdrawal_rate_pct": _percentage(overall["withdrawn_points"], reviewed) or 0.0,
+        "overall_author_withdrawal_rate_pct": (
+            _percentage(overall["author_withdrawn_points"], points) or 0.0
+        ),
+        "overall_factual_error_rate_pct": (
+            _percentage(overall["factual_error_tagged_points"], points) or 0.0
+        ),
         "models": models_out,
     }

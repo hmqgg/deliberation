@@ -782,7 +782,9 @@ def test_cross_room_model_stats_and_effort_breakdown(
     assert gemini["agreed_points"] == 1
     assert gemini["withdrawn_points"] == 1
     assert gemini["author_withdrawn_points"] == 1
+    assert gemini["author_withdrawal_rate"] == 50.0
     assert gemini["factual_error_tagged_points"] == 0
+    assert gemini["factual_error_rate"] == 0.0
     assert gemini["disputed_points"] == 1
     assert gemini["contested_rate"] == 50.0
     assert gemini["withdrawal_rate"] == 50.0
@@ -971,7 +973,9 @@ def test_semantic_preset_tags_drive_factual_error_upheld_and_blind_overlap(tmp_p
     assert opus["contested_points"] == 0
     assert opus["withdrawn_points"] == 1
     assert opus["author_withdrawn_points"] == 0
+    assert opus["author_withdrawal_rate"] == 0.0
     assert opus["factual_error_tagged_points"] == 1
+    assert opus["factual_error_rate"] == 50.0
     assert opus["disputed_points"] == 1
     assert opus["contested_rate"] == 50.0
     assert opus["withdrawal_rate"] == 50.0
