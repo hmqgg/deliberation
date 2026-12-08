@@ -25,7 +25,11 @@ from deliberation_mcp.board import (
     PostItem,
     ReplyItem,
 )
-from deliberation_mcp.viewer import DEFAULT_HOST, DEFAULT_VIEWER_PORT, ensure_viewer_running
+from deliberation_mcp.viewer import (
+    ensure_viewer_running,
+    viewer_host_from_env,
+    viewer_port_from_env,
+)
 
 SERVER_INSTRUCTIONS = """
 Lightweight shared blackboard for multi-LLM discussion, mutual challenge, and consensus alignment.
@@ -155,9 +159,7 @@ def create_server(
             if start_phase == "blind":
                 if cur_phase != "blind":
                     return await _read(0)
-            elif cur_phase == "closed" or (
-                cur_phase == "open" and (since_seq <= 0 or cur_seq > since_seq)
-            ):
+            elif cur_phase == "closed" or (cur_phase == "open" and cur_seq > max(0, since_seq)):
                 return await _read(since_seq)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -215,7 +217,9 @@ def create_server(
 
     @_tool(annotations=WRITE_OP)
     def room_unlock(room_id: str) -> dict[str, Any]:
-        """Unlock a blind room early into open discussion if a seat is stalled."""
+        """Open a blind room early. If nobody has submitted, all seats stay active.
+        Otherwise, participants who have not submitted are excluded from further posting and replies.
+        """
         return store.unlock_room(room_id=room_id)
 
     @_tool(annotations=WRITE_OP)
@@ -227,21 +231,13 @@ def create_server(
             dict[str, list[str]] | None,
             Field(
                 description=(
-                    "Optional post-hoc settlement tags per point ID (e.g. {'P5': ['over_engineering']}). "
-                    "Preset semantic tags for cross-room stats: "
-                    "'over_engineering' (excessive complexity/scope), "
-                    "'over_defensive' (over-defensive restriction/guard), "
-                    "'factual_error' (refuted by evidence or orally retracted in discussion), "
-                    "'blind_overlap' (blind-round point independently matched by another seat). "
-                    "Other freeform tags are also allowed. "
-                    "STRICT RULES: (1) Strictly retrospective — NEVER mention, hint, or steer toward any tags before closing. "
-                    "(2) Ground strictly in actual peer exchange — tag a point ONLY when peer replies/challenges explicitly established it, "
-                    "never from Chair-only private opinion; omitting point_tags is normal when none arose."
+                    "Map point IDs to lists of tags. Tags may be freeform or one of the room_stats "
+                    "presets (over_engineering, over_defensive, factual_error, blind_overlap)."
                 )
             ),
         ] = None,
     ) -> dict[str, Any]:
-        """Close the room, reveal identities, optionally record post-hoc `point_tags` grounded strictly in the peer exchange, and return a digest."""
+        """Close the room, reveal identities, optionally record point tags, and return a digest."""
         return store.close_room(
             room_id=room_id,
             decision=decision,
@@ -273,12 +269,8 @@ def main() -> None:
     """Run the deliberation MCP server (stdio by default, or unified HTTP daemon with --http)."""
     parser = argparse.ArgumentParser(description="Deliberation Blackboard MCP server.")
     parser.add_argument("--http", action="store_true", help="Serve Streamable HTTP MCP + Web UI.")
-    parser.add_argument("--host", default=os.environ.get("DELIBERATION_HOST", DEFAULT_HOST))
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=int(os.environ.get("DELIBERATION_PORT", str(DEFAULT_VIEWER_PORT))),
-    )
+    parser.add_argument("--host", default=viewer_host_from_env())
+    parser.add_argument("--port", type=int, default=viewer_port_from_env())
     parser.add_argument("--db", default="", help="Path to SQLite rooms.db")
     parser.add_argument("--idle-seconds", type=int, default=0, help="Idle auto-exit (0 = forever).")
     args = parser.parse_args()

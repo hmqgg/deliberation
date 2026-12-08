@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
+from deliberation_mcp.board import _BLIND_OVERLAP_TAGS
+
 UI_HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -633,6 +637,7 @@ const BASE = location.pathname.replace(/(\/rooms\/[^/]*|\/stats)\/?$/, '').repla
 const SEAT_PALETTE = ['#7c8cff', '#ff4fa3', '#26ffa0', '#00e5ff', '#ffb020', '#c084fc', '#fb7185', '#38bdf8'];
 const STC = { contested: '#ff2bd6', open: '#00e5ff', agreed: '#26ffa0', withdrawn: '#526f82', merged: '#526f82' };
 const STL = { contested: '争议中', open: '开放中', agreed: '已达成', withdrawn: '已撤回', merged: '已合并' };
+const BLIND_OVERLAP_TAGS = new Set(__BLIND_OVERLAP_TAGS__);
 const RPL = {
   agree: ['AGREE · 赞同', '#26ffa0'],
   challenge: ['CHALLENGE · 质疑', '#ff2bd6'],
@@ -672,6 +677,7 @@ const state = {
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const phaseName = p => ({ blind: '盲写收集', open: '公开交锋', closed: '已结案' }[p] || p);
 const seatKey = label => String(label || '').split(' ')[0];
+const isAnonymousView = s => !state.showIds && s?.phase !== 'closed';
 
 function hash01(s) {
   let h = 2166136261;
@@ -698,12 +704,18 @@ function fmtDur(start, end) {
 
 function renderMd(raw) {
   const safe = esc(raw || '');
-  const blocks = safe.split(/```[\w-]*\n?([\s\S]*?)```/g);
+  const blocks = safe.split(/```[^\n`]*\n([\s\S]*?)```/g);
+  const fmt = line => {
+    const spans = [];
+    // The input is already HTML-escaped, so literal <code:N> slots cannot collide with text.
+    return line.replace(/`([^`]+)`/g, (_, code) => `<code:${spans.push(code) - 1}>`)
+      .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+      .replace(/<code:(\d+)>/g, (_, i) => `<code>${spans[i]}</code>`);
+  };
   return blocks.map((part, idx) => {
     if (idx % 2 === 1) return `<pre><code>${part.trim()}</code></pre>`;
     const lines = part.split('\n');
     let html = '', inUl = false;
-    const fmt = s => s.replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
     for (const line of lines) {
       const t = line.trim();
       if (/^[-*]\s+/.test(t)) {
@@ -754,8 +766,8 @@ function renderStandby() {
           <circle r="5" fill="#00e5ff" style="filter:drop-shadow(0 0 8px #00e5ff)"/>
         </svg>
       </div>
-      <h2>STANDBY // AWAITING ROOM_OPEN</h2>
-      <p>当前暂无讨论室。任意 Agent 调用 <code>room_open</code> 后，星图指挥舱将自动锁定房间并实时同步讨论进度。</p>
+      <h2>${state.roomId ? 'LINKING' : 'STANDBY // AWAITING ROOM_OPEN'}</h2>
+      <p>${state.roomId ? '正在载入讨论室…' : '当前暂无讨论室。任意 Agent 调用 <code>room_open</code> 后，星图指挥舱将自动锁定房间并实时同步讨论进度。'}</p>
     </div>`;
 }
 
@@ -774,6 +786,8 @@ function fmtCi(ci) {
   return Array.isArray(ci) && ci.length === 2 ? `<span class="ci-txt">CI ${ci[0]}%–${ci[1]}%</span>` : '';
 }
 
+const blindRateText = m => m.blind_points > 0 && m.blind_hit_rate != null ? `${m.blind_hit_rate}%` : '—';
+
 function crownSets(models) {
   const pool = models.filter(m => m.sufficient_sample);
   const src = pool.length ? pool : models;
@@ -784,11 +798,9 @@ function crownSets(models) {
       if (v === null || v === undefined || Number.isNaN(v)) continue;
       vals.push([m.model, v]);
     }
-    if (!vals.length) return new Set();
     const nums = vals.map(x => x[1]);
     const hi = Math.max(...nums), lo = Math.min(...nums);
-    // Never award fake crowns when all models tie (e.g. all 0)
-    if (vals.length > 1 && hi === lo) return new Set();
+    if (vals.length < 2 || hi === lo) return new Set();
     const target = pickMax ? hi : lo;
     if (!allowZero && target <= 0) return new Set();
     if (!pickMax && hi <= 0) return new Set();
@@ -799,7 +811,7 @@ function crownSets(models) {
     contested: best(m => m.reviewed_points > 0 ? m.contested_rate : null, false, true),
     falsified: best(m => m.reviewed_points > 0 ? m.withdrawal_rate : null, false, true),
     overreaction: best(m => m.total_points > 0 ? m.overreaction_rate : null, false, true),
-    blind: best(m => m.blind_points > 0 ? m.blind_hit_rate : (m.blind_hits > 0 ? m.blind_hits : null), true, false),
+    blind: best(m => m.blind_points > 0 ? m.blind_hit_rate : null),
     peerApproval: best(m => m.peer_approval_rate, true, false),
     challenge: best(m => m.replies_total > 0 ? m.challenge_rate : null, true, false),
     upheld: best(m => m.challenges_issued > 0 ? m.challenge_upheld_rate : null, true, false),
@@ -808,17 +820,17 @@ function crownSets(models) {
 }
 
 function tagColor(t) {
-  const s = String(t || '').toLowerCase();
+  const s = String(t || '').trim().toLowerCase();
   if (s.includes('over_') || s.includes('over-') || s.includes('过度')) return '#ff8a3d';
   if (s.includes('factual') || s.includes('retract') || s.includes('refut') || s.includes('证伪') || s.includes('撤回')) return '#ff2bd6';
-  if (s.includes('blind') || s.includes('dup') || s.includes('盲审')) return '#a970ff';
+  if (BLIND_OVERLAP_TAGS.has(s)) return '#a970ff';
   return '#00e5ff';
 }
 
 function renderStatsView() {
   const d = state.stats;
   if (!d) {
-    $('root').innerHTML = `<div class="frame standby"><h2>LOADING FLEET TELEMETRY…</h2><p>正在从 SQLite 黑板历史记录聚合模型战绩与思考强度对比…</p></div>`;
+    $('root').innerHTML = `<div class="frame standby"><h2>LOADING FLEET TELEMETRY…</h2><p>正在汇总已结案房间的模型战绩…</p></div>`;
     return;
   }
   const models = Array.isArray(d.models) ? d.models : [];
@@ -837,7 +849,6 @@ function renderStatsView() {
     const con = m.contested_rate != null ? `${m.contested_rate}%` : '—';
     const fal = m.withdrawal_rate != null ? `${m.withdrawal_rate}%` : '—';
     const ovr = m.overreaction_rate != null ? `${m.overreaction_rate}%` : '—';
-    const bld = m.blind_hit_rate != null ? `${m.blind_hit_rate}%` : `${m.blind_hits || 0}`;
     const uph = m.challenge_upheld_rate != null ? `${m.challenge_upheld_rate}%` : '—';
     const filled = Math.round(((m.agreement_rate || 0) / 100) * 12);
     const effs = (m.reasoning_efforts || []).map(e => `<span class="eff-tag ${esc(e.reasoning_effort)}">${esc(e.reasoning_effort)}</span>`).join('');
@@ -862,7 +873,7 @@ function renderStatsView() {
         <div class="ace-stat"><b style="color:var(--mg)">${con}</b><span>被质疑率</span></div>
         <div class="ace-stat"><b style="color:#ff5478">${fal}</b><span>被证伪率</span></div>
         <div class="ace-stat"><b style="color:#ff8a3d">${ovr}</b><span>过度反应</span></div>
-        <div class="ace-stat"><b style="color:var(--vio)">${bld}</b><span>盲审合并率</span></div>
+        <div class="ace-stat"><b style="color:var(--vio)">${blindRateText(m)}</b><span>盲审命中率</span></div>
         <div class="ace-stat"><b style="color:var(--cy)">${uph}</b><span>质疑命中率</span></div>
       </div>
     </div>`;
@@ -885,7 +896,6 @@ function renderStatsView() {
     const falTxt = m.withdrawal_rate != null ? `${m.withdrawal_rate}%` : '—';
     const ovrTxt = m.overreaction_rate != null ? `${m.overreaction_rate}%` : '—';
     const bldPct = m.blind_hit_rate != null ? m.blind_hit_rate : 0;
-    const bldTxt = m.blind_hit_rate != null ? `${m.blind_hit_rate}%` : '—';
     const paPct = m.peer_approval_rate != null ? m.peer_approval_rate : 0;
     const paTxt = m.peer_approval_rate != null ? `${m.peer_approval_rate}%` : '—';
     const chTxt = m.replies_total > 0 ? `${m.challenge_rate}%` : '—';
@@ -901,7 +911,7 @@ function renderStatsView() {
       <td class="mono"><span class="mbar" style="--bc:var(--mg)"><i style="width:${m.contested_rate || 0}%"></i></span>${cr('contested', m, `<b>${conTxt}</b>`)}${fmtCi(m.contested_rate_ci)}</td>
       <td class="mono"><span class="mbar" style="--bc:#ff5478"><i style="width:${m.withdrawal_rate || 0}%"></i></span>${cr('falsified', m, `<b>${falTxt}</b>`)}<span class="ci-txt">${m.withdrawn_points || 0} / ${m.reviewed_points} 点</span></td>
       <td class="mono" title="${esc(tagTip || '过度设计/过度防御占比')}"><span class="mbar" style="--bc:#ff8a3d"><i style="width:${m.overreaction_rate || 0}%"></i></span>${cr('overreaction', m, `<b>${ovrTxt}</b>`)}<span class="ci-txt">${m.overreaction_points || 0} / ${m.total_points} 点</span></td>
-      <td class="mono"><span class="mbar" style="--bc:var(--vio)"><i style="width:${bldPct}%"></i></span>${cr('blind', m, `<b>${bldTxt}</b>`)}<span class="ci-txt">${m.blind_hits || 0} / ${m.blind_points || 0} 盲审</span></td>
+      <td class="mono"><span class="mbar" style="--bc:var(--vio)"><i style="width:${bldPct}%"></i></span>${cr('blind', m, `<b>${blindRateText(m)}</b>`)}<span class="ci-txt">${m.blind_matched_points || 0} / ${m.blind_points || 0} 盲审</span></td>
       <td class="mono"><span class="mbar" style="--bc:#2dd4bf"><i style="width:${paPct}%"></i></span>${cr('peerApproval', m, `<b>${paTxt}</b>`)}<span class="ci-txt">${m.peer_agrees_received} / ${m.peer_agrees_possible || 0} 票</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--am)"><i style="width:${m.challenge_rate || 0}%"></i></span>${cr('challenge', m, `<b>${chTxt}</b>`)}<span class="ci-txt">${m.challenge_replies_issued} / ${m.replies_total} 回复</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--cy)"><i style="width:${uphPct}%"></i></span>${cr('upheld', m, `<b>${uphTxt}</b>`)}<span class="ci-txt">${m.challenges_upheld} / ${m.challenges_issued} 质疑</span></td>
@@ -914,7 +924,6 @@ function renderStatsView() {
       const eCon = e.contested_rate != null ? `${e.contested_rate}%` : '—';
       const eFal = e.withdrawal_rate != null ? `${e.withdrawal_rate}%` : '—';
       const eOvr = e.overreaction_rate != null ? `${e.overreaction_rate}%` : '—';
-      const eBld = e.blind_hit_rate != null ? `${e.blind_hit_rate}%` : '—';
       const ePa = e.peer_approval_rate != null ? `${e.peer_approval_rate}%` : '—';
       const eCh = e.replies_total > 0 ? `${e.challenge_rate}%` : '—';
       const eUph = e.challenge_upheld_rate != null ? `${e.challenge_upheld_rate}%` : '—';
@@ -927,21 +936,21 @@ function renderStatsView() {
         <td class="mono">${eCon}${fmtCi(e.contested_rate_ci)}</td>
         <td class="mono">${eFal}<span class="ci-txt">${e.withdrawn_points || 0} / ${e.reviewed_points}</span></td>
         <td class="mono">${eOvr}<span class="ci-txt">${e.overreaction_points || 0} / ${e.total_points}</span></td>
-        <td class="mono">${eBld}<span class="ci-txt">${e.blind_hits || 0} / ${e.blind_points || 0}</span></td>
+        <td class="mono">${blindRateText(e)}<span class="ci-txt">${e.blind_matched_points || 0} / ${e.blind_points || 0}</span></td>
         <td class="mono">${ePa}<span class="ci-txt">${e.peer_agrees_received} / ${e.peer_agrees_possible || 0}</span></td>
         <td class="mono">${eCh}<span class="ci-txt">${e.challenge_replies_issued} / ${e.replies_total}</span></td>
         <td class="mono">${eUph}<span class="ci-txt">${e.challenges_upheld} / ${e.challenges_issued}</span></td>
         <td class="mono">${eRf}<span class="ci-txt">${e.refines_issued} / ${e.replies_total}</span></td>
       </tr>`;
     }).join('');
-  }).join('') : `<tr><td colspan="12" style="text-align:center;padding:34px 12px;color:var(--mut)">暂无已复核历史战绩 — 当有房间进入公开交锋或结案后，这里会自动统计每个模型与不同思考强度的实战表现。</td></tr>`;
+  }).join('') : `<tr><td colspan="12" style="text-align:center;padding:34px 12px;color:var(--mut)">暂无已结案房间的模型战绩。</td></tr>`;
 
   $('root').innerHTML = `
     <div class="lb-top">
       <div class="frame mission">
         <div class="lbl">FLEET LEADERBOARD <span>CROSS-ROOM EMPIRICAL TELEMETRY</span></div>
         <h1>模型统计与实战排行榜</h1>
-        <p class="topic">严格口径：结构指标（共识率/被质疑率/同行赞同率/质疑提出率/建设性补充）由 SQLite 自动派生；语义指标由结案 <code>point_tags</code> 据实归因（<code>over_engineering</code> / <code>over_defensive</code> → 过度反应率，<code>factual_error</code> → 被证伪率与质疑命中率，<code>blind_overlap</code> → 盲审合并率）。👑 仅在存在区分度时颁发。</p>
+        <p class="topic">排行榜只统计已结案房间。共识、质疑和补充等指标来自讨论记录。结案标签 <code>point_tags</code> 可标记过度反应（<code>over_engineering</code> / <code>over_defensive</code>）、事实错误（<code>factual_error</code>）和盲审重叠（<code>blind_overlap</code>）。盲审命中率按观点计算，每条命中的观点只计一次。👑 表示该项有可比较的模型且成绩领先。</p>
         <div class="lb-actions">
           ${expandable.length ? `<button id="toggleAllExpBtn" class="tool-btn">${allExp ? '− 全部收起' : '+ 全部展开强度'}</button>` : ''}
           <button id="refreshStatsBtn" class="tool-btn">↻ 刷新统计</button>
@@ -973,7 +982,7 @@ function renderStatsView() {
               <th>被质疑率</th>
               <th>被证伪率</th>
               <th>过度反应率</th>
-              <th>盲审合并率</th>
+              <th>盲审命中率</th>
               <th>同行赞同率</th>
               <th>质疑提出率</th>
               <th>质疑命中率</th>
@@ -1031,18 +1040,22 @@ function switchView(nextView) {
 }
 
 function isBlindHit(p) {
-  return (p.independent_blind_hits || 0) >= 2 || (p.tags || []).some(t => /blind|dup|盲审/i.test(String(t)));
+  return p.independent_blind_hits >= 2 || (p.tags || []).some(t => BLIND_OVERLAP_TAGS.has(String(t).trim().toLowerCase()));
+}
+
+function matchesFilter(p) {
+  if (state.filter === 'inactive') return p.status === 'withdrawn' || p.status === 'merged';
+  return state.filter === 'all' || p.status === state.filter;
 }
 
 function render() {
   if (state.view === 'stats') { renderStatsView(); return; }
   const s = state.snap;
-  if (!s) { renderStandby(); return; }
-
-  const maskAnon = !state.showIds && s.phase !== 'closed';
+  const maskAnon = isAnonymousView(s);
   const rbtn = $('revealBtn');
-  rbtn.textContent = s.phase === 'closed' ? '身份已揭晓' : (state.showIds ? '视角：模型可见' : '视角：匿名席位');
+  rbtn.textContent = s?.phase === 'closed' ? '身份已揭晓' : (state.showIds ? '视角：模型可见' : '视角：匿名席位');
   rbtn.classList.toggle('anon', maskAnon);
+  if (!s) { renderStandby(); return; }
 
   const parts = s.participants || [];
   const activeParts = parts.filter(p => !p.excluded);
@@ -1064,16 +1077,10 @@ function render() {
     else if (p.status === 'agreed') counts.agreed++;
     else counts.inactive++;
   }
-  const matchFilter = p => {
-    if (state.filter === 'all') return true;
-    if (state.filter === 'inactive') return p.status === 'withdrawn' || p.status === 'merged';
-    return p.status === state.filter;
-  };
-  const visiblePts = points.filter(matchFilter);
-  if (!points.some(p => p.id === state.selId)) {
-    state.selId = (visiblePts[0] || points[0] || {}).id || null;
-  }
-  const selPt = points.find(p => p.id === state.selId) || null;
+  const visiblePts = points.filter(matchesFilter);
+  const selectablePts = visiblePts.length ? visiblePts : points;
+  const selPt = selectablePts.find(p => p.id === state.selId) || selectablePts[0];
+  state.selId = selPt?.id ?? null;
 
   // Phase header telemetry
   const phaseMeta = {
@@ -1087,8 +1094,8 @@ function render() {
   const maxP = Math.max(4, ...parts.map(p => p.post_count || 0));
   const maxR = Math.max(6, ...parts.map(p => p.reply_count || 0));
   const segs = (v, max) => Array.from({ length: 10 }, (_, i) => `<i class="${i < Math.min(10, Math.round((v / max) * 10)) ? 'on' : ''}"></i>`).join('');
-  const engagedCnt = activeParts.filter(p => p.state !== 'waiting').length;
-  const doneCnt = activeParts.filter(p => s.phase === 'blind' ? p.blind_done : (p.done || s.phase === 'closed')).length;
+  const engagedCnt = activeParts.filter(p => Boolean(p.first_read_at || p.last_active_at)).length;
+  const doneCnt = activeParts.filter(p => s.phase === 'blind' ? p.blind_done : p.done).length;
 
   const opsHtml = parts.map(p => {
     const c = seatColor[p.seat] || '#00e5ff';
@@ -1227,7 +1234,7 @@ function render() {
     const isSel = p.id === state.selId;
     const st = p.stances || {};
     const seatMatch = !state.focusSeat || p.author?.seat === state.focusSeat || (st.challenge || []).some(l => seatKey(l) === state.focusSeat);
-    const isDim = !matchFilter(p) || !seatMatch;
+    const isDim = !matchesFilter(p) || !seatMatch;
     const r = isBlindHit(p) ? 7.6 : 6;
     const lx = isSel ? 23 : r + 8;
     const ly = isSel ? -15 : 4;
@@ -1286,8 +1293,8 @@ function render() {
 
   if (selPt) {
     tgtAccent = STC[selPt.status] || '#00e5ff';
-    const idx = points.findIndex(p => p.id === selPt.id);
-    tgtIdxLbl = `${selPt.id} · ${idx + 1} / ${points.length}`;
+    const idx = selectablePts.indexOf(selPt);
+    tgtIdxLbl = `${selPt.id} · ${idx + 1} / ${selectablePts.length}`;
     const st = selPt.stances || { agree: [], challenge: [], question: [], pending: [] };
     const totalActive = Math.max(1, activeParts.length);
     const segN = 12;
@@ -1518,13 +1525,15 @@ $('revealBtn').onclick = () => {
 $('copyBtn').onclick = async () => {
   if (!state.snap) return;
   const s = state.snap;
-  const maskAnon = !state.showIds && s.phase !== 'closed';
+  const maskAnon = isAnonymousView(s);
   const lines = [`# ${s.title}`, '', `阶段: ${phaseName(s.phase)} | 条目: ${s.points.length} | 房间: \`${s.room_id}\``];
   if (s.decision) lines.push(`决定: ${s.decision}`);
   if (s.summary) lines.push('', s.summary);
   lines.push('', '## 观点汇总');
   for (const p of s.points) {
     lines.push(`- [${p.id}] (${STL[p.status] || p.status}) ${p.title} — ${actorText(p.author, maskAnon)}`);
+    if (p.body && p.body !== p.title) lines.push('', '  ' + p.body.replace(/\r\n?|\n/g, '\n  '));
+    if (p.refs?.length) lines.push(`  - 参考 ${p.refs.join('、')}`);
   }
   const md = lines.join('\n');
   try {
@@ -1542,7 +1551,9 @@ $('copyBtn').onclick = async () => {
 document.addEventListener('keydown', e => {
   if (state.view !== 'board' || !state.snap || !state.snap.points.length || ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
   if (e.key !== '[' && e.key !== ']' && e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-  const pts = state.snap.points;
+  e.preventDefault();
+  const visiblePts = state.snap.points.filter(matchesFilter);
+  const pts = visiblePts.length ? visiblePts : state.snap.points;
   const idx = Math.max(0, pts.findIndex(p => p.id === state.selId));
   const delta = (e.key === '[' || e.key === 'ArrowLeft') ? -1 : 1;
   state.selId = pts[(idx + delta + pts.length) % pts.length].id;
@@ -1550,6 +1561,7 @@ document.addEventListener('keydown', e => {
 });
 
 function connect(roomId) {
+  state.snap = null;
   if (state.es) { state.es.close(); state.es = null; }
   state.roomId = roomId;
   state.selId = null;
@@ -1557,17 +1569,26 @@ function connect(roomId) {
   state.briefOpen = false;
   state.outcomeOpen = false;
   state.filter = 'all';
-  if (state.view === 'board') history.replaceState(null, '', `${BASE}/rooms/${roomId}`);
+  if (state.view === 'board') {
+    history.replaceState(null, '', `${BASE}/rooms/${roomId}`);
+    render();
+  }
   setLive('warn', 'LINKING');
   const es = new EventSource(`${BASE}/api/rooms/${roomId}/stream`);
   state.es = es;
   es.addEventListener('snapshot', e => {
+    if (state.es !== es) return;
     state.snap = JSON.parse(e.data);
     setLive(state.snap.phase === 'closed' ? '' : 'ok', state.snap.phase === 'closed' ? 'SETTLED' : 'LIVE · SSE');
     if (state.view === 'board') render();
   });
-  es.addEventListener('settled', () => { es.close(); setLive('', 'SETTLED'); });
+  es.addEventListener('settled', () => {
+    if (state.es !== es) return;
+    es.close();
+    setLive('', 'SETTLED');
+  });
   es.addEventListener('error', e => {
+    if (state.es !== es) return;
     if (e && e.data) {
       es.close();
       setLive('warn', 'NOT FOUND');
@@ -1637,4 +1658,4 @@ if (state.view === 'stats') {
 </script>
 </body>
 </html>
-"""
+""".replace("__BLIND_OVERLAP_TAGS__", json.dumps(sorted(_BLIND_OVERLAP_TAGS), ensure_ascii=False))

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -15,10 +18,28 @@ from deliberation_mcp.board import (
     PostItem,
     ReplyItem,
 )
+from deliberation_mcp.db import SCHEMA_VERSION
 
 
 def _board(tmp_path: Path) -> DiscussionBoard:
     return DiscussionBoard(tmp_path / "board.db")
+
+
+def test_invalid_inputs_identify_the_field_even_on_retry(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    open_room = partial(board.open_room, title="Inputs", topic="Validation", blind=False)
+    with pytest.raises(BoardError, match=r"INVALID_INPUT: .*id"):
+        open_room(participants=["a", " "])
+
+    rid = open_room(participants=["a", "b"])["room_id"]
+    post = partial(board.post, room_id=rid, participant_id="a", client_msg_id="post")
+    reply = partial(board.reply, room_id=rid, participant_id="b", client_msg_id="reply")
+    post(items=[{"body": "Point"}])
+    reply(done=True)
+    with pytest.raises(BoardError, match=r"INVALID_INPUT: .*body"):
+        post(items=[{"body": " "}])
+    with pytest.raises(BoardError, match=r"INVALID_INPUT: .*stance"):
+        reply(replies=[{"target_id": "P1", "body": "Reply", "stance": "unknown"}])
 
 
 def test_blind_lock_anonymity_presence_and_auto_unlock(tmp_path: Path) -> None:
@@ -87,6 +108,17 @@ def test_blind_lock_anonymity_presence_and_auto_unlock(tmp_path: Path) -> None:
     assert open_view["points"][0]["author"]["seat"].startswith("Seat-")
     assert "participant_id" not in open_view["points"][0]["author"]
 
+    board.reply(
+        room_id=rid, participant_id="bob",
+        replies=[{"target_id": "P1", "stance": "challenge", "body": "Can we reproduce the race?"}],
+    )
+    read = partial(board.read_room, room_id=rid, participant_id="bob")
+    for point in (read()["points"][0], read(since_seq=open_view["seq"])["changed_points"][0]):
+        assert point["stances"]["agree"] == [p_alice["your_seat"]]
+        assert point["stances"]["challenge"] == [p_bob["your_seat"]]
+        payload = json.dumps(point)
+        assert "alice" not in payload and "bob" not in payload
+
 
 def test_open_mode_and_non_anonymous_options(tmp_path: Path) -> None:
     board = _board(tmp_path)
@@ -106,6 +138,8 @@ def test_open_mode_and_non_anonymous_options(tmp_path: Path) -> None:
     view = board.read_room(room_id=rid, participant_id="bob")
     assert view["locked"] is False
     assert view["points"][0]["author"]["participant_id"] == "alice"
+    states = {p["participant_id"]: p["state"] for p in view["participants"]}
+    assert states["alice"] == "discussing"
 
 
 def test_c7_coauthor_later_challenge_never_shows_unanimous(tmp_path: Path) -> None:
@@ -188,6 +222,33 @@ def test_c28_merge_cannot_launder_active_challenge(tmp_path: Path) -> None:
     assert any(r.get("from_point_id") == "P2" for r in pts["P1"]["replies"])
 
 
+def test_canonical_author_must_withdraw_on_the_canonical_point(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Withdraw", topic="Merge", participants=["a", "b"], blind=False
+    )["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "Main point"}])
+    board.post(room_id=rid, participant_id="b", items=[{"body": "Related point"}])
+    reply = partial(board.reply, room_id=rid)
+    reply(participant_id="a", replies=[{"target_id": "P2", "stance": "withdraw", "body": "Pass"}])
+    reply(
+        participant_id="b",
+        replies=[ReplyItem(target_id="P2", stance="merge_into", merge_target_id="P1", body="Duplicate")],
+    )
+    main = board.read_room(room_id=rid)["points"][0]
+    assert main["status"] == "agreed"
+    assert main["author_label"] in main["stances"]["agree"]
+
+    reply(
+        participant_id="a",
+        replies=[
+            {"target_id": "P1", "stance": "withdraw", "body": "Retracting P1."},
+            {"target_id": "P1", "stance": "agree", "body": "Later agreement."},
+        ],
+    )
+    assert board.read_room(room_id=rid)["points"][0]["status"] == "withdrawn"
+
+
 def test_incremental_read_includes_canonical_target_after_merge_and_child_replies(
     tmp_path: Path,
 ) -> None:
@@ -243,6 +304,37 @@ def test_incremental_read_includes_canonical_target_after_merge_and_child_replie
     assert changed["P1"]["updated_seq"] == delta["seq"]
 
 
+def test_merged_child_mentions_reach_its_author_and_the_canonical_author(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    authors = ["a", "b", "c"]
+    participants = [*authors, "supporter", "reviewer"]
+    rid = board.open_room(
+        title="Mentions", topic="Merge chain", participants=participants, blind=False
+    )["room_id"]
+    for author in authors:
+        board.post(room_id=rid, participant_id=author, items=[{"body": f"Point from {author}"}])
+    reply = partial(board.reply, room_id=rid)
+    for author, child, parent in [("c", "P3", "P2"), ("b", "P2", "P1")]:
+        merge = ReplyItem(target_id=child, stance="merge_into", merge_target_id=parent, body="Duplicate")
+        reply(participant_id=author, replies=[merge])
+    reply(participant_id="supporter", replies=[{"target_id": "P1", "stance": "agree", "body": "Yes"}])
+    sent = reply(
+        participant_id="reviewer",
+        replies=[
+            {"target_id": "P3", "stance": stance, "body": stance} for stance in ("challenge", "question")
+        ],
+    )
+
+    expected = [(entry_id, "P3") for entry_id in sent["created_ids"]]
+    progress = board.get_viewer_snapshot(room_id=rid)["participants"]
+    counts = {p["participant_id"]: p["unread_mentions_count"] for p in progress}
+    for participant in participants:
+        mentions = board.read_room(room_id=rid, participant_id=participant)["needs_your_reply"]
+        received = [(m["entry_id"], m["point_id"]) for m in mentions]
+        assert received == (expected if participant in ("a", "c") else [])
+        assert counts[participant] == len(received)
+
+
 def test_c9_incremental_read_inline_replies_unread_and_cursor_reset(tmp_path: Path) -> None:
     """Regression for C9: since_seq returns reply bodies inline, tracks unread mentions, and resets blind cursor."""
     board = _board(tmp_path)
@@ -274,7 +366,10 @@ def test_c9_incremental_read_inline_replies_unread_and_cursor_reset(tmp_path: Pa
         replies=[ReplyItem(target_id="P1", stance="challenge", body="Edge case breaks on empty input.")],
     )
 
-    # Viewer immediately flags A as needs_reply
+    # A writes on another topic before reading B's challenge.
+    board.post(room_id=rid, participant_id="a", items=[PostItem(body="Separate issue")])
+    board.reply(room_id=rid, participant_id="a", replies=[ReplyItem(target_id="P2", body="Noted.")])
+
     snap = board.get_viewer_snapshot(room_id=rid)
     a_state = {p["participant_id"]: p for p in snap["participants"]}["a"]
     assert a_state["state"] == "needs_reply"
@@ -293,6 +388,32 @@ def test_c9_incremental_read_inline_replies_unread_and_cursor_reset(tmp_path: Pa
     # Second read sees unread cleared
     delta2 = board.read_room(room_id=rid, participant_id="a", since_seq=delta["seq"])
     assert delta2["needs_your_reply"] == []
+
+
+@pytest.mark.parametrize("blind", [True, False], ids=["blind", "open"])
+def test_closed_room_resets_stale_cursors_on_close_and_retag(tmp_path: Path, blind: bool) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Close", topic="Final view", participants=["a", "b"], blind=blind
+    )["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "Tagged"}, {"body": "Untagged"}])
+    read = partial(board.read_room, room_id=rid, participant_id="b")
+    cursor = read()["seq"]
+    board.close_room(room_id=rid, decision="Ship", point_tags={"P1": ["accepted"]})
+    final = read(since_seq=cursor)
+    assert final["cursor_reset"] is True
+    assert final["decision"] == "Ship"
+    tagged, untagged = final["points"]
+    assert (tagged["author"]["participant_id"], tagged["tags"]) == ("a", ["accepted"])
+    assert untagged["id"] == "P2"
+
+    board.close_room(room_id=rid, point_tags={"P1": ["verified"]})
+    retagged = read(since_seq=final["seq"])
+    assert retagged["cursor_reset"] is True
+    assert [(p["id"], p["tags"]) for p in retagged["points"]] == [("P1", ["verified"]), ("P2", [])]
+    current = read(since_seq=retagged["seq"])
+    assert current["cursor_reset"] is False
+    assert current["new_entries"] == current["changed_points"] == []
 
 
 def test_idempotency_withdraw_unlock_and_concise_close(tmp_path: Path) -> None:
@@ -320,8 +441,8 @@ def test_idempotency_withdraw_unlock_and_concise_close(tmp_path: Path) -> None:
         items=[PostItem(body="First point"), PostItem(body="Second point")],
         client_msg_id="msg-a-1",
     )
-    assert r2["deduplicated"] is True
-    assert r2["created_ids"] == r1["created_ids"] == ["P1", "P2"]
+    assert r1["created_ids"] == ["P1", "P2"]
+    assert r2 == {**r1, "deduplicated": True}
 
     board.post(room_id=rid, participant_id="b", items=[PostItem(body="B point")])
 
@@ -337,21 +458,15 @@ def test_idempotency_withdraw_unlock_and_concise_close(tmp_path: Path) -> None:
             replies=[ReplyItem(target_id="P1", stance="agree", body="Late")],
         )
 
-    # Idempotent reply + author withdraw
+    # The reply can reuse the post key, even in the same room and seat.
     rep1 = board.reply(
         room_id=rid,
         participant_id="a",
         replies=[ReplyItem(target_id="P2", stance="withdraw", body="No longer relevant.")],
-        client_msg_id="rep-a-1",
+        client_msg_id="msg-a-1",
     )
-    rep2 = board.reply(
-        room_id=rid,
-        participant_id="a",
-        replies=[ReplyItem(target_id="P2", stance="withdraw", body="No longer relevant.")],
-        client_msg_id="rep-a-1",
-    )
-    assert rep2["deduplicated"] is True
-    assert rep2["created_ids"] == rep1["created_ids"]
+    assert rep1["created_ids"] == ["R1"]
+    assert rep1["phase"] == "open"
 
     board.reply(
         room_id=rid,
@@ -373,16 +488,99 @@ def test_idempotency_withdraw_unlock_and_concise_close(tmp_path: Path) -> None:
     assert "model-a" in closed["markdown"]
     assert "Adopt P1, drop P2." in closed["markdown"]
 
+    rep2 = board.reply(
+        room_id=rid,
+        participant_id="a",
+        replies=[ReplyItem(target_id="P2", stance="withdraw", body="No longer relevant.")],
+        client_msg_id="msg-a-1",
+    )
+    assert rep2 == {**rep1, "deduplicated": True}
 
-def test_legacy_unversioned_db_clean_reset_and_concurrent_init(tmp_path: Path) -> None:
-    db_path = tmp_path / "legacy.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.execute("CREATE TABLE claims (id TEXT PRIMARY KEY)")
-    conn.execute("INSERT INTO claims VALUES ('old')")
-    conn.commit()
-    conn.close()
 
-    # Concurrent cold-start init cleanly resets unversioned DB to v1 schema
+@pytest.mark.parametrize("other_key", ["batch-_", "batch-%", "batch-a", "batch-A#0"])
+def test_post_receipts_match_literal_keys(tmp_path: Path, other_key: str) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Keys", topic="Retries", participants=["a", "b"], blind=False
+    )["room_id"]
+    post = partial(board.post, room_id=rid, participant_id="a")
+    items = [PostItem(body="First"), PostItem(body="Second")]
+    first = post(items=items, client_msg_id="batch-A")
+    second = post(items=items[:1], client_msg_id=other_key, done=True)
+
+    assert first["created_ids"] == ["P1", "P2"]
+    assert second["created_ids"] == ["P3"]
+    assert post(items=items, client_msg_id="batch-A") == {**first, "deduplicated": True}
+
+
+def test_empty_receipts_across_auto_unlock_and_later_submissions(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Empty submissions", topic="Retries", participants=["a", "b"]
+    )["room_id"]
+    post = partial(board.post, room_id=rid, items=[], client_msg_id="round")
+    first = post(participant_id="a")
+    assert (first["phase"], first["created_ids"]) == ("blind", [])
+    assert post(participant_id="a") == {**first, "deduplicated": True}
+    last = post(participant_id="b")
+    assert (last["phase"], last["seq"]) == ("open", first["seq"] + 1)
+
+    reply = partial(board.reply, room_id=rid, replies=[], done=True, client_msg_id="round")
+    done = reply(participant_id="a")
+    assert done["created_ids"] == []
+    assert done["progress"]["done"] == 1
+    assert reply(participant_id="b")["progress"]["all_done"] is True
+
+    marker = board.get_room_marker(rid)
+    assert post(participant_id="a") == {**first, "deduplicated": True}
+    assert post(participant_id="b") == {**last, "deduplicated": True}
+    assert reply(participant_id="a") == {**done, "deduplicated": True}
+    assert board.get_room_marker(rid) == marker
+
+
+def test_receipt_failure_rolls_back_the_post(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Receipts", topic="Atomic writes", participants=["a", "b"], blind=False
+    )["room_id"]
+    post = partial(board.post, room_id=rid, participant_id="a", items=[PostItem(body="One")])
+    with closing(sqlite3.connect(board.db_path)) as conn:
+        conn.execute("""
+            CREATE TRIGGER reject_receipt BEFORE INSERT ON op_receipts
+            BEGIN SELECT RAISE(ABORT, 'receipt failed'); END
+        """)
+    marker = board.get_room_marker(rid)
+    with pytest.raises(sqlite3.IntegrityError, match="receipt failed"):
+        post(client_msg_id="retry")
+    assert board.get_room_marker(rid) == marker
+    assert post()["created_ids"] == ["P1"]
+    assert post(client_msg_id="")["created_ids"] == ["P2"]
+
+
+@pytest.mark.parametrize("version", [0, SCHEMA_VERSION + 1])
+def test_init_refuses_unknown_schema_and_preserves_data(tmp_path: Path, version: int) -> None:
+    db_path = tmp_path / "unknown.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("CREATE TABLE claims (id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO claims VALUES ('old')")
+        conn.execute(f"PRAGMA user_version = {version}")
+        conn.commit()
+        journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+
+    with pytest.raises(RuntimeError, match=rf"user_version={version}\b"):
+        DiscussionBoard(db_path)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        assert tables == [("claims",)]
+        assert conn.execute("SELECT id FROM claims").fetchall() == [("old",)]
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == version
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == journal_mode
+
+
+def test_concurrent_init_of_empty_database(tmp_path: Path) -> None:
+    db_path = tmp_path / "new.db"
+
     def _init(_i: int) -> bool:
         b = DiscussionBoard(db_path)
         return len(b.list_rooms()) == 0
@@ -392,8 +590,8 @@ def test_legacy_unversioned_db_clean_reset_and_concurrent_init(tmp_path: Path) -
 
     check = sqlite3.connect(str(db_path))
     tables = {r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert tables == {"rooms", "participants", "entries"}
-    assert check.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert tables == {"rooms", "participants", "entries", "op_receipts"}
+    assert check.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     check.close()
 
 
@@ -450,7 +648,9 @@ def test_v1_to_v2_lossless_migration_preserves_existing_rooms(tmp_path: Path) ->
     assert stats["models"][0]["overreaction_rate"] == 100.0
 
 
-def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
+def test_cross_room_model_stats_and_effort_breakdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     board = DiscussionBoard(tmp_path / "stats.db")
 
     # Room 1 stays in blind phase -> must NOT leak into stats
@@ -527,6 +727,8 @@ def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
         point_tags={"P3": ["over_engineering", "over_defensive"], "P4": ["out_of_scope"]},
     )
     assert any(item["id"] == "P3" and item["tags"] == ["over_engineering", "over_defensive"] for item in closed_r2["withdrawn_or_merged"])
+    closed_stats = board.get_model_stats(min_sample_threshold=2)
+    assert closed_stats["rooms_scanned"] == 1
 
     # Room 3: same model `claude-opus-5-5` with a DIFFERENT effort (`max`)
     r3 = board.open_room(
@@ -545,6 +747,8 @@ def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
         replies=[ReplyItem(target_id="P1", stance="agree", body="Agreed.")],
     )
 
+    assert board.get_model_stats(min_sample_threshold=2) == closed_stats
+    board.close_room(room_id=r3)
     stats = board.get_model_stats(min_sample_threshold=2)
     assert stats["rooms_scanned"] == 2  # Blind room excluded
     by_model = {m["model"]: m for m in stats["models"]}
@@ -600,6 +804,101 @@ def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
     assert astra["challenge_rate"] == 50.0  # 1 challenge + 1 agree = 2 replies
     assert stats["overall_contested_rate_pct"] == 25.0
     assert stats["total_overreaction_points"] == 1
+    monkeypatch.setattr(board, "_actor_label", lambda *args, **kwargs: "Reviewer")
+    assert board.get_model_stats(min_sample_threshold=2) == stats
+
+
+@pytest.mark.parametrize(
+    ("actor", "stance", "error_point", "expected"),
+    [
+        # reviewed, agreed, contested, withdrawn, blind matches
+        ("child", "challenge", None, (1, 0, 1, 0, 1)),
+        ("peer", "challenge", None, (1, 0, 1, 0, 1)),
+        ("child", "question", None, (1, 0, 0, 0, 1)),
+        ("main", "withdraw", None, (0, 0, 0, 0, 0)),
+        ("child", "agree", "P2", (1, 0, 0, 1, 0)),
+        ("child", "agree", "P1", (1, 0, 0, 1, 0)),
+        ("main", "withdraw", "P2", (1, 0, 0, 1, 0)),
+    ],
+)
+def test_merged_child_stats_follow_settlement(
+    tmp_path: Path, actor: str, stance: str, error_point: str | None, expected: tuple[int, ...]
+) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Merge", topic="Settlement", participants=["main", "child", "peer"]
+    )["room_id"]
+    post = partial(board.post, room_id=rid)
+    post(participant_id="main", items=[{"body": "Main finding"}])
+    post(participant_id="child", items=[{"body": "Independent finding"}])
+    post(participant_id="peer", items=[])
+    reply = partial(board.reply, room_id=rid)
+    reply(
+        participant_id="child",
+        replies=[{"target_id": "P2", "stance": "merge_into", "merge_target_id": "P1", "body": "Same"}],
+    )
+    reply(participant_id=actor, replies=[{"target_id": "P1", "stance": stance, "body": "Final stance"}])
+    board.close_room(room_id=rid, point_tags={error_point: ["factual_error"]} if error_point else None)
+
+    stats = board.get_model_stats()
+    child = next(m for m in stats["models"] if m["model"] == "child")
+    outcomes = ("reviewed_points", "agreed_points", "contested_points", "withdrawn_points")
+    assert tuple(child[field] for field in (*outcomes, "blind_matched_points")) == expected
+    assert child["blind_hits"] == child["blind_matched_points"]
+    for field in outcomes:
+        assert stats[f"total_{field}"] == sum(m[field] for m in stats["models"])
+
+
+def test_independent_blind_drafts_merged_into_open_syntheses(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Blind drafts", topic="Synthesis", participants=["alice", "bob", "editor"]
+    )["room_id"]
+    post = partial(board.post, room_id=rid)
+    post(participant_id="alice", items=[{"body": "Shared A"}, {"body": "Solo B"}])
+    post(participant_id="bob", items=[{"body": "Independent A"}])
+    post(participant_id="editor", items=[])
+    post(participant_id="editor", items=[{"body": "Synthesis A"}, {"body": "Synthesis B"}])
+    for author, child, canon in (("alice", "P1", "P4"), ("bob", "P3", "P4"), ("alice", "P2", "P5")):
+        board.reply(
+            room_id=rid, participant_id=author,
+            replies=[{"target_id": child, "stance": "merge_into", "merge_target_id": canon, "body": "Same"}],
+        )
+    points = {p["id"]: p for p in board.read_room(room_id=rid)["points"]}
+    assert points["P4"]["origin_phase"] == points["P5"]["origin_phase"] == "open"
+    assert (points["P4"]["independent_blind_hits"], points["P5"]["independent_blind_hits"]) == (2, 1)
+
+    board.close_room(room_id=rid)
+    counts = {
+        m["model"]: (m["blind_points"], m["blind_matched_points"], m["blind_hits"])
+        for m in board.get_model_stats()["models"]
+    }
+    assert counts == {"alice": (2, 1, 1), "bob": (1, 1, 1), "editor": (0, 0, 0)}
+
+
+def test_challenge_changed_to_question_before_withdrawal(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Withdrawal", topic="Latest stance", participants=["author", "peer"], blind=False
+    )["room_id"]
+    board.post(room_id=rid, participant_id="author", items=[{"body": "Finding"}, {"body": "Duplicate"}])
+    reply = partial(board.reply, room_id=rid)
+    reply(participant_id="peer", replies=[{"target_id": "P2", "stance": "challenge", "body": "Counterexample"}])
+    reply(
+        participant_id="author",
+        replies=[{"target_id": "P2", "stance": "merge_into", "merge_target_id": "P1", "body": "Same"}],
+    )
+    reply(
+        participant_id="peer",
+        replies=[
+            {"target_id": "P1", "stance": "challenge", "body": "Same concern"},
+            {"target_id": "P1", "stance": "question", "body": "Which version was checked?"},
+        ],
+    )
+    reply(participant_id="author", replies=[{"target_id": "P1", "stance": "withdraw", "body": "Retracted"}])
+    board.close_room(room_id=rid)
+    peer = next(m for m in board.get_model_stats()["models"] if m["model"] == "peer")
+    assert (peer["challenge_replies_issued"], peer["challenges_issued"], peer["challenges_upheld"]) == (2, 1, 0)
 
 
 def test_semantic_preset_tags_drive_factual_error_upheld_and_blind_overlap(tmp_path: Path) -> None:

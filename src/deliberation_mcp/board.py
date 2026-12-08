@@ -8,11 +8,11 @@ import random
 import secrets
 import sqlite3
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from deliberation_mcp.db import default_db_path, init_schema, transaction
 
@@ -99,6 +99,15 @@ class BoardError(ValueError):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+
+
+def _parse_input[T: BaseModel](model: type[T], value: object) -> T:
+    try:
+        return model.model_validate(value)
+    except ValidationError as err:
+        error = err.errors()[0]
+        field = ".".join(map(str, (model.__name__, *error["loc"])))
+        raise BoardError("INVALID_INPUT", f"{field}: {error['msg']}") from err
 
 
 class ParticipantInput(BaseModel):
@@ -372,6 +381,8 @@ class DiscussionBoard:
             combined_replies.sort(key=lambda pair: int(pair[0]["seq"]))
 
             author_withdrawn = False
+            peer_reviewed = False
+            ever_challenged_ids: set[str] = set()
             latest_stance: dict[str, str] = {}
             if merged_into is None:
                 if author_id in active_ids:
@@ -380,28 +391,31 @@ class DiscussionBoard:
                     ch_author = str(ch["author_id"])
                     if ch_author in active_ids and ch_author != author_id:
                         latest_stance[ch_author] = "agree"
+                        peer_reviewed = True
 
-                for rep, _from_id in combined_replies:
+                for rep, from_id in combined_replies:
                     actor = str(rep["author_id"])
                     if actor not in active_ids:
                         continue
                     st = str(rep["stance"])
                     if actor == author_id:
-                        if st == "withdraw":
+                        if from_id is None and st == "withdraw":
                             author_withdrawn = True
                             latest_stance.pop(actor, None)
                     else:
+                        peer_reviewed = True
+                        if st == "challenge":
+                            ever_challenged_ids.add(actor)
                         if st in ("agree", "challenge", "question"):
                             latest_stance[actor] = st
                         elif st == "withdraw":
                             latest_stance.pop(actor, None)
 
-            agree_ids = sorted(a for a, s in latest_stance.items() if s == "agree")
-            challenge_ids = sorted(a for a, s in latest_stance.items() if s == "challenge")
+            agree_ids = {a for a, s in latest_stance.items() if s == "agree"}
+            challenge_ids = {a for a, s in latest_stance.items() if s == "challenge"}
             question_ids = sorted(a for a, s in latest_stance.items() if s == "question")
-            decided_ids = set(agree_ids) | set(challenge_ids) | set(question_ids)
             pending_ids = (
-                sorted(active_ids - decided_ids)
+                sorted(active_ids.difference(latest_stance))
                 if merged_into is None and not author_withdrawn
                 else []
             )
@@ -463,8 +477,8 @@ class DiscussionBoard:
                 "merged_from": child_ids,
                 "independent_blind_hits": len(blind_authors),
                 "stances": {
-                    "agree": [self._actor_label(room, participants, a, reveal=reveal) for a in agree_ids],
-                    "challenge": [self._actor_label(room, participants, a, reveal=reveal) for a in challenge_ids],
+                    "agree": [self._actor_label(room, participants, a, reveal=reveal) for a in sorted(agree_ids)],
+                    "challenge": [self._actor_label(room, participants, a, reveal=reveal) for a in sorted(challenge_ids)],
                     "question": [self._actor_label(room, participants, a, reveal=reveal) for a in question_ids],
                     "pending": [self._actor_label(room, participants, a, reveal=reveal) for a in pending_ids],
                 },
@@ -476,7 +490,15 @@ class DiscussionBoard:
                 "created_at": float(p["created_at"]),
             }
             points_out.append(entry_obj)
-            point_index[pid] = entry_obj
+            # Public stances use display labels. The index also carries the IDs for statistics.
+            point_index[pid] = {
+                **entry_obj,
+                "author_id": author_id,
+                "agree_ids": agree_ids,
+                "challenge_ids": challenge_ids,
+                "ever_challenged_ids": ever_challenged_ids,
+                "peer_reviewed": peer_reviewed,
+            }
 
         return points_out, point_index
 
@@ -485,6 +507,7 @@ class DiscussionBoard:
         participant_id: str,
         last_read_seq: int,
         entries: Sequence[sqlite3.Row],
+        point_index: Mapping[str, dict[str, Any]],
         room: sqlite3.Row,
         participants: Mapping[str, sqlite3.Row],
         *,
@@ -492,11 +515,12 @@ class DiscussionBoard:
     ) -> list[dict[str, Any]]:
         if str(room["phase"]) == "blind":
             return []
-        my_points = {
-            str(e["id"])
-            for e in entries
-            if e["parent_id"] is None and str(e["author_id"]) == participant_id
-        }
+        my_points: set[str] = set()
+        for entry in entries:
+            if entry["parent_id"] is None and str(entry["author_id"]) == participant_id:
+                point_id = str(entry["id"])
+                my_points.add(point_id)
+                my_points.update(point_index[point_id]["merged_from"])
         if not my_points:
             return []
         mentions: list[dict[str, Any]] = []
@@ -529,6 +553,7 @@ class DiscussionBoard:
         room: sqlite3.Row,
         participants: Mapping[str, sqlite3.Row],
         entries: Sequence[sqlite3.Row],
+        point_index: Mapping[str, dict[str, Any]],
         *,
         viewer_id: str | None = None,
         reveal: bool = False,
@@ -537,15 +562,15 @@ class DiscussionBoard:
         unlocked_seq = int(room["unlocked_seq"] or 0)
         posts_by_actor: dict[str, int] = {}
         replies_by_actor: dict[str, int] = {}
-        open_replies_by_actor: dict[str, int] = {}
+        open_authors: set[str] = set()
         for e in entries:
             aid = str(e["author_id"])
             if e["parent_id"] is None:
                 posts_by_actor[aid] = posts_by_actor.get(aid, 0) + 1
             else:
                 replies_by_actor[aid] = replies_by_actor.get(aid, 0) + 1
-                if str(e["origin_phase"]) == "open":
-                    open_replies_by_actor[aid] = open_replies_by_actor.get(aid, 0) + 1
+            if e["origin_phase"] == "open":
+                open_authors.add(aid)
 
         out: list[dict[str, Any]] = []
         for pid, p in participants.items():
@@ -553,7 +578,8 @@ class DiscussionBoard:
             blind_done = bool(p["blind_done"])
             done = bool(p["done"])
             unread = self._unread_mentions_for(
-                pid, int(p["last_read_seq"] or 0), entries, room, participants, reveal=reveal
+                pid, int(p["last_read_seq"] or 0), entries, point_index, room, participants,
+                reveal=reveal,
             )
 
             if excluded:
@@ -572,7 +598,7 @@ class DiscussionBoard:
                     state, label = "needs_reply", f"有 {len(unread)} 条新质疑待看"
                 elif done:
                     state, label = "done", "已表态完成"
-                elif open_replies_by_actor.get(pid, 0) > 0 or (
+                elif pid in open_authors or (
                     p["last_read_at"] is not None
                     and int(p["last_read_seq"] or 0) >= unlocked_seq
                 ):
@@ -633,15 +659,7 @@ class DiscussionBoard:
         parsed: list[ParticipantInput] = []
         seen: set[str] = set()
         for raw in participants:
-            spec = (
-                ParticipantInput(id=raw)
-                if isinstance(raw, str)
-                else (
-                    raw
-                    if isinstance(raw, ParticipantInput)
-                    else ParticipantInput.model_validate(raw)
-                )
-            )
+            spec = _parse_input(ParticipantInput, {"id": raw} if isinstance(raw, str) else raw)
             if spec.id in seen:
                 raise BoardError("DUPLICATE_PARTICIPANT", f"Duplicate participant '{spec.id}'.")
             seen.add(spec.id)
@@ -778,22 +796,15 @@ class DiscussionBoard:
             phase = str(room["phase"])
             entries = self._load_entries(conn, room_id)
 
-            me: sqlite3.Row | None = None
-            unread_before_read: list[dict[str, Any]] = []
+            previous_read_seq = 0
             if participant_id is not None:
                 me = self._require_participant(participants, participant_id, room_id)
-                unread_before_read = self._unread_mentions_for(
-                    participant_id,
-                    int(me["last_read_seq"] or 0),
-                    entries,
-                    room,
-                    participants,
-                )
+                previous_read_seq = int(me["last_read_seq"] or 0)
                 if phase != "closed" and me["excluded_at"] is None:
                     new_last_read_seq = (
-                        max(int(me["last_read_seq"] or 0), int(room["seq"]))
+                        max(previous_read_seq, int(room["seq"]))
                         if phase != "blind"
-                        else int(me["last_read_seq"] or 0)
+                        else previous_read_seq
                     )
                     last_action = str(me["last_action"] or "")
                     if phase == "blind" and not int(me["blind_done"]) and not last_action:
@@ -829,8 +840,13 @@ class DiscussionBoard:
                 "blind_done": sum(int(p["blind_done"]) for p in active_parts),
                 "done": sum(int(p["done"]) for p in active_parts),
             }
+            points, point_index = (
+                self._derive_board_state(room, participants, entries, viewer_id=participant_id)
+                if phase != "blind"
+                else ([], {})
+            )
             part_status = self._participant_progress(
-                room, participants, entries, viewer_id=participant_id
+                room, participants, entries, point_index, viewer_id=participant_id
             )
 
             if phase == "blind":
@@ -866,12 +882,10 @@ class DiscussionBoard:
                     out["your_posts"] = your_posts
                 return out
 
-            unlocked_seq = int(room["unlocked_seq"] or 0)
-            cursor_reset = bool(0 < since_seq < unlocked_seq)
+            # Closing reveals authors, and later tag edits also advance seq without adding entries.
+            snapshot_seq = int(room["seq"]) if phase == "closed" else int(room["unlocked_seq"] or 0)
+            cursor_reset = 0 < since_seq < snapshot_seq
             effective_since = 0 if cursor_reset else max(0, since_seq)
-            points, point_index = self._derive_board_state(
-                room, participants, entries, viewer_id=participant_id
-            )
 
             base: dict[str, Any] = {
                 "room_id": room_id,
@@ -890,7 +904,9 @@ class DiscussionBoard:
             }
             if participant_id is not None:
                 base["your_seat"] = str(participants[participant_id]["seat"])
-                base["needs_your_reply"] = unread_before_read
+                base["needs_your_reply"] = self._unread_mentions_for(
+                    participant_id, previous_read_seq, entries, point_index, room, participants
+                )
             if phase == "closed":
                 base["decision"] = str(room["decision"] or "")
                 base["summary"] = str(room["summary"] or "")
@@ -959,6 +975,40 @@ class DiscussionBoard:
 
             return base
 
+    def _write_with_receipt(
+        self,
+        tool: str,
+        room_id: str,
+        participant_id: str,
+        client_msg_id: str | None,
+        write: Callable[[sqlite3.Connection], dict[str, Any]],
+    ) -> dict[str, Any]:
+        with transaction(self.db_path, write=True) as conn:
+            msg_id = (client_msg_id or "").strip()
+            if not msg_id:
+                return write(conn)
+
+            key = (room_id, participant_id, tool, msg_id)
+            row = conn.execute(
+                """
+                SELECT response_json FROM op_receipts
+                WHERE room_id = ? AND participant_id = ? AND tool = ? AND client_msg_id = ?
+                """,
+                key,
+            ).fetchone()
+            if row is not None:
+                return {**json.loads(row["response_json"]), "deduplicated": True}
+
+            response = write(conn)
+            conn.execute(
+                """
+                INSERT INTO op_receipts (room_id, participant_id, tool, client_msg_id, response_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (*key, json.dumps(response, ensure_ascii=False), time.time()),
+            )
+            return response
+
     def post(
         self,
         *,
@@ -969,42 +1019,17 @@ class DiscussionBoard:
         done: bool = False,
         client_msg_id: str | None = None,
     ) -> dict[str, Any]:
-        parsed_items = [
-            it if isinstance(it, PostItem) else PostItem.model_validate(it)
-            for it in (items or [])
-        ]
+        parsed_items = [_parse_input(PostItem, item) for item in items or ()]
         clean_summary = summary.strip()
-        clean_msg_id = client_msg_id.strip() if client_msg_id and client_msg_id.strip() else None
-        now = time.time()
 
-        with transaction(self.db_path, write=True) as conn:
+        def write(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = time.time()
             room = self._get_room(conn, room_id)
             phase = str(room["phase"])
             if phase == "closed":
                 raise BoardError("ROOM_CLOSED", f"Room '{room_id}' is already closed.")
             participants = self._get_participants(conn, room_id)
             me = self._require_active(participants, participant_id, room_id)
-
-            if clean_msg_id is not None:
-                existing = conn.execute(
-                    """
-                    SELECT id, seq FROM entries
-                    WHERE room_id = ? AND author_id = ?
-                      AND (client_msg_id = ? OR client_msg_id LIKE ?)
-                    ORDER BY seq
-                    """,
-                    (room_id, participant_id, clean_msg_id, f"{clean_msg_id}#%"),
-                ).fetchall()
-                if existing:
-                    return {
-                        "room_id": room_id,
-                        "your_seat": str(me["seat"]),
-                        "created_ids": [str(r["id"]) for r in existing],
-                        "phase": str(room["phase"]),
-                        "unlocked": str(room["phase"]) == "open",
-                        "deduplicated": True,
-                        "seq": int(room["seq"]),
-                    }
 
             if phase == "blind" and int(me["blind_done"]):
                 raise BoardError(
@@ -1016,22 +1041,17 @@ class DiscussionBoard:
             point_counter = int(room["point_counter"])
             created_ids: list[str] = []
 
-            for idx, item in enumerate(parsed_items):
+            for item in parsed_items:
                 seq += 1
                 point_counter += 1
                 pid = f"P{point_counter}"
                 created_ids.append(pid)
-                entry_msg_id = (
-                    f"{clean_msg_id}#{idx}"
-                    if clean_msg_id is not None and len(parsed_items) > 1
-                    else clean_msg_id
-                )
                 conn.execute(
                     """
                     INSERT INTO entries (
                         id, room_id, parent_id, author_id, kind, stance, target_id,
-                        title, body, refs_json, origin_phase, client_msg_id, seq, created_at
-                    ) VALUES (?, ?, NULL, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?)
+                        title, body, refs_json, origin_phase, seq, created_at
+                    ) VALUES (?, ?, NULL, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pid,
@@ -1042,7 +1062,6 @@ class DiscussionBoard:
                         item.body,
                         json.dumps(item.refs, ensure_ascii=False),
                         phase,
-                        entry_msg_id,
                         seq,
                         now,
                     ),
@@ -1088,7 +1107,6 @@ class DiscussionBoard:
                     SET done = CASE WHEN ? THEN 1 ELSE done END,
                         final_summary = CASE WHEN ? != '' THEN ? ELSE final_summary END,
                         first_read_at = COALESCE(first_read_at, ?),
-                        last_read_seq = MAX(last_read_seq, ?),
                         last_active_at = ?,
                         last_action = ?
                     WHERE room_id = ? AND participant_id = ?
@@ -1098,7 +1116,6 @@ class DiscussionBoard:
                         clean_summary,
                         clean_summary,
                         now,
-                        seq,
                         now,
                         action_text,
                         room_id,
@@ -1129,19 +1146,21 @@ class DiscussionBoard:
             refreshed = self._get_participants(conn, room_id)
             active_refreshed = [p for p in refreshed.values() if p["excluded_at"] is None]
 
-        return {
-            "room_id": room_id,
-            "your_seat": str(me["seat"]),
-            "created_ids": created_ids,
-            "phase": new_phase,
-            "unlocked": unlocked or new_phase == "open",
-            "progress": {
-                "participants_total": len(active_refreshed),
-                "blind_done": sum(int(p["blind_done"]) for p in active_refreshed),
-                "done": sum(int(p["done"]) for p in active_refreshed),
-            },
-            "seq": seq,
-        }
+            return {
+                "room_id": room_id,
+                "your_seat": str(me["seat"]),
+                "created_ids": created_ids,
+                "phase": new_phase,
+                "unlocked": unlocked or new_phase == "open",
+                "progress": {
+                    "participants_total": len(active_refreshed),
+                    "blind_done": sum(int(p["blind_done"]) for p in active_refreshed),
+                    "done": sum(int(p["done"]) for p in active_refreshed),
+                },
+                "seq": seq,
+            }
+
+        return self._write_with_receipt("room_post", room_id, participant_id, client_msg_id, write)
 
     def reply(
         self,
@@ -1153,17 +1172,13 @@ class DiscussionBoard:
         summary: str = "",
         client_msg_id: str | None = None,
     ) -> dict[str, Any]:
-        parsed = [
-            r if isinstance(r, ReplyItem) else ReplyItem.model_validate(r)
-            for r in (replies or [])
-        ]
+        parsed = [_parse_input(ReplyItem, item) for item in replies or ()]
         clean_summary = summary.strip()
-        clean_msg_id = client_msg_id.strip() if client_msg_id and client_msg_id.strip() else None
         if not parsed and not done and not clean_summary:
             raise BoardError("INVALID_INPUT", "Provide at least one reply, summary, or done=True.")
 
-        now = time.time()
-        with transaction(self.db_path, write=True) as conn:
+        def write(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = time.time()
             room = self._get_room(conn, room_id)
             phase = str(room["phase"])
             if phase != "open":
@@ -1173,26 +1188,6 @@ class DiscussionBoard:
                 )
             participants = self._get_participants(conn, room_id)
             me = self._require_active(participants, participant_id, room_id)
-
-            if clean_msg_id is not None:
-                existing = conn.execute(
-                    """
-                    SELECT id, seq FROM entries
-                    WHERE room_id = ? AND author_id = ?
-                      AND (client_msg_id = ? OR client_msg_id LIKE ?)
-                    ORDER BY seq
-                    """,
-                    (room_id, participant_id, clean_msg_id, f"{clean_msg_id}#%"),
-                ).fetchall()
-                if existing:
-                    return {
-                        "room_id": room_id,
-                        "your_seat": str(me["seat"]),
-                        "created_ids": [str(r["id"]) for r in existing],
-                        "done": bool(me["done"]),
-                        "deduplicated": True,
-                        "seq": int(room["seq"]),
-                    }
 
             point_rows = conn.execute(
                 "SELECT id, author_id FROM entries WHERE room_id = ? AND parent_id IS NULL",
@@ -1214,7 +1209,7 @@ class DiscussionBoard:
             created_ids: list[str] = []
             last_action_desc = ""
 
-            for idx, item in enumerate(parsed):
+            for item in parsed:
                 if item.target_id not in point_authors:
                     raise BoardError(
                         "POINT_NOT_FOUND",
@@ -1248,17 +1243,12 @@ class DiscussionBoard:
                 reply_counter += 1
                 rid = f"R{reply_counter}"
                 created_ids.append(rid)
-                entry_msg_id = (
-                    f"{clean_msg_id}#{idx}"
-                    if clean_msg_id is not None and len(parsed) > 1
-                    else clean_msg_id
-                )
                 conn.execute(
                     """
                     INSERT INTO entries (
                         id, room_id, parent_id, author_id, kind, stance, target_id,
-                        title, body, refs_json, origin_phase, client_msg_id, seq, created_at
-                    ) VALUES (?, ?, ?, ?, '', ?, ?, '', ?, ?, 'open', ?, ?, ?)
+                        title, body, refs_json, origin_phase, seq, created_at
+                    ) VALUES (?, ?, ?, ?, '', ?, ?, '', ?, ?, 'open', ?, ?)
                     """,
                     (
                         rid,
@@ -1269,7 +1259,6 @@ class DiscussionBoard:
                         merge_target,
                         item.body,
                         json.dumps(item.refs, ensure_ascii=False),
-                        entry_msg_id,
                         seq,
                         now,
                     ),
@@ -1291,7 +1280,6 @@ class DiscussionBoard:
                 SET done = CASE WHEN ? THEN 1 ELSE done END,
                     final_summary = CASE WHEN ? != '' THEN ? ELSE final_summary END,
                     first_read_at = COALESCE(first_read_at, ?),
-                    last_read_seq = MAX(last_read_seq, ?),
                     last_active_at = ?,
                     last_action = ?
                 WHERE room_id = ? AND participant_id = ?
@@ -1301,7 +1289,6 @@ class DiscussionBoard:
                     clean_summary,
                     clean_summary,
                     now,
-                    seq,
                     now,
                     last_action_desc,
                     room_id,
@@ -1321,18 +1308,21 @@ class DiscussionBoard:
             active_refreshed = [p for p in refreshed.values() if p["excluded_at"] is None]
             done_cnt = sum(int(p["done"]) for p in active_refreshed)
 
-        return {
-            "room_id": room_id,
-            "your_seat": str(me["seat"]),
-            "created_ids": created_ids,
-            "done": done or bool(me["done"]),
-            "progress": {
-                "participants_total": len(active_refreshed),
-                "done": done_cnt,
-                "all_done": done_cnt >= len(active_refreshed),
-            },
-            "seq": seq,
-        }
+            return {
+                "room_id": room_id,
+                "your_seat": str(me["seat"]),
+                "created_ids": created_ids,
+                "phase": phase,
+                "done": done or bool(me["done"]),
+                "progress": {
+                    "participants_total": len(active_refreshed),
+                    "done": done_cnt,
+                    "all_done": done_cnt >= len(active_refreshed),
+                },
+                "seq": seq,
+            }
+
+        return self._write_with_receipt("room_reply", room_id, participant_id, client_msg_id, write)
 
     def unlock_room(self, *, room_id: str) -> dict[str, Any]:
         """Unlock a blind room early into open discussion (skips uncommitted seats if >=1 submitted)."""
@@ -1461,8 +1451,10 @@ class DiscussionBoard:
 
             participants = self._get_participants(conn, room_id)
             entries = self._load_entries(conn, room_id)
-            points, _ = self._derive_board_state(room, participants, entries, reveal=True)
-            part_progress = self._participant_progress(room, participants, entries, reveal=True)
+            points, point_index = self._derive_board_state(room, participants, entries, reveal=True)
+            part_progress = self._participant_progress(
+                room, participants, entries, point_index, reveal=True
+            )
 
         def _brief(p: dict[str, Any]) -> dict[str, Any]:
             return {
@@ -1543,8 +1535,10 @@ class DiscussionBoard:
             room = self._get_room(conn, room_id)
             participants = self._get_participants(conn, room_id)
             entries = self._load_entries(conn, room_id)
-            points, _ = self._derive_board_state(room, participants, entries, reveal=True)
-            part_progress = self._participant_progress(room, participants, entries, reveal=True)
+            points, point_index = self._derive_board_state(room, participants, entries, reveal=True)
+            part_progress = self._participant_progress(
+                room, participants, entries, point_index, reveal=True
+            )
 
             recent: list[dict[str, Any]] = []
             for e in reversed(entries[-16:]):
@@ -1595,7 +1589,7 @@ class DiscussionBoard:
         limit_rooms: int = 200,
         min_sample_threshold: int = 5,
     ) -> dict[str, Any]:
-        """Aggregate calibrated cross-room per-model metrics (and effort breakdown) purely from SQLite."""
+        """Aggregate per-model metrics and reasoning-effort breakdowns across closed rooms."""
         clamped = max(1, min(limit_rooms, 1000))
         threshold = max(1, int(min_sample_threshold))
         buckets: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1637,7 +1631,7 @@ class DiscussionBoard:
 
         with transaction(self.db_path, write=False) as conn:
             rooms = conn.execute(
-                "SELECT * FROM rooms WHERE phase != 'blind' ORDER BY created_at DESC LIMIT ?",
+                "SELECT * FROM rooms WHERE phase = 'closed' ORDER BY created_at DESC LIMIT ?",
                 (clamped,),
             ).fetchall()
 
@@ -1645,7 +1639,7 @@ class DiscussionBoard:
                 rid = str(room["id"])
                 participants = self._get_participants(conn, rid)
                 entries = self._load_entries(conn, rid)
-                points, point_index = self._derive_board_state(
+                _, point_index = self._derive_board_state(
                     room, participants, entries, reveal=True
                 )
 
@@ -1660,40 +1654,35 @@ class DiscussionBoard:
                     if part["excluded_at"] is None:
                         _bucket(model, effort)["_rooms"].add(rid)
 
-                point_author: dict[str, str] = {}
-                replies_by_parent: dict[str, list[sqlite3.Row]] = {}
                 for e in entries:
                     aid = str(e["author_id"])
-                    if e["parent_id"] is None:
-                        point_author[str(e["id"])] = aid
-                    else:
-                        replies_by_parent.setdefault(str(e["parent_id"]), []).append(e)
-                        if aid in ident:
-                            rb = _bucket(*ident[aid])
-                            rb["replies_total"] += 1
-                            rst = str(e["stance"] or "")
-                            if rst == "agree":
-                                rb["agrees_issued"] += 1
-                            elif rst == "refine":
-                                rb["refines_issued"] += 1
-                            elif rst == "challenge":
-                                rb["challenge_replies_issued"] += 1
-
-                for p in points:
-                    pid_key = str(p["id"])
-                    author_id = point_author.get(pid_key)
-                    if author_id is None or author_id not in ident:
+                    if e["parent_id"] is None or aid not in ident:
                         continue
+                    rb = _bucket(*ident[aid])
+                    rb["replies_total"] += 1
+                    rst = e["stance"]
+                    if rst == "agree":
+                        rb["agrees_issued"] += 1
+                    elif rst == "refine":
+                        rb["refines_issued"] += 1
+                    elif rst == "challenge":
+                        rb["challenge_replies_issued"] += 1
+
+                tags_by_point = {
+                    pid: {str(tag).strip().lower() for tag in p["tags"]}
+                    for pid, p in point_index.items()
+                }
+                for pid, p in point_index.items():
+                    author_id = p["author_id"]
                     b = _bucket(*ident[author_id])
                     b["total_points"] += 1
                     total_points_all += 1
-                    if str(p["origin_phase"]) == "blind":
+                    blind_point = p["origin_phase"] == "blind"
+                    if blind_point:
                         b["blind_points"] += 1
 
                     pt_tags = [str(t).strip() for t in p.get("tags", []) if str(t).strip()]
-                    pt_tags_lower = {tag.lower() for tag in pt_tags}
-                    has_factual_error = bool(pt_tags_lower & _FACTUAL_ERROR_TAGS)
-                    has_blind_overlap = bool(pt_tags_lower & _BLIND_OVERLAP_TAGS)
+                    pt_tags_lower = tags_by_point[pid]
                     if pt_tags:
                         tmap: dict[str, int] = b["_tags"]
                         for tag in pt_tags:
@@ -1702,121 +1691,55 @@ class DiscussionBoard:
                             b["overreaction_points"] += 1
                             total_overreaction_all += 1
 
-                    status = str(p["status"])
-                    is_refuted = status == "withdrawn" or has_factual_error
-                    merged_into = p.get("merged_into")
+                    is_refuted = p["status"] == "withdrawn" or bool(pt_tags_lower & _FACTUAL_ERROR_TAGS)
+                    merged_into = p["merged_into"]
                     if merged_into is not None:
-                        canon = point_index.get(str(merged_into))
-                        canon_author = point_author.get(str(merged_into))
-                        canon_refuted = (
-                            canon is not None
-                            and (
-                                str(canon["status"]) == "withdrawn"
-                                or bool(
-                                    {str(t).strip().lower() for t in canon.get("tags", [])}
-                                    & _FACTUAL_ERROR_TAGS
-                                )
-                            )
+                        canon = point_index.get(merged_into)
+                        if canon is None or canon["author_id"] == author_id:
+                            continue
+                        if is_refuted or tags_by_point[merged_into] & _FACTUAL_ERROR_TAGS:
+                            status = "withdrawn"
+                        elif canon["status"] == "withdrawn":
+                            continue  # The canonical author's own withdrawal does not settle the child.
+                        elif author_id in canon["challenge_ids"]:
+                            status = "contested"
+                        else:
+                            status = canon["status"]
+                        reviewed = True
+                        blind_hits = int(canon["independent_blind_hits"] >= 2)
+                    else:
+                        canon = p
+                        status = "withdrawn" if is_refuted else p["status"]
+                        reviewed = p["peer_reviewed"]
+                        blind_hits = max(
+                            p["independent_blind_hits"] - 1,
+                            int(bool(pt_tags_lower & _BLIND_OVERLAP_TAGS)),
                         )
-                        if (
-                            canon is not None
-                            and canon_author is not None
-                            and canon_author != author_id
-                            and not canon_refuted
-                        ):
-                            b["reviewed_points"] += 1
-                            b["agreed_points"] += 1
-                            possible_peers = len(active_ids - {author_id})
-                            if possible_peers > 0:
-                                author_seat = str(participants[author_id]["seat"])
-                                canon_peer_agrees = sum(
-                                    1
-                                    for lbl in canon.get("stances", {}).get("agree", [])
-                                    if str(lbl).split(" ")[0] != author_seat
-                                )
-                                b["peer_agrees_received"] += min(canon_peer_agrees, possible_peers)
-                                b["peer_agrees_possible"] += possible_peers
-                            total_reviewed_all += 1
-                            total_agreed_all += 1
-                            if (
-                                str(p["origin_phase"]) == "blind"
-                                and str(canon["origin_phase"]) == "blind"
-                            ):
-                                b["blind_hits"] += 1
-                                b["blind_matched_points"] += 1
+                        for challenger_id in p["ever_challenged_ids"]:
+                            cb = _bucket(*ident[challenger_id])
+                            cb["challenges_issued"] += 1
+                            if is_refuted and challenger_id in p["challenge_ids"]:
+                                cb["challenges_upheld"] += 1
+
+                    if blind_point and blind_hits and status != "withdrawn":
+                        b["blind_hits"] += blind_hits
+                        b["blind_matched_points"] += 1
+
+                    if not reviewed:
                         continue
-
-                    # Canonical point
-                    explicit_blind_hits = (
-                        max(0, int(p.get("independent_blind_hits") or 0) - 1)
-                        if not is_refuted and str(p["origin_phase"]) == "blind"
-                        else 0
-                    )
-                    if explicit_blind_hits > 0:
-                        b["blind_hits"] += explicit_blind_hits
-                        b["blind_matched_points"] += 1
-                    elif has_blind_overlap and not is_refuted and str(p["origin_phase"]) == "blind":
-                        b["blind_hits"] += 1
-                        b["blind_matched_points"] += 1
-
-                    peer_actors: set[str] = set()
-                    for ch_id in p.get("merged_from", []):
-                        ch_author = point_author.get(str(ch_id))
-                        if ch_author and ch_author != author_id:
-                            peer_actors.add(ch_author)
-
-                    # Gather chronological replies on canonical point + merged children
-                    all_reps: list[sqlite3.Row] = list(replies_by_parent.get(pid_key, []))
-                    for ch_id in p.get("merged_from", []):
-                        for r in replies_by_parent.get(str(ch_id), []):
-                            if str(r["stance"]) != "merge_into":
-                                all_reps.append(r)
-                    all_reps.sort(key=lambda r: int(r["seq"]))
-
-                    challenged_by: set[str] = set()
-                    active_challengers: set[str] = set()
-                    for r in all_reps:
-                        r_actor = str(r["author_id"])
-                        if r_actor == author_id:
-                            continue
-                        peer_actors.add(r_actor)
-                        r_stance = str(r["stance"])
-                        if r_stance == "challenge":
-                            challenged_by.add(r_actor)
-                            active_challengers.add(r_actor)
-                        elif r_stance in ("agree", "withdraw"):
-                            active_challengers.discard(r_actor)
-
-                    if peer_actors:
-                        b["reviewed_points"] += 1
-                        total_reviewed_all += 1
-                        possible_peers = len(active_ids - {author_id})
-                        if possible_peers > 0:
-                            author_seat = str(participants[author_id]["seat"])
-                            peer_agrees = sum(
-                                1
-                                for lbl in p.get("stances", {}).get("agree", [])
-                                if str(lbl).split(" ")[0] != author_seat
-                            )
-                            b["peer_agrees_received"] += min(peer_agrees, possible_peers)
-                            b["peer_agrees_possible"] += possible_peers
-                        if is_refuted:
-                            b["withdrawn_points"] += 1
-                            total_withdrawn_all += 1
-                        elif status == "contested":
-                            b["contested_points"] += 1
-                            total_contested_all += 1
-                        elif status == "agreed":
-                            b["agreed_points"] += 1
-                            total_agreed_all += 1
-
-                    for challenger_id in challenged_by:
-                        if challenger_id not in ident:
-                            continue
-                        cb = _bucket(*ident[challenger_id])
-                        cb["challenges_issued"] += 1
-                        if is_refuted and challenger_id in active_challengers:
-                            cb["challenges_upheld"] += 1
+                    b["reviewed_points"] += 1
+                    total_reviewed_all += 1
+                    b["peer_agrees_received"] += len(canon["agree_ids"] - {author_id})
+                    b["peer_agrees_possible"] += len(active_ids - {author_id})
+                    if status == "withdrawn":
+                        b["withdrawn_points"] += 1
+                        total_withdrawn_all += 1
+                    elif status == "contested":
+                        b["contested_points"] += 1
+                        total_contested_all += 1
+                    elif status == "agreed":
+                        b["agreed_points"] += 1
+                        total_agreed_all += 1
 
         grouped: dict[str, list[dict[str, Any]]] = {}
         for b in buckets.values():

@@ -86,6 +86,17 @@ CREATE INDEX IF NOT EXISTS idx_entries_room_parent ON entries(room_id, parent_id
 CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_client_msg
     ON entries(room_id, author_id, client_msg_id)
     WHERE client_msg_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS op_receipts (
+    room_id TEXT NOT NULL,
+    participant_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    client_msg_id TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (room_id, participant_id, tool, client_msg_id),
+    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+);
 """
 
 
@@ -140,29 +151,27 @@ def transaction(db_path: Path, *, write: bool = True) -> Iterator[sqlite3.Connec
 
 
 def init_schema(db_path: Path) -> None:
-    """Initialize SQLite WAL schema cleanly (resets unversioned pre-v1 local tables if present)."""
+    """Initialize an empty database or upgrade a supported schema."""
     statements = [s.strip() for s in SCHEMA_SQL.split(";") if s.strip()]
     with _init_lock(db_path):
         for attempt in range(1, 11):
             conn: sqlite3.Connection | None = None
             try:
                 conn = connect_sqlite(db_path)
-                if str(db_path) != ":memory:":
-                    conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("BEGIN IMMEDIATE")
                 version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+                if version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"{db_path} has user_version={version}, newer than supported version {SCHEMA_VERSION}."
+                    )
                 if version == 0:
-                    tables = [
-                        str(r["name"])
-                        for r in conn.execute(
-                            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-                        ).fetchall()
-                    ]
-                    if tables:
-                        conn.execute("PRAGMA foreign_keys=OFF;")
-                        for tbl in tables:
-                            conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
-                        conn.execute("PRAGMA foreign_keys=ON;")
+                    table = conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' LIMIT 1"
+                    ).fetchone()
+                    if table is not None:
+                        raise RuntimeError(
+                            f"Cannot initialize {db_path} with user_version=0 and existing table {table['name']!r}."
+                        )
                 elif version == 1:
                     cols = {
                         str(r["name"])
@@ -176,6 +185,8 @@ def init_schema(db_path: Path) -> None:
                     conn.execute(stmt)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
                 conn.execute("COMMIT")
+                if str(db_path) != ":memory:":
+                    conn.execute("PRAGMA journal_mode=WAL;")
                 return
             except sqlite3.OperationalError as err:
                 if conn is not None and conn.in_transaction:

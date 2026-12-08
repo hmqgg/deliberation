@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Iterator
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -40,7 +40,7 @@ try:
 except ImportError:  # pragma: no cover
     _fcntl = None
 
-DEFAULT_HOST = "0.0.0.0"
+DEFAULT_HOST = "127.0.0.1"
 DEFAULT_VIEWER_PORT = 43821
 DEFAULT_IDLE_SECONDS = 1800
 DEFAULT_STARTUP_TIMEOUT_SECONDS = 3.0
@@ -59,8 +59,32 @@ def _viewer_disabled() -> bool:
     return os.environ.get("DELIBERATION_DISABLE_VIEWER", "").strip().lower() in {"1", "true", "yes"}
 
 
+def viewer_host_from_env() -> str:
+    return os.environ.get("DELIBERATION_HOST", "").strip() or DEFAULT_HOST
+
+
+def viewer_port_from_env() -> int:
+    return int(os.environ.get("DELIBERATION_PORT", "").strip() or DEFAULT_VIEWER_PORT)
+
+
 def _state_path(db_path: Path) -> Path:
     return db_path.parent / "viewer.json"
+
+
+@contextmanager
+def _publish_viewer(db_path: Path, port: int) -> Iterator[None]:
+    path = _state_path(db_path)
+    record = json.dumps({"pid": os.getpid(), "port": port, "db_path": str(db_path)}).encode()
+    written = False
+    with suppress(OSError):
+        path.write_bytes(record)
+        written = True
+    try:
+        yield
+    finally:
+        with suppress(OSError):
+            if written and path.read_bytes() == record:
+                path.unlink()
 
 
 def _lock_path(db_path: Path) -> Path:
@@ -100,9 +124,10 @@ def _terminate_pid(pid: int, *, grace: float = 0.5) -> None:
         pass
 
 
-def _fetch_health(port: int) -> dict[str, Any] | None:
+def _fetch_health(port: int, *, touch: bool = False) -> dict[str, Any] | None:
+    url = f"http://127.0.0.1:{port}/healthz" + ("?touch=1" if touch else "")
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=0.4) as resp:
+        with urllib.request.urlopen(url, timeout=0.4) as resp:
             if resp.status != 200:
                 return None
             data = json.loads(resp.read().decode("utf-8"))
@@ -145,7 +170,10 @@ def _try_reuse_or_retire(
         return None
     hpid = int(health.get("pid", 0) or 0)
     if str(health.get("version")) == __version__:
-        if hpid > 0:
+        renewed = _fetch_health(port, touch=True)
+        if renewed is None or renewed.get("pid") != health.get("pid"):
+            return None
+        if hpid > 0 and hpid != expected_pid:
             try:
                 state_file.write_text(
                     json.dumps({"pid": hpid, "port": port, "db_path": str(resolved_db)}),
@@ -172,8 +200,8 @@ def ensure_viewer_running(
     ).resolve()
     resolved_db.parent.mkdir(parents=True, exist_ok=True)
     state_file = _state_path(resolved_db)
-    preferred_port = int(os.environ.get("DELIBERATION_PORT", str(DEFAULT_VIEWER_PORT)))
-    bind_host = os.environ.get("DELIBERATION_HOST", DEFAULT_HOST)
+    preferred_port = viewer_port_from_env()
+    bind_host = viewer_host_from_env()
 
     try:
         with _viewer_lock(_lock_path(resolved_db)):
@@ -236,13 +264,10 @@ def ensure_viewer_running(
                 if (
                     health is not None
                     and bool(health.get("ok"))
+                    and health.get("pid") == vpid
                     and str(health.get("db_path")) == str(resolved_db)
                     and str(health.get("version")) == __version__
                 ):
-                    state_file.write_text(
-                        json.dumps({"pid": vpid, "port": port, "db_path": str(resolved_db)}),
-                        encoding="utf-8",
-                    )
                     return f"http://127.0.0.1:{port}"
                 try:
                     os.kill(vpid, 0)
@@ -265,6 +290,7 @@ def create_viewer_app(
     port: int = DEFAULT_VIEWER_PORT,
     base_url: str | None = None,
     mount_mcp: bool = True,
+    publish_discovery: bool = False,
     idle_seconds: int = DEFAULT_IDLE_SECONDS,
     poll_interval: float = 0.6,
     settled_grace_seconds: float = DEFAULT_SETTLED_GRACE_SECONDS,
@@ -317,6 +343,8 @@ def create_viewer_app(
         async with AsyncExitStack() as stack:
             if mcp_session_mgr is not None:
                 await stack.enter_async_context(mcp_session_mgr.run())
+            if publish_discovery:
+                stack.enter_context(_publish_viewer(board.db_path.resolve(), port))
             if idle_seconds > 0:
 
                 async def _idle_loop() -> None:
@@ -338,7 +366,9 @@ def create_viewer_app(
                 if watchdog is not None:
                     watchdog.cancel()
 
-    async def healthz(_request: Request) -> JSONResponse:
+    async def healthz(request: Request) -> JSONResponse:
+        if request.query_params.get("touch") == "1":
+            _touch()
         return JSONResponse(
             {
                 "ok": True,
@@ -463,27 +493,23 @@ def create_viewer_app(
     return app
 
 
-def _bind_listen_sockets(host: str, port: int) -> list[socket.socket]:
-    """Bind separate native IPv4 (0.0.0.0) and IPv6 (::, IPV6_V6ONLY=1) sockets for wildcard hosts."""
-    if host not in ("0.0.0.0", "::", ""):
-        return []
-    sockets: list[socket.socket] = []
-    try:
-        s4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s4.bind(("0.0.0.0", port))
-        sockets.append(s4)
-    except OSError:
-        pass
-    try:
-        s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        s6.bind(("::", port))
-        sockets.append(s6)
-    except OSError:
-        pass
-    return sockets
+@contextmanager
+def _listen_sockets(host: str, port: int) -> Iterator[list[socket.socket]]:
+    """Listen on the resolved addresses at one port, adding the other family for wildcard hosts."""
+    addresses = socket.getaddrinfo(host or "0.0.0.0", port, type=socket.SOCK_STREAM)
+    with ExitStack() as stack:
+        sockets = []
+        for family, _, _, _, address in addresses:
+            numeric_host, _ = socket.getnameinfo(address, socket.NI_NUMERICHOST)
+            sock = stack.enter_context(socket.create_server((numeric_host, port), family=family))
+            sockets.append(sock)
+            port = sock.getsockname()[1]
+        if host in ("0.0.0.0", "::", ""):
+            other, family = ("0.0.0.0", socket.AF_INET) if host == "::" else ("::", socket.AF_INET6)
+            with suppress(OSError):
+                sock = stack.enter_context(socket.create_server((other, port), family=family))
+                sockets.append(sock)
+        yield sockets
 
 
 def run_http_server(
@@ -495,42 +521,24 @@ def run_http_server(
 ) -> None:
     """Run the unified HTTP server (Web UI + SSE + Streamable HTTP `/mcp`)."""
     board = DiscussionBoard(db_path)
-    resolved_db = board.db_path.resolve()
-    sf = _state_path(resolved_db)
-    app = create_viewer_app(board, host=host, port=port, idle_seconds=idle_seconds)
-    listen_socks = _bind_listen_sockets(host, port)
-    config = uvicorn.Config(
-        app,
-        host=host,
-        port=port,
-        log_level="info",
-        access_log=True,
-        proxy_headers=True,
-        forwarded_allow_ips="*",
-        timeout_graceful_shutdown=2,
-    )
-    server = uvicorn.Server(config)
-    app.state.viewer_runtime["server"] = server
-    try:
-        sf.write_text(
-            json.dumps({"pid": os.getpid(), "port": port, "db_path": str(resolved_db)}),
-            encoding="utf-8",
+    with _listen_sockets(host, port) as listen_socks:
+        port = listen_socks[0].getsockname()[1]
+        app = create_viewer_app(
+            board, host=host, port=port, idle_seconds=idle_seconds, publish_discovery=True
         )
-    except OSError:
-        pass
-    try:
-        if listen_socks:
-            server.run(sockets=listen_socks)
-        else:
-            server.run()
-    finally:
-        for sock in listen_socks:
-            sock.close()
-        try:
-            if sf.exists() and int(json.loads(sf.read_text(encoding="utf-8")).get("pid", -1)) == os.getpid():
-                sf.unlink(missing_ok=True)
-        except OSError:
-            pass
+        config = uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            log_level="info",
+            access_log=True,
+            proxy_headers=True,
+            forwarded_allow_ips="*",
+            timeout_graceful_shutdown=2,
+        )
+        server = uvicorn.Server(config)
+        app.state.viewer_runtime["server"] = server
+        server.run(sockets=listen_socks)
 
 
 def main() -> None:
@@ -538,12 +546,8 @@ def main() -> None:
         description="Deliberation Blackboard HTTP service (read-only Web UI + Streamable HTTP /mcp)."
     )
     parser.add_argument("--db", default="", help="Path to SQLite rooms.db")
-    parser.add_argument("--host", default=os.environ.get("DELIBERATION_HOST", DEFAULT_HOST))
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=int(os.environ.get("DELIBERATION_PORT", str(DEFAULT_VIEWER_PORT))),
-    )
+    parser.add_argument("--host", default=viewer_host_from_env())
+    parser.add_argument("--port", type=int, default=viewer_port_from_env())
     parser.add_argument(
         "--idle-seconds",
         type=int,

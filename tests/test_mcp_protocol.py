@@ -56,6 +56,11 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
             schema_bytes = sum(len(json.dumps(t.input_schema)) for t in tools_resp.tools)
             assert schema_bytes < 8000, f"Schema bloated: {schema_bytes} bytes"
 
+            invalid = await session.call_tool(
+                "room_open", {"title": "Review", "topic": "Inputs", "participants": ["p1", " "]}
+            )
+            assert invalid.is_error and "INVALID_INPUT" in invalid.content[0].text
+
             # Open room (defaults: blind=True, anonymous=True)
             opened = _parse_tool_result(
                 await session.call_tool(
@@ -146,27 +151,24 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
 @pytest.mark.asyncio
 async def test_streamable_http_mcp_endpoint_mounted_with_viewer(tmp_path: Path) -> None:
     import asyncio
-    import socket
 
-    import uvicorn
     from mcp.client.streamable_http import streamable_http_client
 
-    from deliberation_mcp.board import DiscussionBoard
-    from deliberation_mcp.viewer import create_viewer_app
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("0.0.0.0", 0))
-        port = int(s.getsockname()[1])
-
-    board = DiscussionBoard(tmp_path / "http_mcp.db")
-    app = create_viewer_app(board, host="0.0.0.0", port=port, idle_seconds=0)
-    server = uvicorn.Server(
-        uvicorn.Config(app, host="0.0.0.0", port=port, log_level="error", access_log=False)
+    db_path = tmp_path / "http_mcp.db"
+    discovery = tmp_path / "viewer.json"
+    daemon = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "deliberation_mcp.server", "--http",
+        "--host", "0.0.0.0", "--port", "0", "--db", str(db_path),
     )
-    task = asyncio.create_task(server.serve())
-    while not server.started:
-        await asyncio.sleep(0.02)
     try:
+        async with asyncio.timeout(8):
+            while not discovery.exists() or not discovery.stat().st_size:
+                assert daemon.returncode is None
+                await asyncio.sleep(0.02)
+        state = json.loads(discovery.read_text())
+        port = state["port"]
+        assert port > 0
+        assert state == {"pid": daemon.pid, "port": port, "db_path": str(db_path.resolve())}
         async with streamable_http_client(f"http://127.0.0.1:{port}/mcp") as (read_s, write_s):
             async with ClientSession(read_s, write_s) as session:
                 init = await session.initialize()
@@ -188,8 +190,10 @@ async def test_streamable_http_mcp_endpoint_mounted_with_viewer(tmp_path: Path) 
                 assert opened["phase"] == "open"
                 assert opened["board_url"] == f"http://127.0.0.1:{port}/rooms/{opened['room_id']}"
     finally:
-        server.should_exit = True
-        await task
+        if daemon.returncode is None:
+            daemon.terminate()
+        await daemon.wait()
+    assert not discovery.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -237,11 +241,17 @@ async def test_compact_json_text_and_room_list_shapes(tmp_path: Path) -> None:
 
     board, server = _inproc(tmp_path)
     async with Client(server) as client:
-        tools = (await client.list_tools()).tools
-        assert sum(len(json.dumps(t.input_schema)) for t in tools) < 8000
-        assert next(t for t in tools if t.name == "room_read").input_schema["properties"][
-            "wait_seconds"
-        ]["default"] == 0
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        assert sum(len(json.dumps(t.input_schema)) for t in tools.values()) < 8000
+        assert tools["room_read"].input_schema["properties"]["wait_seconds"]["default"] == 0
+        tags = tools["room_close"].input_schema["properties"]["point_tags"]["description"]
+        presets = ("over_engineering", "over_defensive", "factual_error", "blind_overlap")
+        assert all(tag in tags for tag in presets)
+        assert "freeform" in tags and "STRICT RULES" not in tags
+        unlock = tools["room_unlock"]
+        assert set(unlock.input_schema["properties"]) == {"room_id"}
+        assert "nobody has submitted, all seats stay active" in unlock.description
+        assert "who have not submitted are excluded" in unlock.description
 
         for expected in (0, 1, 2):
             listed = await client.call_tool("room_list", {})
@@ -334,8 +344,9 @@ async def test_room_read_wait_open_wakes_on_new_reply_and_closed_returns_now(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_post", [False, True], ids=["empty", "after-post"])
 async def test_room_read_wait_timeout_is_side_effect_free_and_clamped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_post: bool
 ) -> None:
     import time
 
@@ -346,9 +357,11 @@ async def test_room_read_wait_timeout_is_side_effect_free_and_clamped(
     monkeypatch.setattr(srv, "MAX_WAIT_SECONDS", 1)
     board, server = _inproc(tmp_path)
     rid = board.open_room(title="t", topic="x", participants=["a", "b"], blind=False)["room_id"]
-    board.post(room_id=rid, participant_id="b", items=[{"body": "B"}])
-    cursor = board.read_room(room_id=rid, participant_id="a")["seq"]
-    assert cursor > 0
+    cursor = 0
+    if with_post:
+        board.post(room_id=rid, participant_id="b", items=[{"body": "B"}])
+        cursor = board.read_room(room_id=rid, participant_id="a")["seq"]
+        assert cursor > 0
     marker_before = board.get_room_marker(rid)
 
     started = time.monotonic()
