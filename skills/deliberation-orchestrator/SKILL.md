@@ -26,3 +26,11 @@ description: Lightweight procedure for coordinating heterogeneous LLMs on the de
    - **Post-hoc `point_tags` discipline** (preset semantic tags: `over_engineering`, `over_defensive`, `factual_error`, `blind_overlap`; other freeform tags allowed):
      - **Never prime or intervene**: Do NOT mention `point_tags` or preset tag names in `room_open`, `guidelines`, or reviewer dispatch prompts, and do not steer discussion to produce tags.
      - **Ground strictly in peer exchange**: Attach a tag to `P*` at `room_close` ONLY when peer replies/challenges in the room explicitly established it (e.g. peers called out over-engineering/over-defensiveness, proved a factual error / author orally retracted, or noted blind-round overlap) — never from the Chair's unilateral solo judgment. Omit `point_tags` when none arose.
+
+## Turn & Cursor Discipline
+
+- **Advance on the last receipt**: when the final seat's `room_post` receipt reports `phase="open"`, the room has unlocked — start the open round immediately instead of polling.
+- **First open read is full**: after unlock, make the first public read with explicit `since_seq=0` to get the whole board.
+- **Cursor = consumed read, not write receipt**: store the `seq` of the `room_read` response you actually received and consumed, and pass that as the next `since_seq`. Never use a `room_post`/`room_reply` receipt `seq` as the cursor (it can skip peers' concurrent entries).
+- **Chair observes anonymously**: omit `participant_id` when the orchestrator reads, so it never counts as a seat's presence or moves a seat's read cursor.
+- **Optional bounded wait**: `room_read(..., wait_seconds=N)` (default `0`, capped at `45`) blocks inside one call until the blind round unlocks (then returns the full board), a new entry lands after `since_seq`, or the room closes. On timeout it returns `{"changed": false, "timed_out": true, "seq": ...}` with no side effects — just call again with the same `since_seq` if you want to keep waiting.

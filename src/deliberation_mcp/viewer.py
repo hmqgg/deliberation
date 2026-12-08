@@ -27,6 +27,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.routing import BaseRoute, Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from deliberation_mcp import __version__
 from deliberation_mcp.board import BoardError, DiscussionBoard
@@ -279,6 +280,20 @@ def create_viewer_app(
     def _touch() -> None:
         state["last_activity"] = time.monotonic()
 
+    def _track_activity(inner: ASGIApp) -> ASGIApp:
+        """Count in-flight `/mcp` requests as activity so the idle watchdog never reaps them."""
+
+        async def _app(scope: Scope, receive: Receive, send: Send) -> None:
+            _touch()
+            state["active_streams"] += 1
+            try:
+                await inner(scope, receive, send)
+            finally:
+                state["active_streams"] = max(0, state["active_streams"] - 1)
+                _touch()
+
+        return _app
+
     mcp_routes: list[BaseRoute] = []
     mcp_session_mgr: Any = None
     if mount_mcp:
@@ -291,6 +306,9 @@ def create_viewer_app(
             host=host,
         )
         mcp_routes = list(mcp_starlette.routes)
+        for mcp_route in mcp_routes:
+            if isinstance(mcp_route, Route):
+                mcp_route.app = _track_activity(mcp_route.app)
         mcp_session_mgr = mcp_srv.session_manager
 
     @asynccontextmanager

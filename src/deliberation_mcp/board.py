@@ -418,6 +418,14 @@ class DiscussionBoard:
             else:
                 status = "open"
 
+            # Merging a child into this point changes it too (merged_from / blind hits / stances).
+            merge_seqs = [
+                int(r["seq"])
+                for ch in children
+                for r in replies_by_parent.get(str(ch["id"]), [])
+                if str(r["stance"]) == "merge_into"
+            ]
+
             formatted_replies: list[dict[str, Any]] = []
             for rep, from_id in combined_replies:
                 rep_item: dict[str, Any] = {
@@ -463,7 +471,7 @@ class DiscussionBoard:
                 "replies": formatted_replies,
                 "seq": int(p["seq"]),
                 "updated_seq": max(
-                    [int(p["seq"]), *(int(r["seq"]) for r in formatted_replies)]
+                    [int(p["seq"]), *(int(r["seq"]) for r in formatted_replies), *merge_seqs]
                 ),
                 "created_at": float(p["created_at"]),
             }
@@ -914,16 +922,36 @@ class DiscussionBoard:
                     touched_point_ids.add(
                         str(e["parent_id"]) if e["parent_id"] else str(e["id"])
                     )
+                # Expand touched points to their whole merge group, both as it stands now and as it
+                # stood at the cursor (so a re-target also refreshes the previous canonical point).
+                merge_before = {
+                    str(e["parent_id"]): str(e["target_id"])
+                    for e in entries
+                    if e["parent_id"]
+                    and e["target_id"]
+                    and str(e["stance"]) == "merge_into"
+                    and int(e["seq"]) <= effective_since
+                }
+                changed_ids: set[str] = set()
+                for tid in touched_point_ids:
+                    changed_ids.add(tid)
+                    now_canon = (point_index.get(tid) or {}).get("merged_into") or tid
+                    for canon in (now_canon, _resolve_merge_target(tid, merge_before)):
+                        changed_ids.add(canon)
+                        changed_ids.update((point_index.get(canon) or {}).get("merged_from", []))
                 base["new_entries"] = new_entries
                 base["changed_points"] = [
                     {
                         "id": p["id"],
                         "title": p["title"],
                         "status": p["status"],
+                        "merged_into": p["merged_into"],
+                        "merged_from": p["merged_from"],
+                        "independent_blind_hits": p["independent_blind_hits"],
                         "stances": p["stances"],
                         "updated_seq": p["updated_seq"],
                     }
-                    for pid in sorted(touched_point_ids)
+                    for pid in sorted(changed_ids)
                     if (p := point_index.get(pid)) is not None
                 ]
             else:

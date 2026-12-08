@@ -99,3 +99,48 @@ def test_ensure_viewer_running_spawns_and_reuses_single_instance(
                 os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
+
+
+@pytest.mark.asyncio
+async def test_mcp_requests_refresh_idle_watchdog_and_count_as_active(tmp_path: Path) -> None:
+    import asyncio
+    import socket
+    import time
+
+    import uvicorn
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+
+    board = DiscussionBoard(tmp_path / "idle.db")
+    app = create_viewer_app(board, host="127.0.0.1", port=port, idle_seconds=0)
+    runtime = app.state.viewer_runtime
+    seen_active: list[int] = []
+    original_list_rooms = board.list_rooms
+
+    def _spy_list_rooms(**kwargs: object) -> list[dict[str, object]]:
+        seen_active.append(int(runtime["active_streams"]))
+        return original_list_rooms(**kwargs)  # type: ignore[arg-type]
+
+    board.list_rooms = _spy_list_rooms  # type: ignore[method-assign]
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", access_log=False)
+    )
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.02)
+    try:
+        runtime["last_activity"] = 0.0
+        async with streamable_http_client(f"http://127.0.0.1:{port}/mcp") as (read_s, write_s):
+            async with ClientSession(read_s, write_s) as session:
+                await session.initialize()
+                assert runtime["last_activity"] > time.monotonic() - 5
+                await session.call_tool("room_list", {})
+        assert seen_active and seen_active[0] >= 1
+        assert runtime["active_streams"] == 0
+    finally:
+        server.should_exit = True
+        await task

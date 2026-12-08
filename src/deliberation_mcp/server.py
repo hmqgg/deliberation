@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import functools
+import inspect
+import json
 import os
+import time
 from collections.abc import Callable
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
 
 from deliberation_mcp import __version__
@@ -26,7 +30,7 @@ from deliberation_mcp.viewer import DEFAULT_HOST, DEFAULT_VIEWER_PORT, ensure_vi
 SERVER_INSTRUCTIONS = """
 Lightweight shared blackboard for multi-LLM discussion, mutual challenge, and consensus alignment.
 - `room_open`: create a room (`blind=True` and `anonymous=True` by default; both configurable).
-- `room_read`: read topic/guidelines/board, or pass `since_seq` to fetch new entries & replies inline.
+- `room_read`: read topic/guidelines/board, or pass `since_seq` to fetch new entries & replies inline (optional `wait_seconds` ≤45 waits for news).
 - `room_post`: post 0..N concise Markdown points (commits Round 1 in blind mode; auto-unlocks when all submit).
 - `room_reply`: post threaded replies (`comment`/`agree`/`challenge`/`refine`/`question`/`withdraw`/`merge_into`) and/or mark `done=True`.
 - `room_close` / `room_unlock` / `room_list` / `room_stats`: close with digest, unlock stalled blind rooms, list rooms, or query cross-room model stats.
@@ -36,11 +40,35 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_wo
 WRITE_OP = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
 
 
-def _wrap_errors[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+# `room_read(wait_seconds=...)` bound and poll cadence (polls the read-only room marker, outside any write).
+MAX_WAIT_SECONDS = 45
+WAIT_POLL_SECONDS = 0.5
+
+
+def _compact_result(result: Any) -> CallToolResult:
+    """Emit compact JSON text while keeping `structuredContent` (non-dicts wrapped as `{"result": ...}`)."""
+    text = json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
+    structured = result if isinstance(result, dict) else {"result": result}
+    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=structured)
+
+
+def _wrap_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Map `BoardError` to `ToolError` and compact the result; async tools stay coroutine functions."""
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def _ainner(*args: Any, **kwargs: Any) -> CallToolResult:
+            try:
+                return _compact_result(await fn(*args, **kwargs))
+            except BoardError as err:
+                raise ToolError(f"{err.code}: {err.message}") from err
+
+        return _ainner
+
     @functools.wraps(fn)
-    def _inner(*args: P.args, **kwargs: P.kwargs) -> R:
+    def _inner(*args: Any, **kwargs: Any) -> CallToolResult:
         try:
-            return fn(*args, **kwargs)
+            return _compact_result(fn(*args, **kwargs))
         except BoardError as err:
             raise ToolError(f"{err.code}: {err.message}") from err
 
@@ -71,7 +99,7 @@ def create_server(
     )
 
     def _tool(*, annotations: ToolAnnotations) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        def _dec[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+        def _dec(fn: Callable[..., Any]) -> Callable[..., Any]:
             wrapped = _wrap_errors(fn)
             mcp.tool(annotations=annotations)(wrapped)
             return wrapped
@@ -101,17 +129,51 @@ def create_server(
         return created
 
     @_tool(annotations=READ_ONLY)
-    def room_read(
+    async def room_read(
         room_id: str,
         participant_id: str | None = None,
         since_seq: int = 0,
+        wait_seconds: int = 0,
     ) -> dict[str, Any]:
-        """Read topic, progress, and board (pass `since_seq` for inline new entries and replies)."""
-        return store.read_room(
-            room_id=room_id,
-            participant_id=participant_id,
-            since_seq=since_seq,
-        )
+        """Read topic, progress, and board (`since_seq` for inline new entries; `wait_seconds` ≤45 to wait for news)."""
+
+        async def _read(since: int) -> dict[str, Any]:
+            return await asyncio.to_thread(
+                store.read_room, room_id=room_id, participant_id=participant_id, since_seq=since
+            )
+
+        wait = min(max(wait_seconds, 0), MAX_WAIT_SECONDS)
+        if wait <= 0:
+            return await _read(since_seq)
+        marker = await asyncio.to_thread(store.get_room_marker, room_id)
+        if marker is None:
+            return await _read(since_seq)
+        start_phase = marker[1]
+        deadline = time.monotonic() + wait
+        while True:
+            cur_seq, cur_phase, _presence = marker
+            if start_phase == "blind":
+                if cur_phase != "blind":
+                    return await _read(0)
+            elif cur_phase == "closed" or (
+                cur_phase == "open" and (since_seq <= 0 or cur_seq > since_seq)
+            ):
+                return await _read(since_seq)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    "room_id": room_id,
+                    "phase": cur_phase,
+                    "seq": cur_seq,
+                    "since_seq": since_seq,
+                    "changed": False,
+                    "waited": True,
+                    "timed_out": True,
+                }
+            await asyncio.sleep(min(WAIT_POLL_SECONDS, remaining))
+            marker = await asyncio.to_thread(store.get_room_marker, room_id)
+            if marker is None:
+                return await _read(since_seq)
 
     @_tool(annotations=WRITE_OP)
     def room_post(

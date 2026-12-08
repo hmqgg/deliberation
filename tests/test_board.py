@@ -188,6 +188,61 @@ def test_c28_merge_cannot_launder_active_challenge(tmp_path: Path) -> None:
     assert any(r.get("from_point_id") == "P2" for r in pts["P1"]["replies"])
 
 
+def test_incremental_read_includes_canonical_target_after_merge_and_child_replies(
+    tmp_path: Path,
+) -> None:
+    """Merges (incl. chains) and later replies on merged children surface the canonical point in deltas."""
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Merge deltas",
+        topic="Canonical target must appear in changed_points.",
+        participants=["a", "b", "c"],
+        anonymous=False,
+    )["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[PostItem(body="Point A")])
+    board.post(room_id=rid, participant_id="b", items=[PostItem(body="Point B")])
+    board.post(room_id=rid, participant_id="c", items=[PostItem(body="Point C")])
+    cursor = board.read_room(room_id=rid)["seq"]
+
+    # Chain: P3 -> P2, then P2 -> P1 (P3 resolves to P1 as well).
+    board.reply(
+        room_id=rid,
+        participant_id="c",
+        replies=[ReplyItem(target_id="P3", stance="merge_into", merge_target_id="P2", body="dup")],
+    )
+    board.reply(
+        room_id=rid,
+        participant_id="b",
+        replies=[ReplyItem(target_id="P2", stance="merge_into", merge_target_id="P1", body="dup")],
+    )
+    delta = board.read_room(room_id=rid, since_seq=cursor)
+    changed = {p["id"]: p for p in delta["changed_points"]}
+    assert set(changed) == {"P1", "P2", "P3"}
+    assert changed["P1"]["merged_from"] == ["P2", "P3"]
+    assert changed["P1"]["independent_blind_hits"] == 3
+    assert changed["P3"]["merged_into"] == "P1"
+    full = {p["id"]: p for p in board.read_room(room_id=rid)["points"]}
+    assert changed["P1"]["updated_seq"] == full["P1"]["updated_seq"] == delta["seq"]
+
+    # A third seat challenging a merged child must surface the now-contested canonical point.
+    cursor = delta["seq"]
+    board.reply(
+        room_id=rid,
+        participant_id="a",
+        replies=[ReplyItem(target_id="P3", stance="comment", body="noted")],
+    )
+    board.reply(
+        room_id=rid,
+        participant_id="c",
+        replies=[ReplyItem(target_id="P2", stance="challenge", body="Actually wrong.")],
+    )
+    delta = board.read_room(room_id=rid, since_seq=cursor)
+    changed = {p["id"]: p for p in delta["changed_points"]}
+    assert changed["P1"]["status"] == "contested"
+    assert any("[c]" in lbl for lbl in changed["P1"]["stances"]["challenge"])
+    assert changed["P1"]["updated_seq"] == delta["seq"]
+
+
 def test_c9_incremental_read_inline_replies_unread_and_cursor_reset(tmp_path: Path) -> None:
     """Regression for C9: since_seq returns reply bodies inline, tracks unread mentions, and resets blind cursor."""
     board = _board(tmp_path)
