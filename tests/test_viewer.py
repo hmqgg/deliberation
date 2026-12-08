@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -11,15 +12,17 @@ import sys
 import urllib.request
 from collections.abc import Callable
 from contextlib import suppress
+from importlib.resources import files
 from pathlib import Path
 from unittest.mock import Mock
+from urllib.parse import urljoin
 
 import pytest
 from starlette.testclient import TestClient
 
-from deliberation_mcp import server, viewer
+from deliberation_mcp import __version__, server, viewer
 from deliberation_mcp.board import DiscussionBoard, ParticipantInput, PostItem
-from deliberation_mcp.ui_page import UI_HTML
+from deliberation_mcp.stats import _BLIND_OVERLAP_TAGS
 from deliberation_mcp.viewer import create_viewer_app, ensure_viewer_running
 
 
@@ -39,12 +42,19 @@ def test_viewer_readonly_api_and_live_presence_snapshot(tmp_path: Path) -> None:
         health = client.get("/healthz").json()
         assert health["ok"] is True
         assert health["mcp_path"] == "/mcp"
-        home_html = client.get("/").text
-        assert "黑板讨论室" in home_html
-        assert "radar-svg" in home_html
-        assert "战绩排行" in home_html
-        assert "黑板讨论室" in client.get("/stats").text
-        assert "黑板讨论室" in client.get(f"/rooms/{rid}").text
+        for page in ("/", "/stats", f"/rooms/{rid}"):
+            html = client.get(page).text
+            assert "黑板讨论室" in html
+            asset_urls = re.findall(r'(?:href|src)="([^"]+)"', html)
+            assert len(asset_urls) == 2
+            css, js = (client.get(urljoin(page, asset)) for asset in asset_urls)
+            assert all(url.endswith(f"?v={__version__}") for url in asset_urls)
+            assert css.status_code == js.status_code == 200
+            assert "text/css" in css.headers["content-type"] and ".radar-sweep" in css.text
+            assert "javascript" in js.headers["content-type"] and "new EventSource" in js.text
+            assert json.dumps(sorted(_BLIND_OVERLAP_TAGS)) in html
+        assert client.get("/static/missing").status_code == 404
+        assert client.post("/static/app.js").status_code == 405
         assert client.get("/api/rooms/missing").status_code == 404
         # Strictly read-only: no sign-off write endpoint
         assert client.post(f"/api/rooms/{rid}/signoff", json={}).status_code == 404
@@ -62,11 +72,16 @@ def test_viewer_readonly_api_and_live_presence_snapshot(tmp_path: Path) -> None:
         by_id = {p["participant_id"]: p for p in snap["participants"]}
         assert by_id["carbon"]["state"] == "researching"
         assert by_id["astra"]["state"] == "waiting"
+        assert by_id["carbon"]["last_action"] == "reading_topic"
+        assert "state_label" not in by_id["carbon"]
 
         # Both commit -> open, then close -> SSE settles cleanly
         board.post(room_id=rid, participant_id="carbon", items=[PostItem(body="Keep it tiny.")])
         board.post(room_id=rid, participant_id="astra", items=[])
         board.close_room(room_id=rid, decision="Keep it tiny.")
+
+        activity = client.get(f"/api/rooms/{rid}").json()["recent_activity"]
+        assert activity and all("verb" not in event for event in activity)
 
         stats_after = client.get("/api/stats").json()
         assert stats_after["rooms_scanned"] == 1
@@ -218,7 +233,7 @@ def _check_viewer_js(checks: str) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is needed to exercise the viewer JavaScript")
-    script = UI_HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+    script = files("deliberation_mcp").joinpath("static/app.js").read_text(encoding="utf-8")
     browser = """
         import assert from 'node:assert/strict';
         const elements = {}, listeners = {}, classList = {add() {}, remove() {}, toggle() {}};
@@ -227,9 +242,11 @@ def _check_viewer_js(checks: str) -> None:
           querySelector: () => null, querySelectorAll: selector => elements[selector] || [],
           addEventListener: (type, fn) => { listeners[type] = fn; },
         };
+        elements.blindOverlapTags = {textContent: JSON.stringify(__TAGS__)};
         const location = {pathname: '/'}, history = {replaceState() {}};
         const fetch = () => new Promise(() => {}), setInterval = () => {}, setTimeout = () => {};
     """
+    browser = browser.replace("__TAGS__", json.dumps(sorted(_BLIND_OVERLAP_TAGS)))
     result = subprocess.run(
         [node, "--input-type=module"], input="\n".join((browser, script, checks)),
         text=True, capture_output=True, timeout=5,
@@ -327,4 +344,79 @@ def test_viewer_markdown_rendering_and_copy() -> None:
         state.snap.phase = 'closed';
         await $('copyBtn').onclick();
         assert.ok(copied.includes('reviewer') && copied.includes('model-A'));
+    """)
+
+
+def test_presence_refresh_only_writes_the_seat_panel_and_sequence() -> None:
+    _check_viewer_js("""
+        class EventSource {
+          handlers = {};
+          addEventListener(type, fn) { this.handlers[type] = fn; }
+        }
+        connect('r');
+        const emit = snap => state.es.handlers.snapshot({data: JSON.stringify(snap)});
+        const snap = {room_id: 'r', phase: 'open', seq: 7, presence_seq: 1, points: [],
+          participants: [{seat: 'Seat-A', state: 'waiting'}]};
+        emit(snap);
+
+        // Reject writes to any other subtree, including the reading area and radar.
+        const seatPanel = $('operators');
+        const get = document.getElementById;
+        document.getElementById = id => {
+          const element = get(id);
+          if (element === seatPanel) return element;
+          return new Proxy(element, {set(target, prop, value) {
+            assert.notEqual(prop, 'innerHTML', id);
+            target[prop] = value;
+            return true;
+          }});
+        };
+        const next = {...snap, presence_seq: 2, participants: [{seat: 'Seat-A', state: 'discussing',
+          last_action: 'reading_board', first_read_at: 2, last_active_at: 2}]};
+        emit(next);
+        assert.ok(seatPanel.innerHTML.includes('1 / 1 ENGAGED'));
+        assert.ok(seatPanel.innerHTML.includes('正在阅读讨论板'));
+        assert.ok(seatPanel.innerHTML.includes('ENGAGING · 讨论中'));
+        assert.equal($('presenceSeq').textContent, 2);
+        assert.equal(typeof seatPanel.onclick, 'function');
+
+        emit({...next, presence_seq: 3, participants: [{...next.participants[0], last_action: '已交盲审（旧库 <1>）'}]});
+        assert.ok(seatPanel.innerHTML.includes('已交盲审（旧库 &lt;1&gt;）'));
+        assert.equal(actionLabel('replied:P12'), '回复了 P12');
+        document.getElementById = get;
+        emit({...next, seq: 8, title: 'New content'});
+        assert.ok($('root').innerHTML.includes('New content'));
+    """)
+
+
+def test_convergence_requires_all_active_votes_and_no_questions() -> None:
+    _check_viewer_js("""
+        state.snap = {room_id: 'r', phase: 'open', participants: [
+          {seat: 'A'}, {seat: 'B'}, {seat: 'C'}, {seat: 'D', excluded: true},
+        ], points: [{id: 'P1', status: 'agreed',
+          stances: {agree: ['A', 'B'], challenge: [], question: ['C'], pending: []}}]};
+        const st = state.snap.points[0].stances;
+        const html = () => { render(); return $('root').innerHTML; };
+        let board = html();
+        assert.ok(board.includes('赞同 2 / 3 · 质疑 0 · 待答提问 1'));
+        assert.ok(board.includes('赞同 2 / 3 票 · 待答提问 1'));
+        assert.ok(board.includes('CONVERGENCE</span><b>0%</b>'));
+        st.question = []; st.pending = ['C'];
+        assert.ok(html().includes('CONVERGENCE</span><b>0%</b>'));
+        st.pending = []; st.agree.push('C');
+        assert.ok(html().includes('CONVERGENCE</span><b>100%</b>'));
+    """)
+
+
+def test_stats_show_withdrawals_and_closing_tags_separately() -> None:
+    _check_viewer_js("""
+        state.stats = {total_author_withdrawn_points: 2, total_factual_error_tagged_points: 1,
+          models: [{model: 'Model A', author_withdrawn_points: 2, factual_error_tagged_points: 1,
+            tags_received: {'过度防御': 2, '<custom>': 1}}]};
+        renderStatsView();
+        const html = $('root').innerHTML;
+        assert.ok(html.includes('>2</b><span>作者撤回'));
+        assert.ok(html.includes('>1</b><span>事实错误标签'));
+        assert.ok(html.includes('过度防御 × 2') && html.includes('&lt;custom&gt; × 1'));
+        assert.doesNotMatch(html, /FALSIFIED|被证伪率|OVERREACT|过度反应率/i);
     """)

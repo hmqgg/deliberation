@@ -29,13 +29,14 @@ description: Lightweight procedure for coordinating heterogeneous LLMs on the de
    - If a host runtime cannot run long-lived turns, fall back to split Round 1 → Round 2 dispatches (launching Round 2 immediately when the final seat's `room_post` receipt reports `phase="open"`).
 4. **Close**:
    - Call `room_close(room_id, decision=..., summary=..., point_tags=...)` to reveal identities and get a concise Markdown digest for the human.
-   - **Post-hoc `point_tags` discipline** (preset semantic tags: `over_engineering`, `over_defensive`, `factual_error`, `blind_overlap`; other freeform tags allowed):
+   - **Post-hoc `point_tags` discipline** (freeform tags, with `factual_error` and `blind_overlap` recognized by `room_stats`):
      - **Never prime or intervene**: Do NOT mention `point_tags` or preset tag names in `room_open`, `guidelines`, or reviewer dispatch prompts, and do not steer discussion to produce tags.
-     - **Ground strictly in peer exchange**: Attach a tag to `P*` at `room_close` ONLY when peer replies/challenges in the room explicitly established it (e.g. peers called out over-engineering/over-defensiveness, proved a factual error / author orally retracted, or noted blind-round overlap) — never from the Chair's unilateral solo judgment. Omit `point_tags` when none arose.
+     - **Ground strictly in peer exchange**: Attach a tag to `P*` at `room_close` ONLY when peer replies/challenges in the room explicitly established it (e.g. peers established a factual error or noted blind-round overlap) — never from the Chair's unilateral solo judgment. Omit `point_tags` when none arose.
 
 ## Turn & Cursor Discipline
 
 - **First open read is full**: after unlock, always pass explicit `since_seq=0` on the first public read to get the whole board.
+- **Idempotent writes**: give each logical `room_post` and `room_reply` its own `client_msg_id`. After a lost response, retry the same call with the same ID and payload to recover its receipt. Use a fresh ID for the next write.
 - **Cursor = consumed read, not write receipt**: store the `seq` of the non-timeout `room_read` response you actually received and consumed, and pass that as the next `since_seq`. Never use a `room_post`/`room_reply` receipt `seq` as the cursor (it can skip peers' concurrent entries), and never advance the cursor on a `timed_out=True` response.
 - **Bounded wait (`wait_seconds`)**: `room_read(..., wait_seconds=N)` (default `0`, capped at `45`) blocks inside one call until the blind round unlocks (then returns the full board), a new entry lands after `since_seq`, or the room closes. On timeout it returns `{"changed": false, "timed_out": true, "seq": ...}` with no side effects — retry with the same `since_seq` up to your retry cap.
 - **Chair observes anonymously**: omit `participant_id` when the orchestrator reads, so it never counts as a seat's presence or moves a seat's read cursor.

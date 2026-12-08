@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, suppress
+from importlib.resources import files
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -25,14 +26,14 @@ from typing import Any
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import BaseRoute, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from deliberation_mcp import __version__
 from deliberation_mcp.board import BoardError, DiscussionBoard
 from deliberation_mcp.db import default_db_path
-from deliberation_mcp.ui_page import UI_HTML
+from deliberation_mcp.stats import _BLIND_OVERLAP_TAGS
 
 _fcntl: ModuleType | None
 try:
@@ -381,9 +382,24 @@ def create_viewer_app(
             }
         )
 
-    async def index(_request: Request) -> HTMLResponse:
+    static = files("deliberation_mcp").joinpath("static")
+    html = (
+        static.joinpath("index.html").read_text(encoding="utf-8")
+        .replace("__VERSION__", __version__)
+        .replace("__BLIND_OVERLAP_TAGS__", json.dumps(sorted(_BLIND_OVERLAP_TAGS)))
+    )
+    assets = {
+        name: Response(static.joinpath(name).read_bytes(), media_type=media_type)
+        for name, media_type in (("style.css", "text/css"), ("app.js", "text/javascript"))
+    }
+
+    async def asset(request: Request) -> Response:
+        return assets.get(request.path_params["name"]) or Response(status_code=404)
+
+    async def index(request: Request) -> HTMLResponse:
         _touch()
-        return HTMLResponse(UI_HTML)
+        prefix = "../static" if "room_id" in request.path_params else "./static"
+        return HTMLResponse(html.replace("__STATIC__", prefix))
 
     async def api_rooms(request: Request) -> JSONResponse:
         _touch()
@@ -481,6 +497,7 @@ def create_viewer_app(
         Route("/healthz", healthz),
         Route("/", index),
         Route("/stats", index),
+        Route("/static/{name}", asset),
         Route("/rooms/{room_id:str}", index),
         Route("/api/rooms", api_rooms),
         Route("/api/rooms/{room_id:str}", api_room_detail),
@@ -533,7 +550,7 @@ def run_http_server(
             log_level="info",
             access_log=True,
             proxy_headers=True,
-            forwarded_allow_ips="*",
+            forwarded_allow_ips="127.0.0.1",
             timeout_graceful_shutdown=2,
         )
         server = uvicorn.Server(config)

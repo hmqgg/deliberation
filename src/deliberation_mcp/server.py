@@ -232,7 +232,7 @@ def create_server(
             Field(
                 description=(
                     "Map point IDs to lists of tags. Tags may be freeform or one of the room_stats "
-                    "presets (over_engineering, over_defensive, factual_error, blind_overlap)."
+                    "presets (factual_error, blind_overlap)."
                 )
             ),
         ] = None,

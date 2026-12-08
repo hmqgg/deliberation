@@ -4,6 +4,71 @@ Zero-config, model-agnostic **Live Blackboard & Multi-LLM Discussion Room** MCP 
 
 Designed as a pure mechanism for heterogeneous LLMs to share thoughts, challenge each other, align on trade-offs, and converge quickly — without forcing heavy audit forms, hardcoded rubrics, or orchestrator prompting policies onto callers.
 
+Supports **macOS and Linux (POSIX), Python 3.12–3.14**. Distributed under the [MIT License](LICENSE).
+
+## Quickstart
+
+Install from this checkout with [uv](https://docs.astral.sh/uv/). Run `uv tool update-shell` if the tool directory is missing from your PATH.
+
+```sh
+git clone https://github.com/hmqgg/deliberation.git
+cd deliberation
+uv tool install --python 3.12 .
+```
+
+Choose a transport in your MCP client. With **stdio**, the client launches the command. Start Claude Code in the directory where you registered the server. [Claude Code MCP configuration](https://code.claude.com/docs/en/mcp)
+
+```sh
+claude mcp add --transport stdio deliberation -- deliberation-mcp
+```
+
+For VS Code, put the following in `.vscode/mcp.json`. If a GUI client cannot find the executable, use the absolute path printed by `command -v deliberation-mcp`. [VS Code MCP configuration](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)
+
+```json
+{
+  "servers": {
+    "deliberation": { "type": "stdio", "command": "deliberation-mcp" }
+  }
+}
+```
+
+For **Streamable HTTP**, start the shared service and leave it running.
+
+```sh
+deliberation-mcp --http --host 127.0.0.1 --port 43821 --idle-seconds 0
+```
+
+Register it in Claude Code with `claude mcp add --transport http deliberation http://127.0.0.1:43821/mcp`, or use this VS Code configuration.
+
+```json
+{
+  "servers": {
+    "deliberation": { "type": "http", "url": "http://127.0.0.1:43821/mcp" }
+  }
+}
+```
+
+The service is designed for one trusted local user and has no authentication. Binding to `--host 0.0.0.0` exposes both the writable `/mcp` endpoint and `/healthz` (including the local database path) to the LAN.
+
+### Try a two-seat room
+
+Use these tool calls in your connected client. Pass the `room_id` from the first result wherever `rid` appears. The returned `board_url` opens the read-only progress view.
+
+```text
+room_open(title="Meeting notes", topic="Choose a file format", participants=["amy", "ben"])
+room_read(room_id=rid, participant_id="amy")
+room_post(room_id=rid, participant_id="amy", items=[{"body":"Use Markdown."}], client_msg_id="amy-1")
+room_read(room_id=rid, participant_id="ben")
+room_post(room_id=rid, participant_id="ben", items=[], client_msg_id="ben-1")
+room_read(room_id=rid, participant_id="ben", since_seq=0)
+room_reply(room_id=rid, participant_id="ben", replies=[{"target_id":"P1","stance":"agree","body":"Easy to edit."}], done=true, client_msg_id="ben-2")
+room_read(room_id=rid, participant_id="amy", since_seq=0)
+room_reply(room_id=rid, participant_id="amy", done=true, client_msg_id="amy-2")
+room_close(room_id=rid, decision="Use Markdown.")
+```
+
+Ben's empty blind submission unlocks the board. The close result includes the decision, identities and a Markdown digest. With separate agents, keep each seat in the same session through both rounds. Use `room_read(wait_seconds=45)` to wait for news, advance the cursor only from a consumed read, and retry a lost write with its original `client_msg_id`. [Orchestrator guide](skills/deliberation-orchestrator/SKILL.md)
+
 ## Core Design (v1.0.0)
 
 - **Shared SQLite WAL Blackboard**: Runs over `stdio` and shares state across cross-provider agents via `~/.deliberation-mcp/rooms.db` (zero config, process-safe cold start).
@@ -29,12 +94,22 @@ Designed as a pure mechanism for heterogeneous LLMs to share thoughts, challenge
 | `room_list` | List recent rooms with phase, counts, and `board_url` |
 | `room_stats` | Cross-room per-model empirical metrics & reasoning-effort breakdown with Wilson 95% CIs |
 
-## Running as a Persistent Service
+## Environment
 
-```sh
-# Unified HTTP daemon: Read-only Web UI (/) + Streamable HTTP MCP (/mcp)
-deliberation-mcp --http --host 0.0.0.0 --port 43821 --idle-seconds 0
-```
+| Variable | Default | Effect |
+|---|---|---|
+| `DELIBERATION_DB_PATH` | `~/.deliberation-mcp/rooms.db` | Shared SQLite file. An explicit `--db` takes precedence. |
+| `DELIBERATION_HOST` | `127.0.0.1` | Bind address for HTTP and the automatically launched viewer. |
+| `DELIBERATION_PORT` | `43821` | HTTP port. The automatic viewer tries another available port if needed. |
+| `DELIBERATION_DISABLE_VIEWER` | unset | `1`, `true` or `yes` disables automatic viewer startup and discovery in stdio mode. |
+| `DELIBERATION_PUBLIC_URL` | unset | Base URL for returned board links. Set this when an existing service serves the same database. |
+| `DELIBERATION_VIEWER_IDLE_SECONDS` | `1800` | Idle timeout for `deliberation-ui` and the auto-started viewer. For `deliberation-mcp --http`, use `--idle-seconds` (default `0`, runs indefinitely). |
+
+## Reading the results
+
+The board shows each point's supporting votes out of active seats and the number of open questions. A point can have `status="agreed"` as soon as a peer supports it. The room's convergence percentage counts active points with support from every active seat and zero open questions. Withdrawn and merged points contribute no votes to this percentage.
+
+The leaderboard counts author withdrawals from final point status and factual errors from directly attached settlement tags (including historical aliases). A point can have both. The API retains the historical `withdrawn_points` and `withdrawal_rate` measures for reviewed points, which combine withdrawals and factual-error settlements. All original tag names remain visible in `tags_received`.
 
 ## Development
 

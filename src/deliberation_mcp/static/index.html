@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>黑板讨论室 · DELIBERATION STARBRIDGE</title>
+<link rel="stylesheet" href="__STATIC__/style.css?v=__VERSION__">
+</head>
+<body>
+<div class="bridge"><div class="shell">
+  <div class="rail">
+    <div class="rail-left">
+      <div class="brand"><i></i>DELIBERATION <small>黑板讨论室</small></div>
+      <div class="nav-tabs">
+        <button class="ntab on" data-view="board">◆ 指挥舱</button>
+        <button class="ntab" data-view="stats">🏆 战绩排行</button>
+      </div>
+      <select id="roomSel" class="room-sel" aria-label="选择讨论室"></select>
+    </div>
+    <div class="rail-right">
+      <button id="revealBtn" class="tool-btn">视角：模型可见</button>
+      <button id="copyBtn" class="tool-btn">复制 Markdown</button>
+      <div id="livePill" class="live-pill"><i></i><span id="liveTxt">CONNECTING</span></div>
+    </div>
+  </div>
+  <div id="root"></div>
+</div></div>
+
+<script type="application/json" id="blindOverlapTags">__BLIND_OVERLAP_TAGS__</script>
+<script src="__STATIC__/app.js?v=__VERSION__"></script>
+</body>
+</html>

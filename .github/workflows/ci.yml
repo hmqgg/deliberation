@@ -1,0 +1,33 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        include:
+          - {os: ubuntu-latest, python: "3.12"}
+          - {os: ubuntu-latest, python: "3.13"}
+          - {os: macos-latest, python: "3.14"}
+    runs-on: ${{ matrix.os }}
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: uv sync --locked
+      - run: uv run ruff check src tests
+      - run: uv run mypy src/deliberation_mcp
+      - run: uv run pytest -q
+      - name: Exercise the installed wheel over stdio and serve its assets
+        run: |
+          uv build --wheel
+          uv venv "$RUNNER_TEMP/wheel-env"
+          py="$RUNNER_TEMP/wheel-env/bin/python"
+          uv pip install --python "$py" dist/*.whl pytest pytest-asyncio
+          "$py" -I -m pytest -q \
+            tests/test_mcp_protocol.py::test_stdio_protocol_minimal_surface_and_roundtrip \
+            tests/test_viewer.py::test_viewer_readonly_api_and_live_presence_snapshot

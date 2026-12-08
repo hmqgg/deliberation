@@ -91,6 +91,7 @@ def test_blind_lock_anonymity_presence_and_auto_unlock(tmp_path: Path) -> None:
     assert peer_view["post_count"] == 0
     assert peer_view["blind_summary"] == ""
     assert peer_view["state"] == "blind_submitted"
+    assert peer_view["last_action"] == "blind_submitted"
 
     # Double blind commit rejected
     with pytest.raises(BoardError, match="ALREADY_COMMITTED"):
@@ -484,6 +485,9 @@ def test_idempotency_withdraw_unlock_and_concise_close(tmp_path: Path) -> None:
     assert closed["phase"] == "closed"
     assert len(closed["agreed"]) == 1
     assert len(closed["withdrawn_or_merged"]) == 1
+    assert {p["participant_id"]: p["last_action"] for p in closed["participants"]} == {
+        "a": "replied:P2", "b": "done", "c": "unlocked_skipped",
+    }
     assert len(closed["markdown"]) < 4000
     assert "model-a" in closed["markdown"]
     assert "Adopt P1, drop P2." in closed["markdown"]
@@ -777,6 +781,8 @@ def test_cross_room_model_stats_and_effort_breakdown(
     assert gemini["reviewed_points"] == 2  # P2 (merged agreed) + P3 (withdrawn)
     assert gemini["agreed_points"] == 1
     assert gemini["withdrawn_points"] == 1
+    assert gemini["author_withdrawn_points"] == 1
+    assert gemini["factual_error_tagged_points"] == 0
     assert gemini["disputed_points"] == 1
     assert gemini["contested_rate"] == 50.0
     assert gemini["withdrawal_rate"] == 50.0
@@ -964,6 +970,8 @@ def test_semantic_preset_tags_drive_factual_error_upheld_and_blind_overlap(tmp_p
     assert opus["agreed_points"] == 1
     assert opus["contested_points"] == 0
     assert opus["withdrawn_points"] == 1
+    assert opus["author_withdrawn_points"] == 0
+    assert opus["factual_error_tagged_points"] == 1
     assert opus["disputed_points"] == 1
     assert opus["contested_rate"] == 50.0
     assert opus["withdrawal_rate"] == 50.0
@@ -978,3 +986,37 @@ def test_semantic_preset_tags_drive_factual_error_upheld_and_blind_overlap(tmp_p
     assert astra["blind_points"] == 1
     assert astra["blind_hits"] == 1  # via blind_overlap tag on P3
     assert astra["blind_hit_rate"] == 100.0
+
+
+def test_legacy_actions_survive_reads_until_the_next_write(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Actions", topic="Resume", participants=["a", "b"], blind=False)["room_id"]
+    legacy = "已交盲审（1 条）"
+    with closing(sqlite3.connect(board.db_path)) as conn:
+        conn.execute("UPDATE participants SET last_action = ? WHERE room_id = ?", (legacy, rid))
+        conn.commit()
+
+    def action() -> str:
+        read = board.read_room(room_id=rid, participant_id="a")
+        return next(p["last_action"] for p in read["participants"] if p["is_self"])
+
+    assert action() == legacy
+    board.post(room_id=rid, participant_id="a", items=[{"body": "New point"}])
+    assert action() == "posted"
+    board.reply(room_id=rid, participant_id="a", summary="Updated")
+    assert action() == "summary_updated"
+
+
+def test_historical_tags_count_without_breaking_a_ranking_tie(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Ranking", topic="Equal support", participants=["a", "b"])["room_id"]
+    for seat in ("a", "b"):
+        board.post(room_id=rid, participant_id=seat, items=[{"body": seat}])
+    for seat, target in (("a", "P2"), ("b", "P1")):
+        board.reply(room_id=rid, participant_id=seat,
+                    replies=[{"target_id": target, "stance": "agree", "body": "Yes"}])
+    board.close_room(room_id=rid, point_tags={"P1": ["过度设计", "over-defensive", "scope"]})
+    a, b = board.get_model_stats(min_sample_threshold=1)["models"]
+    assert (a["model"], b["model"]) == ("a", "b")
+    assert (a["overreaction_rate"], b["overreaction_rate"]) == (100, 0)
+    assert a["tags_received"] == {"过度设计": 1, "over-defensive": 1, "scope": 1}

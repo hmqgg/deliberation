@@ -30,8 +30,7 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
         "DELIBERATION_DISABLE_VIEWER": "1",
     }
     params = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "deliberation_mcp.server"],
+        command=str(Path(sys.executable).with_name("deliberation-mcp")),
         env=env,
     )
 
@@ -114,21 +113,19 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
             )
             assert post2["phase"] == "open"
 
-            # Read + reply + close
-            board = _parse_tool_result(
-                await session.call_tool("room_read", {"room_id": rid, "participant_id": "p1"})
-            )
-            assert len(board["points"]) == 2
-
-            await session.call_tool(
-                "room_reply",
-                {
-                    "room_id": rid,
-                    "participant_id": "p1",
-                    "replies": [{"target_id": "P2", "stance": "agree", "body": "Good point."}],
-                    "done": True,
-                },
-            )
+            for seat, target in (("p1", "P2"), ("p2", "P1")):
+                board = _parse_tool_result(
+                    await session.call_tool("room_read", {"room_id": rid, "participant_id": seat})
+                )
+                assert len(board["points"]) == 2
+                assert all("state_label" not in p for p in board["participants"])
+                actor = next(p for p in board["participants"] if p["is_self"])
+                assert actor["last_action"] == "reading_board"
+                reply = _parse_tool_result(await session.call_tool("room_reply", {
+                    "room_id": rid, "participant_id": seat, "done": True,
+                    "replies": [{"target_id": target, "stance": "agree", "body": "Good point."}],
+                }))
+                assert reply["progress"]["all_done"] == (seat == "p2")
             closed = _parse_tool_result(
                 await session.call_tool(
                     "room_close",
@@ -145,7 +142,7 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
 
             stats = _parse_tool_result(await session.call_tool("room_stats", {}))
             assert stats["rooms_scanned"] == 1
-            assert stats["total_reviewed_points"] == 1
+            assert stats["total_reviewed_points"] == 2
 
 
 @pytest.mark.asyncio
@@ -245,8 +242,9 @@ async def test_compact_json_text_and_room_list_shapes(tmp_path: Path) -> None:
         assert sum(len(json.dumps(t.input_schema)) for t in tools.values()) < 8000
         assert tools["room_read"].input_schema["properties"]["wait_seconds"]["default"] == 0
         tags = tools["room_close"].input_schema["properties"]["point_tags"]["description"]
-        presets = ("over_engineering", "over_defensive", "factual_error", "blind_overlap")
+        presets = ("factual_error", "blind_overlap")
         assert all(tag in tags for tag in presets)
+        assert "over_engineering" not in tags and "over_defensive" not in tags
         assert "freeform" in tags and "STRICT RULES" not in tags
         unlock = tools["room_unlock"]
         assert set(unlock.input_schema["properties"]) == {"room_id"}
