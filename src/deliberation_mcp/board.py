@@ -1586,6 +1586,7 @@ class DiscussionBoard:
                     "withdrawn_points": 0,
                     "overreaction_points": 0,
                     "peer_agrees_received": 0,
+                    "peer_agrees_possible": 0,
                     "blind_points": 0,
                     "blind_matched_points": 0,
                     "blind_hits": 0,
@@ -1620,6 +1621,9 @@ class DiscussionBoard:
                     room, participants, entries, reveal=True
                 )
 
+                active_ids = {
+                    pid for pid, part in participants.items() if part["excluded_at"] is None
+                }
                 ident: dict[str, tuple[str, str]] = {}
                 for pid, part in participants.items():
                     model = str(part["model"] or "").strip() or pid
@@ -1694,7 +1698,16 @@ class DiscussionBoard:
                         ):
                             b["reviewed_points"] += 1
                             b["agreed_points"] += 1
-                            b["peer_agrees_received"] += 1
+                            possible_peers = len(active_ids - {author_id})
+                            if possible_peers > 0:
+                                author_seat = str(participants[author_id]["seat"])
+                                canon_peer_agrees = sum(
+                                    1
+                                    for lbl in canon.get("stances", {}).get("agree", [])
+                                    if str(lbl).split(" ")[0] != author_seat
+                                )
+                                b["peer_agrees_received"] += min(canon_peer_agrees, possible_peers)
+                                b["peer_agrees_possible"] += possible_peers
                             total_reviewed_all += 1
                             total_agreed_all += 1
                             if (
@@ -1749,13 +1762,16 @@ class DiscussionBoard:
                     if peer_actors:
                         b["reviewed_points"] += 1
                         total_reviewed_all += 1
-                        author_seat = str(participants[author_id]["seat"])
-                        peer_agrees = sum(
-                            1
-                            for lbl in p.get("stances", {}).get("agree", [])
-                            if str(lbl).split(" ")[0] != author_seat
-                        )
-                        b["peer_agrees_received"] += peer_agrees
+                        possible_peers = len(active_ids - {author_id})
+                        if possible_peers > 0:
+                            author_seat = str(participants[author_id]["seat"])
+                            peer_agrees = sum(
+                                1
+                                for lbl in p.get("stances", {}).get("agree", [])
+                                if str(lbl).split(" ")[0] != author_seat
+                            )
+                            b["peer_agrees_received"] += min(peer_agrees, possible_peers)
+                            b["peer_agrees_possible"] += possible_peers
                         if is_refuted:
                             b["withdrawn_points"] += 1
                             total_withdrawn_all += 1
@@ -1786,6 +1802,7 @@ class DiscussionBoard:
             "withdrawn_points",
             "overreaction_points",
             "peer_agrees_received",
+            "peer_agrees_possible",
             "blind_points",
             "blind_matched_points",
             "blind_hits",
@@ -1808,6 +1825,7 @@ class DiscussionBoard:
             ovr = totals["overreaction_points"]
             bpts = totals["blind_points"]
             bmatch = totals["blind_matched_points"]
+            poss = totals["peer_agrees_possible"]
             disputed = con + wdr
             iss = totals["challenges_issued"]
             uph = totals["challenges_upheld"]
@@ -1824,7 +1842,9 @@ class DiscussionBoard:
                 "overreaction_rate": round((ovr / tot) * 100.0, 1) if tot > 0 else None,
                 "overreaction_rate_ci": _wilson_ci_95(ovr, tot),
                 "blind_hit_rate": round((bmatch / bpts) * 100.0, 1) if bpts > 0 else None,
-                "avg_peer_agrees": round(totals["peer_agrees_received"] / rev, 2) if rev > 0 else None,
+                "peer_approval_rate": (
+                    round((totals["peer_agrees_received"] / poss) * 100.0, 1) if poss > 0 else None
+                ),
                 "challenge_rate": round((totals["challenge_replies_issued"] / reps) * 100.0, 1) if reps > 0 else None,
                 "refine_rate": round((totals["refines_issued"] / reps) * 100.0, 1) if reps > 0 else None,
                 "agree_rate_given": round((totals["agrees_issued"] / reps) * 100.0, 1) if reps > 0 else None,
@@ -1877,7 +1897,7 @@ class DiscussionBoard:
                 -(float(m["agreement_rate"]) if m["agreement_rate"] is not None else -1.0),
                 float(m["contested_rate"]) if m["contested_rate"] is not None else 101.0,
                 float(m["overreaction_rate"]) if m["overreaction_rate"] is not None else 101.0,
-                -(float(m["avg_peer_agrees"]) if m["avg_peer_agrees"] is not None else -1.0),
+                -(float(m["peer_approval_rate"]) if m["peer_approval_rate"] is not None else -1.0),
                 -int(m["challenges_issued"]),
                 -int(m["reviewed_points"]),
                 str(m["model"]),

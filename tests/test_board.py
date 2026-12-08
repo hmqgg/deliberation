@@ -501,7 +501,10 @@ def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
     assert claude["agreement_rate"] == 100.0
     assert claude["agreement_rate_ci"] is not None
     assert claude["contested_rate"] == 0.0
-    assert claude["avg_peer_agrees"] == 1.0
+    assert claude["peer_agrees_received"] == 2
+    assert claude["peer_agrees_possible"] == 3  # 2 peers in Room 2 (3-seat) + 1 peer in Room 3 (2-seat)
+    assert claude["peer_approval_rate"] == 66.7
+    assert [e["peer_approval_rate"] for e in claude["reasoning_efforts"]] == [50.0, 100.0]
     assert claude["blind_hits"] == 1
     assert claude["challenges_issued"] == 1
     assert claude["challenges_upheld"] == 0  # Flipped to agree before withdrawal
@@ -521,6 +524,9 @@ def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
     assert gemini["overreaction_points"] == 1  # Deduplicated even with 2 overreaction tags on P3
     assert gemini["overreaction_rate"] == 50.0
     assert gemini["tags_received"] == {"over_defensive": 1, "over_engineering": 1}
+    assert gemini["peer_agrees_received"] == 2
+    assert gemini["peer_agrees_possible"] == 4
+    assert gemini["peer_approval_rate"] == 50.0
     assert gemini["blind_hits"] == 1
 
     astra = by_model["gpt-6.2-astra"]
@@ -531,7 +537,8 @@ def test_cross_room_model_stats_and_effort_breakdown(tmp_path: Path) -> None:
     assert astra["overreaction_points"] == 0  # out_of_scope is tracked in tags_received, not overreaction
     assert astra["overreaction_rate"] == 0.0
     assert astra["tags_received"] == {"out_of_scope": 1}
-    assert astra["avg_peer_agrees"] is None
+    assert astra["peer_agrees_possible"] == 0
+    assert astra["peer_approval_rate"] is None
     assert astra["challenges_issued"] == 1
     assert astra["challenges_upheld"] == 1
     assert astra["challenge_upheld_rate"] == 100.0

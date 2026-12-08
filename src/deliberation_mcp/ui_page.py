@@ -800,7 +800,7 @@ function crownSets(models) {
     falsified: best(m => m.reviewed_points > 0 ? m.withdrawal_rate : null, false, true),
     overreaction: best(m => m.total_points > 0 ? m.overreaction_rate : null, false, true),
     blind: best(m => m.blind_points > 0 ? m.blind_hit_rate : (m.blind_hits > 0 ? m.blind_hits : null), true, false),
-    avgAgrees: best(m => m.avg_peer_agrees, true, false),
+    peerApproval: best(m => m.peer_approval_rate, true, false),
     challenge: best(m => m.replies_total > 0 ? m.challenge_rate : null, true, false),
     upheld: best(m => m.challenges_issued > 0 ? m.challenge_upheld_rate : null, true, false),
     refine: best(m => m.replies_total > 0 ? m.refine_rate : null, true, false),
@@ -860,9 +860,9 @@ function renderStatsView() {
       <div class="ace-grid">
         <div class="ace-stat"><b style="color:var(--ok)">${agr}</b><span>共识率</span></div>
         <div class="ace-stat"><b style="color:var(--mg)">${con}</b><span>被质疑率</span></div>
-        <div class="ace-stat"><b style="color:#ff5478">${fal}</b><span>证伪率</span></div>
+        <div class="ace-stat"><b style="color:#ff5478">${fal}</b><span>被证伪率</span></div>
         <div class="ace-stat"><b style="color:#ff8a3d">${ovr}</b><span>过度反应</span></div>
-        <div class="ace-stat"><b style="color:var(--vio)">${bld}</b><span>盲审合并</span></div>
+        <div class="ace-stat"><b style="color:var(--vio)">${bld}</b><span>盲审合并率</span></div>
         <div class="ace-stat"><b style="color:var(--cy)">${uph}</b><span>质疑命中率</span></div>
       </div>
     </div>`;
@@ -886,7 +886,8 @@ function renderStatsView() {
     const ovrTxt = m.overreaction_rate != null ? `${m.overreaction_rate}%` : '—';
     const bldPct = m.blind_hit_rate != null ? m.blind_hit_rate : 0;
     const bldTxt = m.blind_hit_rate != null ? `${m.blind_hit_rate}%` : '—';
-    const avgTxt = m.avg_peer_agrees != null ? m.avg_peer_agrees.toFixed(2) : '—';
+    const paPct = m.peer_approval_rate != null ? m.peer_approval_rate : 0;
+    const paTxt = m.peer_approval_rate != null ? `${m.peer_approval_rate}%` : '—';
     const chTxt = m.replies_total > 0 ? `${m.challenge_rate}%` : '—';
     const uphPct = m.challenge_upheld_rate != null ? m.challenge_upheld_rate : 0;
     const uphTxt = m.challenge_upheld_rate != null ? `${m.challenge_upheld_rate}%` : '—';
@@ -901,7 +902,7 @@ function renderStatsView() {
       <td class="mono"><span class="mbar" style="--bc:#ff5478"><i style="width:${m.withdrawal_rate || 0}%"></i></span>${cr('falsified', m, `<b>${falTxt}</b>`)}<span class="ci-txt">${m.withdrawn_points || 0} / ${m.reviewed_points} 点</span></td>
       <td class="mono" title="${esc(tagTip || '过度设计/过度防御占比')}"><span class="mbar" style="--bc:#ff8a3d"><i style="width:${m.overreaction_rate || 0}%"></i></span>${cr('overreaction', m, `<b>${ovrTxt}</b>`)}<span class="ci-txt">${m.overreaction_points || 0} / ${m.total_points} 点</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--vio)"><i style="width:${bldPct}%"></i></span>${cr('blind', m, `<b>${bldTxt}</b>`)}<span class="ci-txt">${m.blind_hits || 0} / ${m.blind_points || 0} 盲审</span></td>
-      <td class="mono">${cr('avgAgrees', m, `<b>${avgTxt}</b>`)}<span class="ci-txt">赞同 ${m.peer_agrees_received} 次</span></td>
+      <td class="mono"><span class="mbar" style="--bc:#2dd4bf"><i style="width:${paPct}%"></i></span>${cr('peerApproval', m, `<b>${paTxt}</b>`)}<span class="ci-txt">${m.peer_agrees_received} / ${m.peer_agrees_possible || 0} 票</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--am)"><i style="width:${m.challenge_rate || 0}%"></i></span>${cr('challenge', m, `<b>${chTxt}</b>`)}<span class="ci-txt">${m.challenge_replies_issued} / ${m.replies_total} 回复</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--cy)"><i style="width:${uphPct}%"></i></span>${cr('upheld', m, `<b>${uphTxt}</b>`)}<span class="ci-txt">${m.challenges_upheld} / ${m.challenges_issued} 质疑</span></td>
       <td class="mono"><span class="mbar" style="--bc:#38bdf8"><i style="width:${m.refine_rate || 0}%"></i></span>${cr('refine', m, `<b>${rfTxt}</b>`)}<span class="ci-txt">${m.refines_issued} / ${m.replies_total} 回复</span></td>
@@ -914,7 +915,7 @@ function renderStatsView() {
       const eFal = e.withdrawal_rate != null ? `${e.withdrawal_rate}%` : '—';
       const eOvr = e.overreaction_rate != null ? `${e.overreaction_rate}%` : '—';
       const eBld = e.blind_hit_rate != null ? `${e.blind_hit_rate}%` : '—';
-      const eAvg = e.avg_peer_agrees != null ? e.avg_peer_agrees.toFixed(2) : '—';
+      const ePa = e.peer_approval_rate != null ? `${e.peer_approval_rate}%` : '—';
       const eCh = e.replies_total > 0 ? `${e.challenge_rate}%` : '—';
       const eUph = e.challenge_upheld_rate != null ? `${e.challenge_upheld_rate}%` : '—';
       const eRf = e.replies_total > 0 ? `${e.refine_rate}%` : '—';
@@ -927,7 +928,7 @@ function renderStatsView() {
         <td class="mono">${eFal}<span class="ci-txt">${e.withdrawn_points || 0} / ${e.reviewed_points}</span></td>
         <td class="mono">${eOvr}<span class="ci-txt">${e.overreaction_points || 0} / ${e.total_points}</span></td>
         <td class="mono">${eBld}<span class="ci-txt">${e.blind_hits || 0} / ${e.blind_points || 0}</span></td>
-        <td class="mono">${eAvg}<span class="ci-txt">赞同 ${e.peer_agrees_received} 次</span></td>
+        <td class="mono">${ePa}<span class="ci-txt">${e.peer_agrees_received} / ${e.peer_agrees_possible || 0}</span></td>
         <td class="mono">${eCh}<span class="ci-txt">${e.challenge_replies_issued} / ${e.replies_total}</span></td>
         <td class="mono">${eUph}<span class="ci-txt">${e.challenges_upheld} / ${e.challenges_issued}</span></td>
         <td class="mono">${eRf}<span class="ci-txt">${e.refines_issued} / ${e.replies_total}</span></td>
@@ -940,7 +941,7 @@ function renderStatsView() {
       <div class="frame mission">
         <div class="lbl">FLEET LEADERBOARD <span>CROSS-ROOM EMPIRICAL TELEMETRY</span></div>
         <h1>模型统计与实战排行榜</h1>
-        <p class="topic">严格口径：结构指标（共识率/被质疑率/均获背书/质疑提出率/建设性补充）由 SQLite 自动派生；语义指标由结案 <code>point_tags</code> 据实归因（<code>over_engineering</code> / <code>over_defensive</code> → 过度反应率，<code>factual_error</code> → 证伪率与质疑命中率，<code>blind_overlap</code> → 盲审合并）。👑 仅在存在区分度时颁发。</p>
+        <p class="topic">严格口径：结构指标（共识率/被质疑率/同行赞同率/质疑提出率/建设性补充）由 SQLite 自动派生；语义指标由结案 <code>point_tags</code> 据实归因（<code>over_engineering</code> / <code>over_defensive</code> → 过度反应率，<code>factual_error</code> → 被证伪率与质疑命中率，<code>blind_overlap</code> → 盲审合并率）。👑 仅在存在区分度时颁发。</p>
         <div class="lb-actions">
           ${expandable.length ? `<button id="toggleAllExpBtn" class="tool-btn">${allExp ? '− 全部收起' : '+ 全部展开强度'}</button>` : ''}
           <button id="refreshStatsBtn" class="tool-btn">↻ 刷新统计</button>
@@ -970,10 +971,10 @@ function renderStatsView() {
               <th>场次 · 复核</th>
               <th>共识率</th>
               <th>被质疑率</th>
-              <th>证伪率</th>
+              <th>被证伪率</th>
               <th>过度反应率</th>
-              <th>盲审合并</th>
-              <th>均获背书</th>
+              <th>盲审合并率</th>
+              <th>同行赞同率</th>
               <th>质疑提出率</th>
               <th>质疑命中率</th>
               <th>建设性补充</th>
