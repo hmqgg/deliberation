@@ -1166,3 +1166,83 @@ def test_historical_tags_count_without_breaking_a_ranking_tie(tmp_path: Path) ->
     assert (a["model"], b["model"]) == ("a", "b")
     assert (a["overreaction_rate"], b["overreaction_rate"]) == (100, 0)
     assert a["tags_received"] == {"过度设计": 1, "over-defensive": 1, "scope": 1}
+
+
+@pytest.mark.parametrize(
+    ("raw_model", "raw_effort", "expected_model", "expected_effort"),
+    [
+        ("gpt-6.2-astra (ultra)", "", "gpt-6.2-astra", "ultra"),
+        ("claude-opus-5-5 (ultrathink)", "", "claude-opus-5-5", "ultrathink"),
+        ("gemini-4-carbon (HIGH)", "", "gemini-4-carbon", "high"),
+        ("gemini-4-carbon（high）", "", "gemini-4-carbon", "high"),
+        ("gpt-6.2-astra (ultra)", "ultra", "gpt-6.2-astra", "ultra"),
+        ("llama-3 (70b)", "", "llama-3 (70b)", ""),
+        ("claude-sonnet (20250219)", "", "claude-sonnet (20250219)", ""),
+        ("gpt-6.2-astra (ultra)", "max", "gpt-6.2-astra (ultra)", "max"),
+        ("(high)", "", "(high)", ""),
+    ],
+)
+def test_participant_input_normalizes_trailing_effort(
+    raw_model: str, raw_effort: str, expected_model: str, expected_effort: str
+) -> None:
+    spec = ParticipantInput(id="seat", model=raw_model, effort=raw_effort)
+    assert (spec.model, spec.effort) == (expected_model, expected_effort)
+
+
+def test_stats_merges_legacy_parenthesized_effort_rows(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    r1 = board.open_room(
+        title="Normalized room",
+        topic="Normal fields",
+        participants=[
+            ParticipantInput(id="a", model="gpt-6.2-astra", effort="ultra"),
+            ParticipantInput(id="b", model="gemini-4-carbon", effort="high"),
+        ],
+        blind=False,
+    )["room_id"]
+    board.post(room_id=r1, participant_id="a", items=[{"body": "Point 1"}])
+    board.reply(
+        room_id=r1,
+        participant_id="b",
+        replies=[{"target_id": "P1", "stance": "agree", "body": "Agreed"}],
+    )
+    board.close_room(room_id=r1)
+
+    r2 = board.open_room(
+        title="Legacy room",
+        topic="Simulate pre-fix DB rows",
+        participants=[
+            ParticipantInput(id="a", model="gpt-6.2-astra", effort="xhigh"),
+            ParticipantInput(id="b", model="gemini-4-carbon", effort="high"),
+        ],
+        blind=False,
+    )["room_id"]
+    # Overwrite with unnormalized legacy rows directly in SQLite.
+    with closing(sqlite3.connect(board.db_path)) as conn:
+        conn.execute(
+            "UPDATE participants SET model = 'gpt-6.2-astra (ultra)', effort = '' "
+            "WHERE room_id = ? AND participant_id = 'a'",
+            (r2,),
+        )
+        conn.execute(
+            "UPDATE participants SET model = 'gemini-4-carbon (high)', effort = '' "
+            "WHERE room_id = ? AND participant_id = 'b'",
+            (r2,),
+        )
+        conn.commit()
+    board.post(room_id=r2, participant_id="a", items=[{"body": "Point 2"}])
+    board.reply(
+        room_id=r2,
+        participant_id="b",
+        replies=[{"target_id": "P1", "stance": "agree", "body": "Agreed"}],
+    )
+    board.close_room(room_id=r2)
+
+    result = board.get_model_stats(min_sample_threshold=1)
+    by_model = {m["model"]: m for m in result["models"]}
+    assert set(by_model) == {"gpt-6.2-astra", "gemini-4-carbon"}
+    assert by_model["gpt-6.2-astra"]["rooms_participated"] == 2
+    assert [e["reasoning_effort"] for e in by_model["gpt-6.2-astra"]["reasoning_efforts"]] == ["ultra"]
+    assert by_model["gpt-6.2-astra"]["reasoning_efforts"][0]["rooms_participated"] == 2
+    assert by_model["gemini-4-carbon"]["rooms_participated"] == 2
+    assert [e["reasoning_effort"] for e in by_model["gemini-4-carbon"]["reasoning_efforts"]] == ["high"]

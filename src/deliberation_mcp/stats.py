@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import sqlite3
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -10,13 +11,46 @@ from typing import Any
 type StatsRoom = tuple[str, dict[str, sqlite3.Row], list[sqlite3.Row], dict[str, dict[str, Any]]]
 
 _EFFORT_ORDER: dict[str, int] = {
+    "none": 0,
+    "minimal": 5,
     "low": 10,
     "medium": 20,
     "high": 30,
     "xhigh": 40,
     "max": 50,
+    "ultra": 52,
+    "ultrathink": 54,
     "default": 60,
 }
+
+_KNOWN_EFFORTS: frozenset[str] = frozenset(
+    {
+        *_EFFORT_ORDER,
+        "min",
+        "med",
+        "x-high",
+        "extra-high",
+        "extra_high",
+    }
+)
+
+_TRAILING_PAREN_RE = re.compile(r"^(.+?)\s*[(\uff08]([^()\uff08\uff09]+)[)\uff09]\s*$")
+
+
+def normalize_model_effort(model: str, effort: str = "") -> tuple[str, str]:
+    """Split a trailing parenthesized effort label out of `model` when `effort` is empty or matches."""
+    clean_model = model.strip()
+    clean_effort = effort.strip()
+    match = _TRAILING_PAREN_RE.match(clean_model)
+    if match:
+        base = match.group(1).strip()
+        tag = match.group(2).strip().lower()
+        if base and tag in _KNOWN_EFFORTS:
+            if not clean_effort:
+                return base, tag
+            if clean_effort.lower() == tag:
+                return base, clean_effort
+    return clean_model, clean_effort
 
 _OVERREACTION_TAGS: frozenset[str] = frozenset(
     {
@@ -169,8 +203,11 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
         }
         ident: dict[str, tuple[str, str]] = {}
         for pid, part in participants.items():
-            model = str(part["model"] or "").strip() or pid
-            effort = str(part["effort"] or "").strip().lower() or "default"
+            raw_model, raw_effort = normalize_model_effort(
+                str(part["model"] or ""), str(part["effort"] or "")
+            )
+            model = raw_model or pid
+            effort = raw_effort.lower() or "default"
             ident[pid] = (model, effort)
             if part["excluded_at"] is None:
                 _bucket(model, effort)["_rooms"].add(rid)

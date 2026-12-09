@@ -9,9 +9,9 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from deliberation_mcp import stats
 from deliberation_mcp.db import default_db_path, init_schema, transaction
@@ -58,6 +58,11 @@ class ParticipantInput(BaseModel):
     @classmethod
     def _trim(cls, value: str) -> str:
         return value.strip()
+
+    @model_validator(mode="after")
+    def _normalize_model_effort(self) -> Self:
+        self.model, self.effort = stats.normalize_model_effort(self.model, self.effort)
+        return self
 
 
 class PostItem(BaseModel):
