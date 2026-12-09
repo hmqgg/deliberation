@@ -1246,3 +1246,183 @@ def test_stats_merges_legacy_parenthesized_effort_rows(tmp_path: Path) -> None:
     assert by_model["gpt-6.2-astra"]["reasoning_efforts"][0]["rooms_participated"] == 2
     assert by_model["gemini-4-carbon"]["rooms_participated"] == 2
     assert [e["reasoning_effort"] for e in by_model["gemini-4-carbon"]["reasoning_efforts"]] == ["high"]
+
+
+def test_v2_to_v3_migration_and_legacy_duration_fallback(tmp_path: Path) -> None:
+    db_path = tmp_path / "v2.db"
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE rooms (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, topic TEXT NOT NULL,
+                guidelines TEXT NOT NULL DEFAULT '', blind INTEGER NOT NULL DEFAULT 1,
+                anonymous INTEGER NOT NULL DEFAULT 1, phase TEXT NOT NULL,
+                seq INTEGER NOT NULL DEFAULT 0, presence_seq INTEGER NOT NULL DEFAULT 0,
+                point_counter INTEGER NOT NULL DEFAULT 0, reply_counter INTEGER NOT NULL DEFAULT 0,
+                decision TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL, unlocked_at REAL, unlocked_seq INTEGER NOT NULL DEFAULT 0,
+                closed_at REAL
+            );
+            CREATE TABLE participants (
+                room_id TEXT NOT NULL, participant_id TEXT NOT NULL, seat TEXT NOT NULL,
+                model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '',
+                first_read_at REAL, last_read_at REAL, last_read_seq INTEGER NOT NULL DEFAULT 0,
+                last_active_at REAL, last_action TEXT NOT NULL DEFAULT '',
+                blind_done INTEGER NOT NULL DEFAULT 0, blind_summary TEXT NOT NULL DEFAULT '',
+                done INTEGER NOT NULL DEFAULT 0, final_summary TEXT NOT NULL DEFAULT '',
+                excluded_at REAL, PRIMARY KEY (room_id, participant_id)
+            );
+            CREATE TABLE entries (
+                id TEXT NOT NULL, room_id TEXT NOT NULL, parent_id TEXT, author_id TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT '', stance TEXT NOT NULL DEFAULT '', target_id TEXT,
+                title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, refs_json TEXT NOT NULL DEFAULT '[]',
+                tags_json TEXT NOT NULL DEFAULT '[]', origin_phase TEXT NOT NULL, client_msg_id TEXT,
+                seq INTEGER NOT NULL, created_at REAL NOT NULL, PRIMARY KEY (room_id, id)
+            );
+            INSERT INTO rooms (id, title, topic, blind, phase, seq, point_counter, created_at, unlocked_at, closed_at)
+            VALUES ('rm_v2', 'Legacy v2 Room', 'Timing fallback', 1, 'closed', 2, 2, 1000.0, 1130.0, 1200.0);
+            INSERT INTO participants (room_id, participant_id, seat, model, effort, first_read_at, blind_done)
+            VALUES
+                ('rm_v2', 'a', 'Seat-A', 'fast-model', 'high', 1010.0, 1),
+                ('rm_v2', 'b', 'Seat-B', 'slow-model', 'high', 1010.0, 1);
+            INSERT INTO entries (id, room_id, parent_id, author_id, title, body, origin_phase, seq, created_at)
+            VALUES
+                ('P1', 'rm_v2', NULL, 'a', 'Fast', 'Fast note', 'blind', 1, 1040.0),
+                ('P2', 'rm_v2', NULL, 'b', 'Slow', 'Slow note', 'blind', 2, 1130.0);
+            PRAGMA user_version = 2;
+            """
+        )
+
+    board = DiscussionBoard(db_path)
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(participants)").fetchall()}
+        assert "blind_submitted_at" in cols
+
+    stats = board.get_model_stats(min_sample_threshold=1)
+    assert stats["timed_rooms"] == 1
+    by_model = {m["model"]: m for m in stats["models"]}
+    # 30s vs 120s -> geomean 60s -> 0.50x vs 2.00x
+    assert by_model["fast-model"]["duration_samples"] == 1
+    assert by_model["fast-model"]["relative_duration"] == 0.5
+    assert by_model["fast-model"]["avg_duration_seconds"] == 30.0
+    assert by_model["slow-model"]["duration_samples"] == 1
+    assert by_model["slow-model"]["relative_duration"] == 2.0
+    assert by_model["slow-model"]["avg_duration_seconds"] == 120.0
+
+
+def test_normalized_duration_cross_project_invariance_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import deliberation_mcp.board as board_mod
+
+    now = [0.0]
+    monkeypatch.setattr(board_mod.time, "time", lambda: now[0])
+    board = _board(tmp_path)
+
+    # Room 1 (small project): fast=30s (posts), slow=120s (empty blind pass) -> 0.50x vs 2.00x.
+    now[0] = 0.0
+    r1 = board.open_room(
+        title="Small project",
+        topic="Quick check",
+        participants=[
+            ParticipantInput(id="a", model="model-a", effort="high"),
+            ParticipantInput(id="b", model="model-b", effort="high"),
+        ],
+    )["room_id"]
+    now[0] = 10.0
+    board.read_room(room_id=r1, participant_id="a")
+    now[0] = 15.0
+    board.read_room(room_id=r1, participant_id="b")
+    now[0] = 40.0
+    board.post(room_id=r1, participant_id="a", items=[PostItem(body="Point A")])
+    now[0] = 135.0
+    board.post(room_id=r1, participant_id="b", items=[])  # Empty blind pass still timed via blind_submitted_at.
+    # Open-phase waiting/reads must not distort first-pass timing.
+    now[0] = 500.0
+    board.read_room(room_id=r1, participant_id="a")
+    board.reply(room_id=r1, participant_id="b", replies=[ReplyItem(target_id="P1", stance="agree", body="OK")])
+    now[0] = 510.0
+    board.close_room(room_id=r1)
+
+    # Room 2 (10x larger project, swapped speed): model-a(max)=1200s, model-b(high)=300s (no room_read -> fallback created_at).
+    now[0] = 1000.0
+    r2 = board.open_room(
+        title="Huge project",
+        topic="Deep audit",
+        participants=[
+            ParticipantInput(id="a", model="model-a", effort="max"),
+            ParticipantInput(id="b", model="model-b", effort="high"),
+        ],
+    )["room_id"]
+    now[0] = 1100.0
+    board.read_room(room_id=r2, participant_id="a")
+    now[0] = 1300.0
+    board.post(room_id=r2, participant_id="b", items=[PostItem(body="Skipped read")])
+    now[0] = 2300.0
+    board.post(room_id=r2, participant_id="a", items=[PostItem(body="Deep note")])
+    now[0] = 2310.0
+    board.close_room(room_id=r2)
+
+    stats_2 = board.get_model_stats(min_sample_threshold=1)
+    assert stats_2["timed_rooms"] == 2
+    by_m2 = {m["model"]: m for m in stats_2["models"]}
+    # Geometric mean of 0.50x and 2.00x is exactly 1.00x (scale-invariant & multiplicatively symmetric).
+    assert by_m2["model-a"]["duration_samples"] == 2
+    assert by_m2["model-a"]["relative_duration"] == 1.0
+    assert by_m2["model-a"]["avg_duration_seconds"] == 615.0
+    eff_a = {e["reasoning_effort"]: e for e in by_m2["model-a"]["reasoning_efforts"]}
+    assert (eff_a["high"]["relative_duration"], eff_a["max"]["relative_duration"]) == (0.5, 2.0)
+    assert by_m2["model-b"]["duration_samples"] == 2
+    assert by_m2["model-b"]["relative_duration"] == 1.0
+    assert by_m2["model-b"]["avg_duration_seconds"] == 210.0
+
+    # Room 3 (blind=False): open-only first contribution also normalizes (20s vs 80s -> 0.50x vs 2.00x).
+    now[0] = 5000.0
+    r3 = board.open_room(
+        title="Open Q&A",
+        topic="No blind round",
+        participants=[
+            ParticipantInput(id="a", model="model-a", effort="high"),
+            ParticipantInput(id="b", model="model-b", effort="high"),
+        ],
+        blind=False,
+    )["room_id"]
+    now[0] = 5010.0
+    board.read_room(room_id=r3, participant_id="a")
+    board.read_room(room_id=r3, participant_id="b")
+    now[0] = 5030.0
+    board.post(room_id=r3, participant_id="a", items=[PostItem(body="Open point")])
+    now[0] = 5090.0
+    board.reply(room_id=r3, participant_id="b", replies=[ReplyItem(target_id="P1", stance="agree", body="Agreed")])
+    now[0] = 5100.0
+    board.close_room(room_id=r3)
+
+    # Room 4 (only 1 seat submitted before early unlock): excluded from timed_rooms.
+    now[0] = 6000.0
+    r4 = board.open_room(
+        title="Single timed seat",
+        topic="Other seat skipped",
+        participants=[
+            ParticipantInput(id="a", model="model-a", effort="high"),
+            ParticipantInput(id="b", model="model-b", effort="high"),
+        ],
+    )["room_id"]
+    now[0] = 6010.0
+    board.read_room(room_id=r4, participant_id="a")
+    now[0] = 6050.0
+    board.post(room_id=r4, participant_id="a", items=[PostItem(body="Solo")])
+    now[0] = 6060.0
+    board.unlock_room(room_id=r4)
+    board.close_room(room_id=r4)
+
+    stats_4 = board.get_model_stats(min_sample_threshold=1)
+    assert stats_4["rooms_scanned"] == 4
+    assert stats_4["timed_rooms"] == 3
+    by_m4 = {m["model"]: m for m in stats_4["models"]}
+    # 0.5 * 2.0 * 0.5 -> cbrt(0.5) = 0.79; 2.0 * 0.5 * 2.0 -> cbrt(2.0) = 1.26
+    assert by_m4["model-a"]["duration_samples"] == 3
+    assert by_m4["model-a"]["relative_duration"] == 0.79
+    assert by_m4["model-b"]["duration_samples"] == 3
+    assert by_m4["model-b"]["relative_duration"] == 1.26
+

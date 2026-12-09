@@ -1042,13 +1042,14 @@ class DiscussionBoard:
                     """
                     UPDATE participants
                     SET blind_done = 1,
+                        blind_submitted_at = ?,
                         blind_summary = ?,
                         first_read_at = COALESCE(first_read_at, ?),
                         last_active_at = ?,
                         last_action = 'blind_submitted'
                     WHERE room_id = ? AND participant_id = ?
                     """,
-                    (clean_summary, now, now, room_id, participant_id),
+                    (now, clean_summary, now, now, room_id, participant_id),
                 )
                 active_parts = [p for p in participants.values() if p["excluded_at"] is None]
                 blind_count = sum(int(p["blind_done"]) for p in active_parts) + 1
@@ -1572,7 +1573,7 @@ class DiscussionBoard:
                 participants = self._get_participants(conn, rid)
                 entries = self._load_entries(conn, rid)
                 _, index = self._derive_board_state(room, participants, entries, reveal=True)
-                yield rid, participants, entries, index
+                yield room, participants, entries, index
 
         with transaction(self.db_path, write=False) as conn:
             return stats.get_model_stats(closed_rooms(conn), min_sample_threshold)

@@ -5,10 +5,12 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-type StatsRoom = tuple[str, dict[str, sqlite3.Row], list[sqlite3.Row], dict[str, dict[str, Any]]]
+type StatsRoom = tuple[
+    sqlite3.Row, dict[str, sqlite3.Row], list[sqlite3.Row], dict[str, dict[str, Any]]
+]
 
 _EFFORT_ORDER: dict[str, int] = {
     "none": 0,
@@ -132,8 +134,68 @@ def _percentage(count: int, total: int) -> float | None:
     return round((count / total) * 100.0, 1) if total else None
 
 
+def _seat_durations(
+    room: sqlite3.Row,
+    participants: Mapping[str, sqlite3.Row],
+    entries: Sequence[sqlite3.Row],
+) -> dict[str, float]:
+    """Return each active seat's first-pass duration in seconds for within-room normalization."""
+    room_created_at = float(room["created_at"])
+    unlocked_at = float(room["unlocked_at"]) if room["unlocked_at"] is not None else None
+    blind_room = bool(room["blind"])
+    active = {pid: p for pid, p in participants.items() if p["excluded_at"] is None}
+
+    blind_end_by_actor: dict[str, float] = {}
+    first_entry_by_actor: dict[str, float] = {}
+    for entry in entries:
+        aid = str(entry["author_id"])
+        ts = float(entry["created_at"])
+        if entry["origin_phase"] == "blind":
+            prev = blind_end_by_actor.get(aid)
+            if prev is None or ts > prev:
+                blind_end_by_actor[aid] = ts
+        prev_first = first_entry_by_actor.get(aid)
+        if prev_first is None or ts < prev_first:
+            first_entry_by_actor[aid] = ts
+
+    use_blind = blind_room and any(int(p["blind_done"]) for p in active.values())
+    durations: dict[str, float] = {}
+    for pid, part in active.items():
+        if use_blind:
+            if not int(part["blind_done"]):
+                continue
+            raw_end = (
+                part["blind_submitted_at"] if "blind_submitted_at" in part.keys() else None
+            )
+            end = float(raw_end) if raw_end is not None else blind_end_by_actor.get(pid)
+            fallback_start = room_created_at
+        else:
+            end = first_entry_by_actor.get(pid)
+            fallback_start = (
+                unlocked_at
+                if unlocked_at is not None and end is not None and unlocked_at < end
+                else room_created_at
+            )
+        if end is None:
+            continue
+        raw_start = part["first_read_at"]
+        start = (
+            float(raw_start)
+            if raw_start is not None and float(raw_start) < end
+            else fallback_start
+        )
+        dur = end - start
+        if dur > 0 and math.isfinite(dur):
+            durations[pid] = dur
+    return durations
+
+
 def _finalize_metrics(
-    totals: Mapping[str, int], rooms_cnt: int, tags_map: Mapping[str, int], threshold: int
+    totals: Mapping[str, int],
+    rooms_cnt: int,
+    tags_map: Mapping[str, int],
+    threshold: int,
+    timing: tuple[int, float, float] = (0, 0.0, 0.0),
 ) -> dict[str, Any]:
     tot = totals["total_points"]
     rev = totals["reviewed_points"]
@@ -150,6 +212,7 @@ def _finalize_metrics(
     iss = totals["challenges_issued"]
     uph = totals["challenges_upheld"]
     reps = totals["replies_total"]
+    dur_samples, log_rel_sum, dur_sec_sum = timing
     return {
         "rooms_participated": rooms_cnt,
         "sufficient_sample": rev >= threshold,
@@ -174,6 +237,13 @@ def _finalize_metrics(
         "factual_error_rate_ci": _wilson_ci_95(ferr, tot),
         "challenge_upheld_rate": _percentage(uph, iss),
         "challenge_upheld_rate_ci": _wilson_ci_95(uph, iss),
+        "duration_samples": dur_samples,
+        "relative_duration": (
+            round(math.exp(log_rel_sum / dur_samples), 2) if dur_samples > 0 else None
+        ),
+        "avg_duration_seconds": (
+            round(dur_sec_sum / dur_samples, 1) if dur_samples > 0 else None
+        ),
         "tags_received": dict(sorted(tags_map.items(), key=lambda kv: (-kv[1], kv[0]))),
     }
 
@@ -191,12 +261,17 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
                 "reasoning_effort": effort,
                 "_rooms": set(),
                 **dict.fromkeys(_COUNTS, 0),
+                "_duration_samples": 0,
+                "_log_rel_duration_sum": 0.0,
+                "_duration_seconds_sum": 0.0,
                 "_tags": {},
             }
         return buckets[key]
 
     rooms_scanned = 0
-    for rid, participants, entries, point_index in rooms:
+    timed_rooms = 0
+    for room, participants, entries, point_index in rooms:
+        rid = str(room["id"])
         rooms_scanned += 1
         active_ids = {
             pid for pid, part in participants.items() if part["excluded_at"] is None
@@ -211,6 +286,18 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
             ident[pid] = (model, effort)
             if part["excluded_at"] is None:
                 _bucket(model, effort)["_rooms"].add(rid)
+
+        seat_durs = _seat_durations(room, participants, entries)
+        if len(seat_durs) >= 2:
+            timed_rooms += 1
+            log_room_mean = sum(math.log(d) for d in seat_durs.values()) / len(seat_durs)
+            for pid, dur in seat_durs.items():
+                if pid not in ident:
+                    continue
+                tb = _bucket(*ident[pid])
+                tb["_duration_samples"] += 1
+                tb["_log_rel_duration_sum"] += math.log(dur) - log_room_mean
+                tb["_duration_seconds_sum"] += dur
 
         for e in entries:
             aid = str(e["author_id"])
@@ -316,6 +403,9 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
         effort_rows: list[dict[str, Any]] = []
         totals: dict[str, int] = {k: 0 for k in _COUNTS}
         model_tags: dict[str, int] = {}
+        model_dur_samples = 0
+        model_log_rel_sum = 0.0
+        model_dur_sec_sum = 0.0
 
         for b in model_buckets:
             model_rooms.update(b["_rooms"])
@@ -325,17 +415,31 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
             b_tags: dict[str, int] = b["_tags"]
             for tk, tv in b_tags.items():
                 model_tags[tk] = model_tags.get(tk, 0) + tv
+            b_timing = (
+                int(b["_duration_samples"]),
+                float(b["_log_rel_duration_sum"]),
+                float(b["_duration_seconds_sum"]),
+            )
+            model_dur_samples += b_timing[0]
+            model_log_rel_sum += b_timing[1]
+            model_dur_sec_sum += b_timing[2]
             effort_rows.append(
                 {
                     "reasoning_effort": str(b["reasoning_effort"]),
-                    **_finalize_metrics(bt, len(b["_rooms"]), b_tags, threshold),
+                    **_finalize_metrics(bt, len(b["_rooms"]), b_tags, threshold, b_timing),
                 }
             )
 
         models_out.append(
             {
                 "model": model_name,
-                **_finalize_metrics(totals, len(model_rooms), model_tags, threshold),
+                **_finalize_metrics(
+                    totals,
+                    len(model_rooms),
+                    model_tags,
+                    threshold,
+                    (model_dur_samples, model_log_rel_sum, model_dur_sec_sum),
+                ),
                 "reasoning_efforts": effort_rows,
             }
         )
@@ -358,6 +462,7 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
     disputed = overall["contested_points"] + overall["withdrawn_points"]
     return {
         "rooms_scanned": rooms_scanned,
+        "timed_rooms": timed_rooms,
         "min_sample_threshold": threshold,
         **{f"total_{key}": overall[key] for key in (
             "reviewed_points", "agreed_points", "contested_points", "withdrawn_points",

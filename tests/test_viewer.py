@@ -458,3 +458,50 @@ def test_stats_show_factual_error_and_withdrawal_rates() -> None:
         assert.deepEqual([...crownSets(state.stats.models).factualError], ['Model B']);
         assert.doesNotMatch(html, /FALSIFIED|被证伪率|OVERREACT|过度反应率|结案标签 · 次数/i);
     """)
+
+
+def test_stats_show_normalized_duration_and_crown() -> None:
+    _check_viewer_js("""
+        state.stats = {
+          rooms_scanned: 3,
+          timed_rooms: 3,
+          models: [
+            {
+              model: 'FastModel', rooms_participated: 3,
+              duration_samples: 3, relative_duration: 0.62, avg_duration_seconds: 151.0,
+              reasoning_efforts: [
+                {reasoning_effort: 'high', rooms_participated: 2, duration_samples: 2, relative_duration: 0.55, avg_duration_seconds: 120.0},
+                {reasoning_effort: 'max', rooms_participated: 1, duration_samples: 1, relative_duration: 0.78, avg_duration_seconds: 213.0},
+              ],
+            },
+            {
+              model: 'SlowModel', rooms_participated: 3,
+              duration_samples: 3, relative_duration: 1.61, avg_duration_seconds: 405.0,
+              reasoning_efforts: [
+                {reasoning_effort: 'high', rooms_participated: 3, duration_samples: 3, relative_duration: 1.61, avg_duration_seconds: 405.0},
+              ],
+            },
+            {
+              model: 'UntimedModel', rooms_participated: 1,
+              duration_samples: 0, relative_duration: null, avg_duration_seconds: null,
+              reasoning_efforts: [],
+            },
+          ],
+        };
+        state.statsExpanded.add('FastModel');
+        renderStatsView();
+        const html = $('root').innerHTML;
+        assert.ok(html.includes('<th>相对耗时</th>'));
+        assert.ok(html.includes('耗时 0.62×'));
+        assert.ok(html.includes('class="crown"><b>0.62×</b></span><span class="ci-txt">3 场</span>'));
+        assert.ok(html.includes('<b>1.61×</b><span class="ci-txt">3 场</span>'));
+        assert.ok(html.includes('<b>—</b><span class="ci-txt">0 场</span>'));
+        assert.ok(html.includes('原始均耗 2m 31s'));
+        assert.ok(html.includes('>0.55×<span class="ci-txt">2 场</span>'));
+        assert.ok(html.includes('>0.78×<span class="ci-txt">1 场</span>'));
+        assert.deepEqual([...crownSets(state.stats.models).duration], ['FastModel']);
+        assert.deepEqual([...crownSets([
+          {model: 'A', duration_samples: 2, relative_duration: 1.0},
+          {model: 'B', duration_samples: 2, relative_duration: 1.0},
+        ]).duration], []);
+    """)

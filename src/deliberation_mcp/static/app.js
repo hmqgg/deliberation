@@ -164,7 +164,23 @@ function fmtCi(ci) {
   return Array.isArray(ci) && ci.length === 2 ? `<span class="ci-txt">CI ${ci[0]}%–${ci[1]}%</span>` : '';
 }
 
+function fmtSec(sec) {
+  if (sec === null || sec === undefined || Number.isNaN(sec)) return '—';
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
 const blindRateText = m => m.blind_points > 0 && m.blind_hit_rate != null ? `${m.blind_hit_rate}%` : '—';
+const relDurText = m => m.relative_duration != null ? `${Number(m.relative_duration).toFixed(2)}×` : '—';
+
+function durTip(m) {
+  if (m.relative_duration == null) return '';
+  const raw = m.avg_duration_seconds != null ? ` · 原始均耗 ${fmtSec(m.avg_duration_seconds)}` : '';
+  return `相对同场几何均值 ${Number(m.relative_duration).toFixed(2)}×（${m.duration_samples || 0} 场样本${raw}）`;
+}
 
 function crownSets(models) {
   const pool = models.filter(m => m.sufficient_sample);
@@ -193,6 +209,7 @@ function crownSets(models) {
     challenge: best(m => m.replies_total > 0 ? m.challenge_rate : null, true, false),
     upheld: best(m => m.challenges_issued > 0 ? m.challenge_upheld_rate : null, true, false),
     refine: best(m => m.replies_total > 0 ? m.refine_rate : null, true, false),
+    duration: best(m => m.duration_samples > 0 ? m.relative_duration : null, false, true),
   };
 }
 
@@ -221,6 +238,7 @@ function renderStatsView() {
   const cr = (k, m, html) => crowns[k] && crowns[k].has(m.model) ? `<span class="crown">${html}</span>` : html;
   const expandable = models.filter(m => (m.reasoning_efforts || []).length > 1).map(m => m.model);
   const allExp = expandable.length > 0 && expandable.every(name => state.statsExpanded.has(name));
+  const maxDur = Math.max(2.0, ...models.map(m => Number(m.relative_duration) || 0));
 
   const podiumColors = ['#ffd166', '#00e5ff', '#a970ff'];
   const podiumHtml = models.length ? `<div class="podium">${models.slice(0, 3).map((m, i) => {
@@ -234,6 +252,10 @@ function renderStatsView() {
     const uph = m.challenge_upheld_rate != null ? `${m.challenge_upheld_rate}%` : '—';
     const filled = Math.round(((m.agreement_rate || 0) / 100) * 12);
     const effs = (m.reasoning_efforts || []).map(e => `<span class="eff-tag ${esc(e.reasoning_effort)}">${esc(e.reasoning_effort)}</span>`).join('');
+    const dTip = durTip(m);
+    const durSub = m.relative_duration != null
+      ? `<span ${dTip ? `title="${esc(dTip)}"` : ''}>耗时 ${relDurText(m)}</span>`
+      : '';
     return `<div class="frame ace" style="--accent:${pc};--ac:${pc}">
       <div class="ace-head">
         <div class="portrait-wrap" style="--glow:${pc}55">
@@ -243,7 +265,7 @@ function renderStatsView() {
         <div style="min-width:0;flex:1">
           <div class="ace-rank">RANK #0${i + 1} · ${i === 0 ? 'ACE COMMANDER' : (i === 1 ? 'VANGUARD' : 'TACTICIAN')}</div>
           <div class="ace-name" title="${esc(m.model)}">${esc(m.model)}</div>
-          <div class="ace-sub"><span>${m.rooms_participated} 房间</span>${effs}${!m.sufficient_sample ? `<span class="low-tag">小样本 &lt;${minS}</span>` : ''}</div>
+          <div class="ace-sub"><span>${m.rooms_participated} 房间</span>${durSub}${effs}${!m.sufficient_sample ? `<span class="low-tag">小样本 &lt;${minS}</span>` : ''}</div>
         </div>
       </div>
       <div>
@@ -284,6 +306,8 @@ function renderStatsView() {
     const uphPct = m.challenge_upheld_rate != null ? m.challenge_upheld_rate : 0;
     const uphTxt = m.challenge_upheld_rate != null ? `${m.challenge_upheld_rate}%` : '—';
     const rfTxt = m.replies_total > 0 ? `${m.refine_rate}%` : '—';
+    const durPct = m.relative_duration != null ? Math.min(100, Math.round((m.relative_duration / maxDur) * 100)) : 0;
+    const dTip = durTip(m);
     const tip = tagTip(m.tags_received);
 
     const parent = `<tr class="m-row ${canExp ? 'exp' : ''}" ${canExp ? `data-model="${esc(m.model)}"` : ''}>
@@ -299,6 +323,7 @@ function renderStatsView() {
       <td class="mono"><span class="mbar" style="--bc:var(--am)"><i style="width:${m.challenge_rate || 0}%"></i></span>${cr('challenge', m, `<b>${chTxt}</b>`)}<span class="ci-txt">${m.challenge_replies_issued} / ${m.replies_total} 回复</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--cy)"><i style="width:${uphPct}%"></i></span>${cr('upheld', m, `<b>${uphTxt}</b>`)}<span class="ci-txt">${m.challenges_upheld} / ${m.challenges_issued} 质疑</span></td>
       <td class="mono"><span class="mbar" style="--bc:#38bdf8"><i style="width:${m.refine_rate || 0}%"></i></span>${cr('refine', m, `<b>${rfTxt}</b>`)}<span class="ci-txt">${m.refines_issued} / ${m.replies_total} 回复</span></td>
+      <td class="mono" ${dTip ? `title="${esc(dTip)}"` : ''}><span class="mbar" style="--bc:#facc15"><i style="width:${durPct}%"></i></span>${cr('duration', m, `<b>${relDurText(m)}</b>`)}<span class="ci-txt">${m.duration_samples || 0} 场</span></td>
     </tr>`;
     if (!isExp) return parent;
     return parent + efforts.map((e, ei) => {
@@ -312,6 +337,7 @@ function renderStatsView() {
       const eUph = e.challenge_upheld_rate != null ? `${e.challenge_upheld_rate}%` : '—';
       const eRf = e.replies_total > 0 ? `${e.refine_rate}%` : '—';
       const eTip = tagTip(e.tags_received);
+      const eDurTip = durTip(e);
       return `<tr class="e-row">
         <td></td>
         <td><span class="branch">${last ? '└' : '├'}</span><span class="eff-tag ${esc(e.reasoning_effort)}">${esc(e.reasoning_effort)}</span>${!e.sufficient_sample ? ` <span class="low-tag">小样本</span>` : ''}</td>
@@ -325,16 +351,17 @@ function renderStatsView() {
         <td class="mono">${eCh}<span class="ci-txt">${e.challenge_replies_issued} / ${e.replies_total}</span></td>
         <td class="mono">${eUph}<span class="ci-txt">${e.challenges_upheld} / ${e.challenges_issued}</span></td>
         <td class="mono">${eRf}<span class="ci-txt">${e.refines_issued} / ${e.replies_total}</span></td>
+        <td class="mono" ${eDurTip ? `title="${esc(eDurTip)}"` : ''}>${relDurText(e)}<span class="ci-txt">${e.duration_samples || 0} 场</span></td>
       </tr>`;
     }).join('');
-  }).join('') : `<tr><td colspan="12" style="text-align:center;padding:34px 12px;color:var(--mut)">暂无已结案房间的模型战绩。</td></tr>`;
+  }).join('') : `<tr><td colspan="13" style="text-align:center;padding:34px 12px;color:var(--mut)">暂无已结案房间的模型战绩。</td></tr>`;
 
   $('root').innerHTML = `
     <div class="lb-top">
       <div class="frame mission">
         <div class="lbl">FLEET LEADERBOARD <span>CROSS-ROOM EMPIRICAL TELEMETRY</span></div>
         <h1>模型统计与实战排行榜</h1>
-        <p class="topic">排行榜只统计已结案房间。同行支持率与争议率按已复核观点计算；事实错误率按结案 <code>factual_error</code> 标签占总观点数计算；主动撤回率按作者撤回占总观点数计算（不混入事实错误）；盲审命中率按盲审观点计算，每条命中只计一次。👑 表示该项有可比较的模型且成绩领先。</p>
+        <p class="topic">排行榜只统计已结案房间。同行支持率与争议率按已复核观点计算；事实错误率按结案 <code>factual_error</code> 标签占总观点数计算；主动撤回率按作者撤回占总观点数计算（不混入事实错误）；盲审命中率按盲审观点计算，每条命中只计一次；相对耗时以同场活跃席位首轮耗时的几何均值为 <code>1.00×</code> 归一化后跨场次求几何均值（<code>&lt;1.00×</code> 更快，消除跨项目复杂度差异）。👑 表示该项有可比较的模型且成绩领先。</p>
         <div class="lb-actions">
           ${expandable.length ? `<button id="toggleAllExpBtn" class="tool-btn">${allExp ? '− 全部收起' : '+ 全部展开强度'}</button>` : ''}
           <button id="refreshStatsBtn" class="tool-btn">↻ 刷新统计</button>
@@ -371,6 +398,7 @@ function renderStatsView() {
               <th>质疑提出率</th>
               <th>质疑命中率</th>
               <th>建设性补充</th>
+              <th>相对耗时</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>

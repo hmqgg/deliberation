@@ -17,7 +17,7 @@ except ImportError:  # pragma: no cover - Windows / non-POSIX fallback
     _fcntl = None
 
 DEFAULT_DB_PATH = Path.home() / ".deliberation-mcp" / "rooms.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS rooms (
@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS participants (
     last_active_at REAL,
     last_action TEXT NOT NULL DEFAULT '',
     blind_done INTEGER NOT NULL DEFAULT 0,
+    blind_submitted_at REAL,
     blind_summary TEXT NOT NULL DEFAULT '',
     done INTEGER NOT NULL DEFAULT 0,
     final_summary TEXT NOT NULL DEFAULT '',
@@ -172,15 +173,25 @@ def init_schema(db_path: Path) -> None:
                         raise RuntimeError(
                             f"Cannot initialize {db_path} with user_version=0 and existing table {table['name']!r}."
                         )
-                elif version == 1:
-                    cols = {
-                        str(r["name"])
-                        for r in conn.execute("PRAGMA table_info(entries)").fetchall()
-                    }
-                    if "tags_json" not in cols:
-                        conn.execute(
-                            "ALTER TABLE entries ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"
-                        )
+                elif version < SCHEMA_VERSION:
+                    if version < 2:
+                        cols = {
+                            str(r["name"])
+                            for r in conn.execute("PRAGMA table_info(entries)").fetchall()
+                        }
+                        if "tags_json" not in cols:
+                            conn.execute(
+                                "ALTER TABLE entries ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"
+                            )
+                    if version < 3:
+                        pcols = {
+                            str(r["name"])
+                            for r in conn.execute("PRAGMA table_info(participants)").fetchall()
+                        }
+                        if "blind_submitted_at" not in pcols:
+                            conn.execute(
+                                "ALTER TABLE participants ADD COLUMN blind_submitted_at REAL"
+                            )
                 for stmt in statements:
                     conn.execute(stmt)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")

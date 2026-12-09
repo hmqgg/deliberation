@@ -519,7 +519,7 @@
   .ace-stat span { display: block; font-size: 10.5px; color: var(--mut); margin-top: 2px; }
 
   .tbl-wrap { overflow-x: auto; }
-  .lb-tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 1220px; }
+  .lb-tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 1320px; }
   .lb-tbl th {
     font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .8px;
     color: var(--cy); text-transform: uppercase; text-align: right;
