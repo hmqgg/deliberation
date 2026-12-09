@@ -904,9 +904,9 @@ def test_cross_room_model_stats_and_effort_breakdown(
     assert gemini["overreaction_points"] == 1  # Deduplicated even with 2 overreaction tags on P3
     assert gemini["overreaction_rate"] == 50.0
     assert gemini["tags_received"] == {"over_defensive": 1, "over_engineering": 1}
-    assert gemini["peer_agrees_received"] == 2
+    assert gemini["peer_agrees_received"] == 1  # c2's agree on withdrawn P3 earns nothing
     assert gemini["peer_agrees_possible"] == 4
-    assert gemini["peer_approval_rate"] == 50.0
+    assert gemini["peer_approval_rate"] == 25.0
     assert gemini["blind_hits"] == 1
 
     astra = by_model["gpt-6.2-astra"]
@@ -1020,8 +1020,8 @@ def test_blind_draft_merged_into_own_synthesis(
     a = models["a"]
     assert a["blind_points"] == 1
     assert a["blind_hits"] == a["blind_matched_points"] == int(not withdraw and not error)
-    assert a["reviewed_points"] == a["peer_agrees_possible"] == a["peer_agrees_received"] == 1
-    assert a["agreed_points"] == int("P3" not in (withdraw, error))
+    assert a["reviewed_points"] == a["peer_agrees_possible"] == 1
+    assert a["peer_agrees_received"] == a["agreed_points"] == int("P3" not in (withdraw, error))
     if not withdraw and not error:
         assert models["b"]["blind_hits"] == models["b"]["blind_matched_points"] == 1
 
@@ -1426,3 +1426,122 @@ def test_normalized_duration_cross_project_invariance_and_edge_cases(
     assert by_m4["model-b"]["duration_samples"] == 3
     assert by_m4["model-b"]["relative_duration"] == 1.26
 
+
+def _replies(board: DiscussionBoard, rid: str, script: list[tuple[str, str, str]]) -> None:
+    for seat, target, stance in script:
+        board.reply(room_id=rid, participant_id=seat, replies=[{"target_id": target, "stance": stance, "body": stance}])
+
+
+@pytest.mark.parametrize(
+    ("script", "tags", "upheld"),
+    [
+        # Challenger endorses the author's withdrawal afterwards: credit kept.
+        ([("peer", "P1", "challenge"), ("author", "P1", "withdraw"), ("peer", "P1", "agree")], None, 1),
+        # Author accepts via refine, challenger agrees with the fix, chair tags the original claim.
+        ([("peer", "P1", "challenge"), ("author", "P1", "refine"), ("peer", "P1", "agree")], ["factual_error"], 1),
+        # Abandoned before any author reply: no credit, whatever the settlement.
+        ([("peer", "P1", "challenge"), ("peer", "P1", "agree"), ("author", "P1", "refine")], ["factual_error"], 0),
+        ([("peer", "P1", "challenge"), ("peer", "P1", "withdraw"), ("author", "P1", "withdraw")], None, 0),
+        # Answered and conceded, but the point stood: nothing to uphold.
+        ([("peer", "P1", "challenge"), ("author", "P1", "comment"), ("peer", "P1", "agree")], None, 0),
+        # Piling onto an already-withdrawn point is neither issued nor upheld.
+        ([("author", "P1", "withdraw"), ("peer", "P1", "challenge")], None, None),
+    ],
+)
+def test_upheld_challenges_survive_agreeing_with_the_correction(
+    tmp_path: Path, script: list[tuple[str, str, str]], tags: list[str] | None, upheld: int | None
+) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Upheld", topic="Credit", participants=["author", "peer", "third"], blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="author", items=[{"body": "Claim"}])
+    _replies(board, rid, [*script, ("third", "P1", "agree")])
+    board.close_room(room_id=rid, point_tags={"P1": tags} if tags else None)
+    models = {m["model"]: m for m in board.get_model_stats()["models"]}
+    peer, author = models["peer"], models["author"]
+    assert (peer["challenges_issued"], peer["challenges_upheld"]) == (int(upheld is not None), upheld or 0)
+    refuted = tags is not None or any(st == "withdraw" and seat == "author" for seat, _, st in script)
+    # Refuted points earn no peer endorsement, including agreement with the correction.
+    assert author["peer_agrees_received"] == (0 if refuted else 2)
+
+
+def test_author_withdrawal_freezes_stances_and_review_status(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Freeze", topic="Terminal", participants=["author", "peer"], blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="author", items=[{"body": "Self-corrected"}, {"body": "Reviewed"}])
+    _replies(board, rid, [
+        ("peer", "P2", "challenge"), ("author", "P2", "withdraw"), ("peer", "P2", "agree"),
+        ("author", "P1", "withdraw"), ("peer", "P1", "agree"),
+    ])
+    points = {p["id"]: p for p in board.read_room(room_id=rid)["points"]}
+    assert points["P2"]["stances"]["agree"] == []
+    assert len(points["P2"]["stances"]["challenge"]) == 1
+    assert len(points["P2"]["replies"]) == 3  # Later replies remain readable in the thread.
+    board.close_room(room_id=rid)
+    author = next(m for m in board.get_model_stats()["models"] if m["model"] == "author")
+    # P1 was withdrawn before any peer review, so only P2 is a reviewed withdrawal.
+    assert (author["author_withdrawn_points"], author["reviewed_points"], author["withdrawn_points"]) == (2, 1, 1)
+    assert author["peer_agrees_received"] == 0
+
+
+@pytest.mark.parametrize(("tagged", "upheld"), [("P2", 1), ("P1", 1), (None, 0)])
+def test_challenge_on_merged_child_is_upheld_by_child_refutation(
+    tmp_path: Path, tagged: str | None, upheld: int
+) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Child", topic="Merge", participants=["a", "b", "peer"], blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "Canonical"}])
+    board.post(room_id=rid, participant_id="b", items=[{"body": "Overstated duplicate"}])
+    _replies(board, rid, [("peer", "P2", "challenge"), ("b", "P2", "refine"), ("peer", "P2", "agree")])
+    board.reply(
+        room_id=rid, participant_id="b",
+        replies=[{"target_id": "P2", "stance": "merge_into", "merge_target_id": "P1", "body": "Same"}],
+    )
+    board.close_room(room_id=rid, point_tags={tagged: ["factual_error"]} if tagged else None)
+    peer = next(m for m in board.get_model_stats()["models"] if m["model"] == "peer")
+    assert (peer["challenges_issued"], peer["challenges_upheld"]) == (1, upheld)
+
+
+def test_reply_mix_counts_only_replies_to_peers(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Mix", topic="Self replies", participants=["a", "b"], blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "A1"}, {"body": "A2"}])
+    board.post(room_id=rid, participant_id="b", items=[{"body": "B dup of A1"}])
+    _replies(board, rid, [
+        ("a", "P1", "refine"), ("a", "P1", "agree"), ("a", "P1", "comment"), ("a", "P2", "withdraw"),
+        ("a", "P3", "challenge"), ("b", "P1", "refine"),
+    ])
+    board.reply(
+        room_id=rid, participant_id="b",
+        replies=[{"target_id": "P3", "stance": "merge_into", "merge_target_id": "P1", "body": "Same"}],
+    )
+    # After the merge, a reply on P3 targets a's own canonical point.
+    _replies(board, rid, [("a", "P3", "agree"), ("b", "P1", "agree")])
+    board.close_room(room_id=rid)
+    models = {m["model"]: m for m in board.get_model_stats()["models"]}
+    a, b = models["a"], models["b"]
+    assert (a["replies_total"], a["challenge_replies_issued"], a["agrees_issued"], a["refines_issued"]) == (1, 1, 0, 0)
+    assert (a["challenge_rate"], a["agree_rate_given"]) == (100.0, 0.0)
+    assert (b["replies_total"], b["refines_issued"], b["agrees_issued"], b["refine_rate"]) == (2, 1, 1, 50.0)
+
+
+def test_merged_child_author_reply_does_not_land_unrelated_canonical_challenge(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Scoped", topic="Landing", participants=["a", "b", "peer"], blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "Canonical"}])
+    board.post(room_id=rid, participant_id="b", items=[{"body": "Child"}])
+    # peer challenges P1, b replies on own P2 (unrelated), peer drops P1 challenge before a ever replies;
+    # meanwhile a's pre-merge challenge on b's P2 IS answered by b and P2 is tagged factual_error.
+    _replies(board, rid, [
+        ("peer", "P1", "challenge"),
+        ("a", "P2", "challenge"),
+        ("b", "P2", "refine"),
+        ("peer", "P1", "agree"),
+    ])
+    board.reply(
+        room_id=rid, participant_id="b",
+        replies=[{"target_id": "P2", "stance": "merge_into", "merge_target_id": "P1", "body": "Same"}],
+    )
+    board.close_room(room_id=rid, point_tags={"P1": ["factual_error"], "P2": ["factual_error"]})
+    models = {m["model"]: m for m in board.get_model_stats()["models"]}
+    assert (models["peer"]["challenges_issued"], models["peer"]["challenges_upheld"]) == (1, 0)
+    assert (models["a"]["challenges_issued"], models["a"]["challenges_upheld"]) == (1, 1)

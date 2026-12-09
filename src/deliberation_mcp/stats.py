@@ -299,23 +299,26 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
                 tb["_log_rel_duration_sum"] += math.log(dur) - log_room_mean
                 tb["_duration_seconds_sum"] += dur
 
-        for e in entries:
-            aid = str(e["author_id"])
-            if e["parent_id"] is None or aid not in ident:
-                continue
-            rb = _bucket(*ident[aid])
-            rb["replies_total"] += 1
-            rst = e["stance"]
-            if rst == "agree":
-                rb["agrees_issued"] += 1
-            elif rst == "refine":
-                rb["refines_issued"] += 1
-            elif rst == "challenge":
-                rb["challenge_replies_issued"] += 1
+        # Reply mix counts only active seats' replies to someone else's point.
+        for p in point_index.values():
+            for actor, rst in p["peer_replies"]:
+                rb = _bucket(*ident[actor])
+                rb["replies_total"] += 1
+                if rst == "agree":
+                    rb["agrees_issued"] += 1
+                elif rst == "refine":
+                    rb["refines_issued"] += 1
+                elif rst == "challenge":
+                    rb["challenge_replies_issued"] += 1
 
         tags_by_point = {
             pid: {str(tag).strip().lower() for tag in p["tags"]}
             for pid, p in point_index.items()
+        }
+        refuted_ids = {
+            pid
+            for pid, p in point_index.items()
+            if p["status"] == "withdrawn" or tags_by_point[pid] & _FACTUAL_ERROR_TAGS
         }
         for pid, p in point_index.items():
             author_id = p["author_id"]
@@ -335,12 +338,10 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
                 if pt_tags_lower & _OVERREACTION_TAGS:
                     b["overreaction_points"] += 1
 
-            author_withdrawn = p["status"] == "withdrawn"
-            error_tagged = bool(pt_tags_lower & _FACTUAL_ERROR_TAGS)
-            b["author_withdrawn_points"] += int(author_withdrawn)
-            b["factual_error_tagged_points"] += int(error_tagged)
+            b["author_withdrawn_points"] += int(p["status"] == "withdrawn")
+            b["factual_error_tagged_points"] += int(bool(pt_tags_lower & _FACTUAL_ERROR_TAGS))
             # Historical settlement metrics combine withdrawals and error-tagged points.
-            is_refuted = author_withdrawn or error_tagged
+            is_refuted = pid in refuted_ids
             merged_into = p["merged_into"]
             if merged_into is not None:
                 canon = point_index.get(merged_into)
@@ -367,7 +368,10 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
                 for challenger_id in p["ever_challenged_ids"]:
                     cb = _bucket(*ident[challenger_id])
                     cb["challenges_issued"] += 1
-                    if is_refuted and challenger_id in p["challenge_ids"]:
+                    # Upheld when a challenge that stood until answered hit a refuted claim:
+                    # this point, or the merged child it was aimed at.
+                    landed = p["landed_challenges"].get(challenger_id, set())
+                    if landed and (is_refuted or not landed.isdisjoint(refuted_ids)):
                         cb["challenges_upheld"] += 1
 
             if blind_point and blind_hits and status != "withdrawn":
@@ -378,7 +382,9 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
                 continue
             b["reviewed_points"] += 1
 
-            b["peer_agrees_received"] += len(canon["agree_ids"] - {author_id})
+            # A refuted point earns no endorsement, even if peers agreed with its correction.
+            if status != "withdrawn":
+                b["peer_agrees_received"] += len(canon["agree_ids"] - {author_id})
             b["peer_agrees_possible"] += len(active_ids - {author_id})
             if status == "withdrawn":
                 b["withdrawn_points"] += 1

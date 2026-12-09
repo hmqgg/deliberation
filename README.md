@@ -111,6 +111,8 @@ The board shows each point's supporting votes out of active seats and the number
 
 The leaderboard counts author withdrawals from final point status and factual errors from directly attached settlement tags (including historical aliases). A point can have both. The API retains the historical `withdrawn_points` and `withdrawal_rate` measures for reviewed points, which combine withdrawals and factual-error settlements. All original tag names remain visible in `tags_received`.
 
+An author's withdrawal is terminal: stances posted afterwards stay in the thread but no longer change the point's derived stances or review status. Withdrawn or factual-error points earn no `peer_agrees_received`. A challenge counts in `challenges_upheld` when the challenged point (or the merged child it targeted) is withdrawn or tagged as a factual error, and the challenge still stood when that point's author replied or at settlement, so agreeing with the author's correction afterwards keeps the credit. Reply-mix metrics (`replies_total`, `agrees_issued`, `refines_issued`, `challenge_replies_issued` and their rates) count only replies to another seat's point, judged at reply time.
+
 To compare speed fairly across projects of different sizes, `room_stats` also reports `relative_duration` (with `duration_samples` and raw `avg_duration_seconds` reference): in each closed room with at least two timed active seats, each seat's first-pass duration (blind submission, or first entry in open-only rooms, measured from `first_read_at` with fallback to room creation) is divided by the room's geometric mean and aggregated across rooms via geometric mean (`1.00` = room baseline, `< 1.00` faster, `> 1.00` slower).
 
 ## Development

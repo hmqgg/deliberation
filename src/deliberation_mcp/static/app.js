@@ -320,9 +320,9 @@ function renderStatsView() {
       <td class="mono"><span class="mbar" style="--bc:#ff8a3d"><i style="width:${m.author_withdrawal_rate || 0}%"></i></span><b>${awdTxt}</b><span class="ci-txt">${m.author_withdrawn_points || 0} / ${m.total_points || 0} 点</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--vio)"><i style="width:${bldPct}%"></i></span>${cr('blind', m, `<b>${blindRateText(m)}</b>`)}<span class="ci-txt">${m.blind_matched_points || 0} / ${m.blind_points || 0} 盲审</span></td>
       <td class="mono"><span class="mbar" style="--bc:#2dd4bf"><i style="width:${paPct}%"></i></span>${cr('peerApproval', m, `<b>${paTxt}</b>`)}<span class="ci-txt">${m.peer_agrees_received} / ${m.peer_agrees_possible || 0} 票</span></td>
-      <td class="mono"><span class="mbar" style="--bc:var(--am)"><i style="width:${m.challenge_rate || 0}%"></i></span>${cr('challenge', m, `<b>${chTxt}</b>`)}<span class="ci-txt">${m.challenge_replies_issued} / ${m.replies_total} 回复</span></td>
+      <td class="mono"><span class="mbar" style="--bc:var(--am)"><i style="width:${m.challenge_rate || 0}%"></i></span>${cr('challenge', m, `<b>${chTxt}</b>`)}<span class="ci-txt">${m.challenge_replies_issued} / ${m.replies_total} 同行回复</span></td>
       <td class="mono"><span class="mbar" style="--bc:var(--cy)"><i style="width:${uphPct}%"></i></span>${cr('upheld', m, `<b>${uphTxt}</b>`)}<span class="ci-txt">${m.challenges_upheld} / ${m.challenges_issued} 质疑</span></td>
-      <td class="mono"><span class="mbar" style="--bc:#38bdf8"><i style="width:${m.refine_rate || 0}%"></i></span>${cr('refine', m, `<b>${rfTxt}</b>`)}<span class="ci-txt">${m.refines_issued} / ${m.replies_total} 回复</span></td>
+      <td class="mono"><span class="mbar" style="--bc:#38bdf8"><i style="width:${m.refine_rate || 0}%"></i></span>${cr('refine', m, `<b>${rfTxt}</b>`)}<span class="ci-txt">${m.refines_issued} / ${m.replies_total} 同行回复</span></td>
       <td class="mono" ${dTip ? `title="${esc(dTip)}"` : ''}><span class="mbar" style="--bc:#facc15"><i style="width:${durPct}%"></i></span>${cr('duration', m, `<b>${relDurText(m)}</b>`)}<span class="ci-txt">${m.duration_samples || 0} 场</span></td>
     </tr>`;
     if (!isExp) return parent;
@@ -361,7 +361,7 @@ function renderStatsView() {
       <div class="frame mission">
         <div class="lbl">FLEET LEADERBOARD <span>CROSS-ROOM EMPIRICAL TELEMETRY</span></div>
         <h1>模型统计与实战排行榜</h1>
-        <p class="topic">排行榜只统计已结案房间。同行支持率与争议率按已复核观点计算；事实错误率按结案 <code>factual_error</code> 标签占总观点数计算；主动撤回率按作者撤回占总观点数计算（不混入事实错误）；盲审命中率按盲审观点计算，每条命中只计一次；相对耗时以同场活跃席位首轮耗时的几何均值为 <code>1.00×</code> 归一化后跨场次求几何均值（<code>&lt;1.00×</code> 更快，消除跨项目复杂度差异）。👑 表示该项有可比较的模型且成绩领先。</p>
+        <p class="topic">排行榜只统计已结案房间。同行支持率与争议率按已复核观点计算；事实错误率按结案 <code>factual_error</code> 标签占总观点数计算；主动撤回率按作者撤回占总观点数计算（不混入事实错误；两者均含无人复核的自我更正，故可能不进入争议率）；同行赞同率中被撤回或判定事实错误的观点不得票；质疑命中率只计在作者回应或撤回时仍坚持、且所指观点最终被撤回或判定事实错误的质疑；质疑提出率与建设性补充只统计对他人观点的回复；盲审命中率按盲审观点计算，每条命中只计一次；相对耗时以同场活跃席位首轮耗时的几何均值为 <code>1.00×</code> 归一化后跨场次求几何均值（<code>&lt;1.00×</code> 更快，消除跨项目复杂度差异）。👑 表示该项有可比较的模型且成绩领先。</p>
         <div class="lb-actions">
           ${expandable.length ? `<button id="toggleAllExpBtn" class="tool-btn">${allExp ? '− 全部收起' : '+ 全部展开强度'}</button>` : ''}
           <button id="refreshStatsBtn" class="tool-btn">↻ 刷新统计</button>

@@ -154,6 +154,16 @@ def _resolve_merge_target(point_id: str, merge_map: Mapping[str, str]) -> str:
     return cur
 
 
+def _land_standing_challenges(
+    standing: Mapping[str, str],
+    landed: dict[str, set[str]],
+    only_target: str | None = None,
+) -> None:
+    for challenger, target in standing.items():
+        if only_target is None or target == only_target:
+            landed.setdefault(challenger, set()).add(target)
+
+
 class DiscussionBoard:
     """Process-safe SQLite WAL blackboard for heterogeneous LLM discussions."""
 
@@ -263,24 +273,24 @@ class DiscussionBoard:
         point_by_id: dict[str, sqlite3.Row] = {}
         replies_by_parent: dict[str, list[sqlite3.Row]] = {}
         merge_direct: dict[str, str] = {}
-        peer_challenge_ids: set[str] = set()
+        peer_reply_ids: set[str] = set()
         withdrawn_points: set[str] = set()
 
         for row in entries:
             if row["parent_id"] is None:
                 point_by_id[str(row["id"])] = row
-            else:
-                pid = str(row["parent_id"])
-                replies_by_parent.setdefault(pid, []).append(row)
-                if str(row["stance"]) == "merge_into" and row["target_id"]:
+                continue
+            pid = str(row["parent_id"])
+            replies_by_parent.setdefault(pid, []).append(row)
+            if str(row["stance"]) == "merge_into":
+                if row["target_id"]:
                     merge_direct[pid] = str(row["target_id"])
-                elif row["stance"] == "challenge":
-                    # Judge authorship when the reply was written, before any later merge.
-                    challenged_point = _resolve_merge_target(pid, merge_direct)
-                    if row["author_id"] != point_by_id[challenged_point]["author_id"]:
-                        peer_challenge_ids.add(str(row["id"]))
-                elif row["stance"] == "withdraw" and row["author_id"] == point_by_id[pid]["author_id"]:
-                    withdrawn_points.add(pid)
+                continue
+            # Judge authorship when the reply was written, before any later merge.
+            if row["author_id"] != point_by_id[_resolve_merge_target(pid, merge_direct)]["author_id"]:
+                peer_reply_ids.add(str(row["id"]))
+            if row["stance"] == "withdraw" and row["author_id"] == point_by_id[pid]["author_id"]:
+                withdrawn_points.add(pid)
 
         merged_children: dict[str, list[sqlite3.Row]] = {}
         for cid, p in point_by_id.items():
@@ -323,7 +333,13 @@ class DiscussionBoard:
             author_withdrawn = pid in withdrawn_points
             peer_reviewed = False
             ever_challenged_ids: set[str] = set()
+            # Challenger -> point IDs whose challenge still stood when that point's author
+            # answered it (or at settlement), so a later polite "agree" keeps the credit.
+            landed_challenges: dict[str, set[str]] = {}
+            standing_challenges: dict[str, str] = {}
+            peer_replies: list[tuple[str, str]] = []
             latest_stance: dict[str, str] = {}
+
             if merged_into is None:
                 if author_id in active_ids and not author_withdrawn:
                     latest_stance[author_id] = "agree"
@@ -333,20 +349,34 @@ class DiscussionBoard:
                         latest_stance[ch_author] = "agree"
                         peer_reviewed = True
 
-                for rep, _ in combined_replies:
+                settled = False
+                for rep, from_id in combined_replies:
                     actor = str(rep["author_id"])
                     if actor not in active_ids:
                         continue
                     st = str(rep["stance"])
-                    if rep["id"] in peer_challenge_ids:
-                        ever_challenged_ids.add(actor)
+                    is_peer = str(rep["id"]) in peer_reply_ids
+                    if is_peer:
+                        peer_replies.append((actor, st))
+                    if settled:
+                        continue  # The author's withdrawal is terminal; later stances react to it.
+                    if is_peer:
+                        if st == "challenge":
+                            ever_challenged_ids.add(actor)
+                            standing_challenges[actor] = from_id or pid
+                        elif st in ("agree", "question", "withdraw"):
+                            standing_challenges.pop(actor, None)
+                    else:
+                        _land_standing_challenges(standing_challenges, landed_challenges, from_id)
                     if actor == author_id:
+                        settled = st == "withdraw" and from_id is None
                         continue
                     peer_reviewed = True
                     if st in ("agree", "challenge", "question"):
                         latest_stance[actor] = st
                     elif st == "withdraw":
                         latest_stance.pop(actor, None)
+                _land_standing_challenges(standing_challenges, landed_challenges)
 
             agree_ids = {a for a, s in latest_stance.items() if s == "agree"}
             challenge_ids = {a for a, s in latest_stance.items() if s == "challenge"}
@@ -435,6 +465,8 @@ class DiscussionBoard:
                 "agree_ids": agree_ids,
                 "challenge_ids": challenge_ids,
                 "ever_challenged_ids": ever_challenged_ids,
+                "landed_challenges": landed_challenges,
+                "peer_replies": peer_replies,
                 "peer_reviewed": peer_reviewed,
             }
 
