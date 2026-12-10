@@ -48,12 +48,17 @@ const state = {
   focusSeat: null,
   briefOpen: false,
   outcomeOpen: false,
+  roomMenuOpen: false,
+  roomQuery: '',
+  roomActiveIdx: -1,
   showIds: true,
   es: null,
 };
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const phaseName = p => ({ blind: '盲写收集', open: '公开交锋', closed: '已结案' }[p] || p);
+const phaseShort = p => ({ blind: '盲写', open: '交锋', closed: '结案' }[p] || (p || 'ROOM'));
+const phaseColor = p => ({ blind: '#a970ff', open: '#ffb020', closed: '#26ffa0' }[p] || '#00e5ff');
 const seatKey = label => String(label || '').split(' ')[0];
 const isAnonymousView = s => !state.showIds && s?.phase !== 'closed';
 
@@ -608,6 +613,7 @@ function switchView(nextView) {
   state.view = nextView;
   document.querySelectorAll('.ntab').forEach(b => b.classList.toggle('on', b.dataset.view === nextView));
   const isBoard = nextView === 'board';
+  if (!isBoard) closeRoomMenu(false);
   $('roomSel').classList.toggle('hidden', !isBoard);
   $('revealBtn').classList.toggle('hidden', !isBoard);
   $('copyBtn').classList.toggle('hidden', !isBoard);
@@ -1189,7 +1195,160 @@ $('copyBtn').onclick = async () => {
   setTimeout(() => { $('copyBtn').textContent = '复制 Markdown'; $('copyBtn').classList.remove('ok'); }, 1300);
 };
 
+function roomEntries() {
+  const s = state.snap;
+  const list = (state.rooms || []).map(r => {
+    if (s && s.room_id === r.room_id) {
+      const replies = (s.points || []).reduce((n, p) => n + (p.replies?.length || 0), 0);
+      return {
+        ...r,
+        title: s.title || r.title,
+        phase: s.phase || r.phase,
+        point_count: (s.points || []).length,
+        reply_count: replies,
+      };
+    }
+    return r;
+  });
+  if (state.roomId && !list.some(r => r.room_id === state.roomId)) {
+    const isSnap = s && s.room_id === state.roomId;
+    list.unshift({
+      room_id: state.roomId,
+      title: isSnap ? (s.title || state.roomId) : state.roomId,
+      phase: isSnap ? (s.phase || '') : '',
+      point_count: isSnap ? (s.points || []).length : null,
+      reply_count: isSnap ? (s.points || []).reduce((n, p) => n + (p.replies?.length || 0), 0) : null,
+    });
+  }
+  return list;
+}
+
+function filteredRooms(all = roomEntries()) {
+  const q = state.roomQuery.trim().toLowerCase();
+  if (!q) return all;
+  return all.filter(r =>
+    String(r.title || '').toLowerCase().includes(q)
+    || String(r.room_id || '').toLowerCase().includes(q)
+    || phaseName(r.phase).toLowerCase().includes(q)
+  );
+}
+
+function scrollActiveRoom() {
+  const el = $('roomList').querySelector?.('.room-opt.active, .room-opt.on');
+  el?.scrollIntoView?.({ block: 'nearest' });
+}
+
+function renderRoomPicker() {
+  const all = roomEntries();
+  const cur = all.find(r => r.room_id === state.roomId) || null;
+  const btnTxt = $('roomBtnTxt');
+  if (cur) {
+    const pc = phaseColor(cur.phase);
+    const meta = cur.point_count != null ? `<span class="room-btn-meta">${cur.point_count}观点/${cur.reply_count ?? 0}回复</span>` : '';
+    btnTxt.innerHTML = `<span class="room-dot" style="--pc:${pc}"></span>`
+      + (cur.phase ? `<span class="room-btn-phase" style="color:${pc}">${esc(phaseShort(cur.phase))}</span>` : '')
+      + `<span class="room-btn-title">${esc(cur.title || cur.room_id)}</span>${meta}`;
+  } else {
+    btnTxt.innerHTML = `<span class="room-btn-empty">${all.length ? '选择讨论室…' : '暂无讨论室（等待 room_open…）'}</span>`;
+  }
+
+  $('roomSel').classList.toggle('open', state.roomMenuOpen);
+  $('roomMenu').classList.toggle('hidden', !state.roomMenuOpen);
+  $('roomBtn').setAttribute?.('aria-expanded', String(state.roomMenuOpen));
+  if (!state.roomMenuOpen) return;
+
+  const items = filteredRooms(all);
+  if (state.roomActiveIdx >= items.length) state.roomActiveIdx = items.length - 1;
+  if (state.roomActiveIdx < 0 && items.length) state.roomActiveIdx = 0;
+  $('roomCount').textContent = state.roomQuery.trim()
+    ? `${items.length} / ${all.length} ROOMS`
+    : `${all.length} ROOMS`;
+  $('roomList').innerHTML = items.length
+    ? items.map((r, idx) => {
+      const pc = phaseColor(r.phase);
+      const isSel = r.room_id === state.roomId;
+      const isAct = idx === state.roomActiveIdx;
+      const counts = r.point_count != null ? `<span>${r.point_count} 观点 · ${r.reply_count ?? 0} 回复</span>` : '';
+      return `<button type="button" class="room-opt${isSel ? ' on' : ''}${isAct ? ' active' : ''}" role="option" aria-selected="${isSel}" data-rid="${esc(r.room_id)}">
+        <div class="room-opt-top">
+          ${r.phase ? `<span class="room-tag" style="--pc:${pc}">${esc(phaseName(r.phase))}</span>` : ''}
+          <span class="room-opt-title">${esc(r.title || r.room_id)}</span>
+          ${isSel ? '<span class="room-opt-mark" aria-hidden="true">◆</span>' : ''}
+        </div>
+        <div class="room-opt-meta">
+          <span>${esc(r.room_id)}</span>
+          ${r.participants_total != null ? `<span>${r.participants_total} 席</span>` : ''}
+          ${counts}
+          ${r.created_at ? `<span class="room-opt-ago" data-ago="${r.created_at}">${fmtAgo(r.created_at)}</span>` : ''}
+        </div>
+      </button>`;
+    }).join('')
+    : `<div class="room-empty">${all.length ? '无匹配的讨论室' : '暂无讨论室（等待 room_open…）'}</div>`;
+}
+
+function openRoomMenu() {
+  state.roomMenuOpen = true;
+  state.roomQuery = '';
+  $('roomFilter').value = '';
+  const items = filteredRooms();
+  const curIdx = items.findIndex(r => r.room_id === state.roomId);
+  state.roomActiveIdx = curIdx >= 0 ? curIdx : (items.length ? 0 : -1);
+  renderRoomPicker();
+  $('roomFilter').focus?.({ preventScroll: true });
+  scrollActiveRoom();
+  refreshRooms(false);
+}
+
+function closeRoomMenu(restoreFocus = false) {
+  if (!state.roomMenuOpen) return;
+  state.roomMenuOpen = false;
+  state.roomQuery = '';
+  state.roomActiveIdx = -1;
+  renderRoomPicker();
+  if (restoreFocus) $('roomBtn').focus?.();
+}
+
+function pickRoom(roomId) {
+  closeRoomMenu(false);
+  if (!roomId) return;
+  if (state.view !== 'board') switchView('board');
+  if (roomId !== state.roomId || !state.snap) connect(roomId);
+  else renderRoomPicker();
+}
+
 document.addEventListener('keydown', e => {
+  if (state.roomMenuOpen) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeRoomMenu(true);
+      return;
+    }
+    const items = filteredRooms();
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (!items.length) return;
+      e.preventDefault();
+      const delta = e.key === 'ArrowDown' ? 1 : -1;
+      const cur = state.roomActiveIdx < 0 ? 0 : state.roomActiveIdx;
+      state.roomActiveIdx = (cur + delta + items.length) % items.length;
+      renderRoomPicker();
+      scrollActiveRoom();
+      return;
+    }
+    if (e.key === 'Enter') {
+      const target = items[state.roomActiveIdx] || items[0];
+      if (target) {
+        e.preventDefault();
+        pickRoom(target.room_id);
+      }
+      return;
+    }
+    return;
+  }
+  if (document.activeElement === $('roomBtn') && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    e.preventDefault();
+    openRoomMenu();
+    return;
+  }
   if (state.view !== 'board' || !state.snap || !state.snap.points.length || ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
   if (e.key !== '[' && e.key !== ']' && e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
   e.preventDefault();
@@ -1210,6 +1369,7 @@ function connect(roomId) {
   state.briefOpen = false;
   state.outcomeOpen = false;
   state.filter = 'all';
+  renderRoomPicker();
   if (state.view === 'board') {
     history.replaceState(null, '', `${BASE}/rooms/${roomId}`);
     render();
@@ -1230,6 +1390,7 @@ function connect(roomId) {
         $('presenceSeq').textContent = snap.presence_seq;
       }
     } else {
+      renderRoomPicker();
       render();
     }
   });
@@ -1256,20 +1417,11 @@ async function refreshRooms(autoPick = false) {
   try {
     const res = await fetch(`${BASE}/api/rooms?limit=50`);
     state.rooms = await res.json();
-    const sel = $('roomSel');
-    sel.innerHTML = state.rooms.length
-      ? state.rooms.map(r => `<option value="${esc(r.room_id)}">[${phaseName(r.phase)}] ${esc(r.title)} (${r.point_count}观点/${r.reply_count}回复)</option>`).join('')
-      : '<option value="">暂无讨论室（等待 room_open…）</option>';
-    if (state.roomId && !state.rooms.some(r => r.room_id === state.roomId)) {
-      sel.insertAdjacentHTML('afterbegin', `<option value="${esc(state.roomId)}">${esc(state.roomId)}</option>`);
-    }
-    if (state.roomId) sel.value = state.roomId;
+    renderRoomPicker();
     if (autoPick) {
       const m = location.pathname.match(/\/rooms\/([^/]+)\/?$/);
       const target = (m && m[1]) || (state.rooms[0] && state.rooms[0].room_id);
       if (target) {
-        if (!state.rooms.some(r => r.room_id === target)) sel.insertAdjacentHTML('afterbegin', `<option value="${esc(target)}">${esc(target)}</option>`);
-        sel.value = target;
         connect(target);
       } else {
         setLive('', 'STANDBY');
@@ -1282,8 +1434,23 @@ async function refreshRooms(autoPick = false) {
 }
 
 document.querySelectorAll('.ntab').forEach(b => b.onclick = () => switchView(b.dataset.view));
-$('roomSel').onchange = () => { if ($('roomSel').value) { if (state.view !== 'board') switchView('board'); connect($('roomSel').value); } };
-$('roomSel').onfocus = () => refreshRooms(false);
+$('roomBtn').onclick = e => {
+  e?.stopPropagation?.();
+  if (state.roomMenuOpen) closeRoomMenu(false);
+  else openRoomMenu();
+};
+$('roomList').onclick = e => {
+  const opt = e?.target?.closest?.('.room-opt');
+  if (opt?.dataset?.rid) pickRoom(opt.dataset.rid);
+};
+$('roomFilter').oninput = e => {
+  state.roomQuery = e.target?.value || '';
+  state.roomActiveIdx = 0;
+  renderRoomPicker();
+};
+document.addEventListener('click', e => {
+  if (state.roomMenuOpen && !$('roomSel').contains?.(e?.target)) closeRoomMenu(false);
+});
 
 let idleTicks = 0;
 setInterval(() => {

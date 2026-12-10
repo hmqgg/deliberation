@@ -15,7 +15,19 @@
         <button class="ntab on" data-view="board">◆ 指挥舱</button>
         <button class="ntab" data-view="stats">🏆 战绩排行</button>
       </div>
-      <select id="roomSel" class="room-sel" aria-label="选择讨论室"></select>
+      <div id="roomSel" class="room-sel">
+        <button type="button" id="roomBtn" class="room-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="roomMenu" aria-label="选择讨论室">
+          <span id="roomBtnTxt" class="room-btn-txt">正在加载讨论室…</span>
+          <span class="room-caret" aria-hidden="true">▾</span>
+        </button>
+        <div id="roomMenu" class="room-menu hidden" role="listbox" aria-label="讨论室列表">
+          <div class="room-menu-head">
+            <input id="roomFilter" class="room-filter" type="text" placeholder="筛选讨论室标题或 ID…" autocomplete="off" spellcheck="false" aria-label="筛选讨论室" />
+            <span id="roomCount" class="room-count">0 ROOMS</span>
+          </div>
+          <div id="roomList" class="room-list"></div>
+        </div>
+      </div>
     </div>
     <div class="rail-right">
       <button id="revealBtn" class="tool-btn">视角：模型可见</button>

@@ -46,6 +46,7 @@ def test_viewer_readonly_api_and_live_presence_snapshot(tmp_path: Path) -> None:
         for page in ("/", "/stats", f"/rooms/{rid}"):
             html = client.get(page).text
             assert "黑板讨论室" in html
+            assert "<select" not in html and 'id="roomMenu"' in html
             asset_urls = re.findall(r'(?:href|src)="([^"]+)"', html)
             assert len(asset_urls) == 2
             css, js = (client.get(urljoin(page, asset)) for asset in asset_urls)
@@ -434,6 +435,87 @@ def test_viewer_decision_markdown_and_toggle() -> None:
 
         $('collapseOutcomeBtn').onclick();
         assert.ok($('root').innerHTML.includes('outcome-clamped'));
+    """)
+
+
+def test_viewer_custom_room_dropdown() -> None:
+    _check_viewer_js(r"""
+        class EventSource {
+          handlers = {};
+          addEventListener(type, fn) { this.handlers[type] = fn; }
+          close() { this.closed = true; }
+        }
+        const attrs = {}, classes = {};
+        const track = id => {
+          const el = $(id);
+          classes[id] = new Set();
+          el.classList = {
+            add: c => classes[id].add(c),
+            remove: c => classes[id].delete(c),
+            toggle: (c, force) => {
+              const on = force === undefined ? !classes[id].has(c) : Boolean(force);
+              if (on) classes[id].add(c); else classes[id].delete(c);
+            },
+          };
+          el.setAttribute = (k, v) => { attrs[`${id}:${k}`] = v; };
+          return el;
+        };
+        for (const id of ['roomSel', 'roomBtn', 'roomMenu', 'roomFilter', 'roomList', 'roomCount', 'roomBtnTxt']) track(id);
+        let btnFocused = false;
+        $('roomBtn').focus = () => { btnFocused = true; };
+        $('roomSel').contains = target => target === 'inside';
+
+        state.rooms = [
+          {room_id: 'rm_alpha', title: 'Token 费用计量方案', phase: 'closed', participants_total: 3, point_count: 20, reply_count: 64, created_at: 100},
+          {room_id: 'rm_beta', title: '飞书群聊权限审阅', phase: 'open', participants_total: 3, point_count: 8, reply_count: 15, created_at: 200},
+        ];
+        connect('rm_alpha');
+        assert.ok($('roomBtnTxt').innerHTML.includes('Token 费用计量方案'));
+        assert.ok($('roomBtnTxt').innerHTML.includes('结案'));
+        assert.ok(classes.roomMenu.has('hidden'));
+        assert.equal(attrs['roomBtn:aria-expanded'], 'false');
+
+        // Open menu -> lists all rooms and sets ARIA expanded
+        $('roomBtn').onclick({});
+        assert.equal(state.roomMenuOpen, true);
+        assert.ok(classes.roomSel.has('open'));
+        assert.ok(!classes.roomMenu.has('hidden'));
+        assert.equal(attrs['roomBtn:aria-expanded'], 'true');
+        assert.equal($('roomCount').textContent, '2 ROOMS');
+        assert.ok($('roomList').innerHTML.includes('rm_alpha') && $('roomList').innerHTML.includes('rm_beta'));
+
+        // Filter narrows visible rooms and updates count
+        $('roomFilter').oninput({target: {value: '飞书'}});
+        assert.equal($('roomCount').textContent, '1 / 2 ROOMS');
+        assert.ok($('roomList').innerHTML.includes('rm_beta'));
+        assert.ok(!$('roomList').innerHTML.includes('rm_alpha'));
+
+        // Enter selects filtered room and closes menu
+        listeners.keydown({key: 'Enter', preventDefault() {}});
+        assert.equal(state.roomId, 'rm_beta');
+        assert.equal(state.roomMenuOpen, false);
+        assert.ok(classes.roomMenu.has('hidden'));
+        assert.ok($('roomBtnTxt').innerHTML.includes('飞书群聊权限审阅'));
+
+        // Keyboard ArrowDown + Escape closes menu and restores button focus
+        $('roomBtn').onclick({});
+        listeners.keydown({key: 'ArrowDown', preventDefault() {}});
+        assert.equal(state.roomActiveIdx, 0);
+        listeners.keydown({key: 'Escape', preventDefault() {}});
+        assert.equal(state.roomMenuOpen, false);
+        assert.equal(btnFocused, true);
+
+        // Clicking an option switches room; outside click closes menu
+        $('roomBtn').onclick({});
+        listeners.click({target: 'inside'});
+        assert.equal(state.roomMenuOpen, true);
+        listeners.click({target: 'outside'});
+        assert.equal(state.roomMenuOpen, false);
+
+        $('roomBtn').onclick({});
+        $('roomList').onclick({target: {closest: () => ({dataset: {rid: 'rm_alpha'}})}});
+        assert.equal(state.roomId, 'rm_alpha');
+        assert.equal(state.roomMenuOpen, false);
     """)
 
 
