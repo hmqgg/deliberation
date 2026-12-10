@@ -348,6 +348,26 @@ def test_viewer_markdown_rendering_and_copy() -> None:
           '<p><code>src/**/a.py</code> 和 <code>tests/**/b.py</code></p>');
         assert.equal(renderMd('**前 `a**b` 后** <b>'), '<p><b>前 <code>a**b</code> 后</b> &lt;b&gt;</p>');
         assert.equal(renderMd('```c++\n#include <vector>\n```'), '<pre><code>#include &lt;vector&gt;</code></pre>');
+        assert.equal(
+          renderMd('### 一、事实表 `llm_usage_records`\n1. **首项**\n   - 子项 A\n   - 子项 B\n\n2. **次项**\n\n### 二、后续\n3. 延续编号'),
+          '<h3>一、事实表 <code>llm_usage_records</code></h3>'
+          + '<ol><li><b>首项</b><ul><li>子项 A</li><li>子项 B</li></ul></li><li><b>次项</b></li></ol>'
+          + '<h3>二、后续</h3><ol start="3"><li>延续编号</li></ol>'
+        );
+        assert.equal(
+          renderMd('- 外层\n  1. 内一\n  2. 内二\n---\n> 引用\n> - 列表'),
+          '<ul><li>外层<ol><li>内一</li><li>内二</li></ol></li></ul><hr><blockquote><p>引用</p><ul><li>列表</li></ul></blockquote>'
+        );
+        assert.equal(
+          renderMd('| Field | Type | Count |\n|---|:---:|---:|\n| `x` | `int | None` | 3 |'),
+          '<div class="md-table-wrap"><table><thead><tr><th>Field</th><th style="text-align:center">Type</th><th style="text-align:right">Count</th></tr></thead>'
+          + '<tbody><tr><td><code>x</code></td><td style="text-align:center"><code>int | None</code></td><td style="text-align:right">3</td></tr></tbody></table></div>'
+        );
+        assert.equal(
+          renderMd('***强斜*** *斜体* ~~删除~~ foo_bar_baz 2 * 3 * 4 [规范](https://example.com/a_b) [坏](javascript:alert(1))'),
+          '<p><b><em>强斜</em></b> <em>斜体</em> <del>删除</del> foo_bar_baz 2 * 3 * 4 '
+          + '<a href="https://example.com/a_b" target="_blank" rel="noopener noreferrer">规范</a> [坏](javascript:alert(1))</p>'
+        );
 
         let copied;
         const navigator = {clipboard: {writeText: text => { copied = text; }}};
@@ -361,8 +381,59 @@ def test_viewer_markdown_rendering_and_copy() -> None:
         for (const text of ['Seat-A', '  First line\n  Second line', 'a.py:7', 'b.py']) assert.ok(copied.includes(text), text);
         for (const text of ['reviewer', 'model-A', 'Reply text']) assert.ok(!copied.includes(text), text);
         state.snap.phase = 'closed';
+        state.snap.decision = '### 结论\n1. 采纳 P1';
+        state.snap.summary = '简短摘要';
         await $('copyBtn').onclick();
         assert.ok(copied.includes('reviewer') && copied.includes('model-A'));
+        assert.ok(copied.includes('## 决定\n\n### 结论\n1. 采纳 P1'));
+        assert.ok(copied.includes('## 总结\n\n简短摘要'));
+    """)
+
+
+def test_viewer_decision_markdown_and_toggle() -> None:
+    _check_viewer_js(r"""
+        const base = {room_id: 'r', title: 'Room', phase: 'closed', participants: [{seat: 'Seat-A'}], points: []};
+
+        // Short inline decision renders inline Markdown cleanly without collapse button.
+        state.outcomeOpen = false;
+        state.snap = {...base, decision: '采用 `llm_usage_records` 与 **双阶段提交** <ok>', summary: ''};
+        render();
+        let html = $('root').innerHTML;
+        assert.ok(html.includes('<span class="outcome-kicker">DECISION</span>'));
+        assert.ok(html.includes('采用 <code>llm_usage_records</code> 与 <b>双阶段提交</b> &lt;ok&gt;'));
+        assert.ok(!html.includes('id="toggleOutcomeBtn"'));
+
+        // Short block Markdown decision renders structured list without clamping.
+        state.snap = {...base, decision: '- 采纳 `A`\n- 放弃 **B**', summary: ''};
+        render();
+        html = $('root').innerHTML;
+        assert.ok(html.includes('<div class="outcome-decision md-body"><ul><li>采纳 <code>A</code></li><li>放弃 <b>B</b></li></ul></div>'));
+        assert.ok(!html.includes('outcome-clamped'));
+        assert.ok(!html.includes('id="toggleOutcomeBtn"'));
+
+        // Long multi-line Markdown decision renders Markdown even while collapsed, and expands cleanly with summary.
+        state.outcomeOpen = false;
+        state.snap = {
+          ...base,
+          decision: '总览 **3/3 收敛**：\n\n### 一、核心方案\n1. **物理请求单行**（`usage.py`）\n   - 防双计\n   - 防漏计\n2. **两阶段事务**',
+          summary: '简短结案摘要',
+        };
+        render();
+        html = $('root').innerHTML;
+        assert.ok(html.includes('outcome-decision md-body outcome-clamped'));
+        assert.ok(html.includes('<h3>一、核心方案</h3><ol><li><b>物理请求单行</b>（<code>usage.py</code>）<ul><li>防双计</li><li>防漏计</li></ul></li><li><b>两阶段事务</b></li></ol>'));
+        assert.ok(html.includes('id="toggleOutcomeBtn"'));
+        assert.ok(!html.includes('简短结案摘要'));
+        assert.ok(!html.includes('id="collapseOutcomeBtn"'));
+
+        $('toggleOutcomeBtn').onclick();
+        html = $('root').innerHTML;
+        assert.ok(!html.includes('outcome-clamped'));
+        assert.ok(html.includes('<div class="outcome-sub-kicker">SUMMARY</div><div class="md-body"><p>简短结案摘要</p></div>'));
+        assert.ok(html.includes('id="collapseOutcomeBtn"'));
+
+        $('collapseOutcomeBtn').onclick();
+        assert.ok($('root').innerHTML.includes('outcome-clamped'));
     """)
 
 

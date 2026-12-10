@@ -80,33 +80,203 @@ function fmtDur(start, end) {
   return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
 }
 
-function renderMd(raw) {
-  const safe = esc(raw || '');
-  const blocks = safe.split(/```[^\n`]*\n([\s\S]*?)```/g);
-  const fmt = line => {
-    const spans = [];
-    // The input is already HTML-escaped, so literal <code:N> slots cannot collide with text.
-    return line.replace(/`([^`]+)`/g, (_, code) => `<code:${spans.push(code) - 1}>`)
-      .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
-      .replace(/<code:(\d+)>/g, (_, i) => `<code>${spans[i]}</code>`);
+function renderMdInline(escaped) {
+  const codes = [], links = [];
+  const style = s => s
+    .replace(/\*\*\*(?!\s)([^*\n]+?(?<!\s))\*\*\*/g, '<b><em>$1</em></b>')
+    .replace(/\*\*(?!\s)((?:(?!\*\*)[^\n])+?(?<!\s))\*\*/g, '<b>$1</b>')
+    .replace(/~~(?!\s)([^~\n]+?(?<!\s))~~/g, '<del>$1</del>')
+    .replace(/(?<!\*)\*(?!\s)([^*\n]+?(?<!\s))\*(?!\*)/g, '<em>$1</em>');
+  // Input is already HTML-escaped, so `<c:N>` / `<a:N>` cannot collide with literal text.
+  return style(
+    String(escaped || '')
+      .replace(/``([^`\n]+?)``|`([^`\n]+)`/g, (_, a, b) => `<c:${codes.push(a ?? b) - 1}>`)
+      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)<>]+)\)/gi, (_, label, url) =>
+        `<a:${links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${style(label)}</a>`) - 1}>`)
+  )
+    .replace(/<a:(\d+)>/g, (_, i) => links[i])
+    .replace(/<c:(\d+)>/g, (_, i) => `<code>${codes[i]}</code>`);
+}
+
+function splitTableRow(line) {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  const cells = [];
+  let cur = '', inCode = false;
+  for (let k = 0; k < s.length; k++) {
+    const ch = s[k];
+    if (ch === '`') { inCode = !inCode; cur += ch; }
+    else if (!inCode && ch === '\\' && s[k + 1] === '|') { cur += '|'; k++; }
+    else if (!inCode && ch === '|') { cells.push(cur.trim()); cur = ''; }
+    else cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableAlign(line) {
+  if (!line || !line.includes('|')) return null;
+  const cols = splitTableRow(line);
+  if (!cols.length || !cols.every(c => /^:?-{1,}:?$/.test(c))) return null;
+  return cols.map(c => {
+    const l = c.startsWith(':'), r = c.endsWith(':');
+    return l && r ? 'center' : (r ? 'right' : (l ? 'left' : ''));
+  });
+}
+
+function parseListItem(line) {
+  const rawIndent = line.match(/^[ \t]*/)[0];
+  const indent = rawIndent.replace(/\t/g, '  ').length;
+  const rest = line.slice(rawIndent.length);
+  let m = rest.match(/^[-*+]\s+(.*)$/);
+  if (m) return { indent, tag: 'ul', start: 1, text: m[1] };
+  m = rest.match(/^(\d+)\.\s+(.*)$/);
+  if (m) return { indent, tag: 'ol', start: Number(m[1]), text: m[2] };
+  return null;
+}
+
+function renderMdBlocks(lines) {
+  let html = '';
+  let para = [];
+  const stack = [];
+
+  const flushPara = () => {
+    if (!para.length) return;
+    html += `<p>${para.map(renderMdInline).join('<br>')}</p>`;
+    para = [];
   };
-  return blocks.map((part, idx) => {
-    if (idx % 2 === 1) return `<pre><code>${part.trim()}</code></pre>`;
-    const lines = part.split('\n');
-    let html = '', inUl = false;
-    for (const line of lines) {
-      const t = line.trim();
-      if (/^[-*]\s+/.test(t)) {
-        if (!inUl) { html += '<ul>'; inUl = true; }
-        html += `<li>${fmt(t.replace(/^[-*]\s+/, ''))}</li>`;
-      } else {
-        if (inUl) { html += '</ul>'; inUl = false; }
-        if (t) html += `<p>${fmt(line)}</p>`;
+  const closeLists = () => {
+    while (stack.length) html += `</li></${stack.pop().tag}>`;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const t = line.trim();
+
+    // Fenced code block
+    const fence = line.match(/^([ \t]*)```([^\n`]*)$/);
+    if (fence) {
+      flushPara();
+      const fIndent = fence[1].replace(/\t/g, '  ').length;
+      if (!stack.length || fIndent <= stack[stack.length - 1].indent) closeLists();
+      const codeLines = [];
+      for (i++; i < lines.length && !/^[ \t]*```[ \t]*$/.test(lines[i]); i++) {
+        codeLines.push(fence[1] && lines[i].startsWith(fence[1]) ? lines[i].slice(fence[1].length) : lines[i]);
       }
+      html += `<pre><code>${codeLines.join('\n').replace(/^\n+|\n+$/g, '')}</code></pre>`;
+      continue;
     }
-    if (inUl) html += '</ul>';
-    return html;
-  }).join('');
+
+    // Blank line
+    if (!t) {
+      flushPara();
+      if (stack.length) {
+        let j = i + 1;
+        while (j < lines.length && !lines[j].trim()) j++;
+        const nextItem = j < lines.length ? parseListItem(lines[j]) : null;
+        const keepsList = nextItem && (
+          nextItem.indent > stack[stack.length - 1].indent
+          || stack.some(f => f.indent === nextItem.indent && f.tag === nextItem.tag)
+        );
+        if (!keepsList) closeLists();
+      }
+      continue;
+    }
+
+    // Heading
+    const heading = line.match(/^\s*(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/);
+    if (heading) {
+      flushPara();
+      closeLists();
+      const lvl = heading[1].length;
+      html += `<h${lvl}>${renderMdInline(heading[2])}</h${lvl}>`;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
+      flushPara();
+      closeLists();
+      html += '<hr>';
+      continue;
+    }
+
+    // Blockquote
+    if (/^\s*&gt;(?:\s|$)/.test(line)) {
+      flushPara();
+      closeLists();
+      const qLines = [];
+      for (; i < lines.length && /^\s*&gt;(?:\s|$)/.test(lines[i]); i++) {
+        qLines.push(lines[i].replace(/^\s*&gt;\s?/, ''));
+      }
+      i--;
+      html += `<blockquote>${renderMdBlocks(qLines)}</blockquote>`;
+      continue;
+    }
+
+    // GFM pipe table
+    const align = line.includes('|') && i + 1 < lines.length ? parseTableAlign(lines[i + 1]) : null;
+    if (align) {
+      flushPara();
+      closeLists();
+      const head = splitTableRow(line);
+      const cellAttr = idx => (align[idx] ? ` style="text-align:${align[idx]}"` : '');
+      let tbl = '<div class="md-table-wrap"><table><thead><tr>'
+        + head.map((c, idx) => `<th${cellAttr(idx)}>${renderMdInline(c)}</th>`).join('')
+        + '</tr></thead><tbody>';
+      for (i += 2; i < lines.length; i++) {
+        const r = lines[i];
+        if (!r.trim() || !r.includes('|') || /^\s*(#{1,6}\s|&gt;(?:\s|$)|```)/.test(r)) { i--; break; }
+        const cells = splitTableRow(r);
+        tbl += '<tr>' + head.map((_, idx) => `<td${cellAttr(idx)}>${renderMdInline(cells[idx] ?? '')}</td>`).join('') + '</tr>';
+      }
+      tbl += '</tbody></table></div>';
+      html += tbl;
+      continue;
+    }
+
+    // List item (ordered & unordered with nesting)
+    const item = parseListItem(line);
+    if (item) {
+      flushPara();
+      while (stack.length && (
+        item.indent < stack[stack.length - 1].indent
+        || (item.indent === stack[stack.length - 1].indent && item.tag !== stack[stack.length - 1].tag)
+      )) {
+        html += `</li></${stack.pop().tag}>`;
+      }
+      if (!stack.length || item.indent > stack[stack.length - 1].indent) {
+        const startAttr = item.tag === 'ol' && item.start !== 1 ? ` start="${item.start}"` : '';
+        html += `<${item.tag}${startAttr}><li>${renderMdInline(item.text)}`;
+        stack.push({ tag: item.tag, indent: item.indent });
+      } else {
+        html += `</li><li>${renderMdInline(item.text)}`;
+      }
+      continue;
+    }
+
+    // Continuation line inside open list item
+    if (stack.length) {
+      const indent = line.match(/^[ \t]*/)[0].replace(/\t/g, '  ').length;
+      if (indent > stack[stack.length - 1].indent) {
+        html += `<br>${renderMdInline(t)}`;
+        continue;
+      }
+      closeLists();
+    }
+
+    para.push(line);
+  }
+
+  flushPara();
+  closeLists();
+  return html;
+}
+
+function renderMd(raw) {
+  const safe = esc(String(raw || '').replace(/\r\n?/g, '\n'));
+  return safe ? renderMdBlocks(safe.split('\n')) : '';
 }
 
 function actorShort(a, maskAnon) {
@@ -808,9 +978,15 @@ function render() {
   const fillC = Math.round((convPct / 100) * 12);
 
   const hasLongBrief = Boolean((s.topic && (s.topic.length > 130 || s.topic.includes('\n'))) || s.guidelines);
-  const hasLongOutcome = Boolean(s.summary && (s.summary.length > 170 || s.summary.includes('\n')));
+  const decText = String(s.decision || '').replace(/\r\n?/g, '\n').trim();
+  const sumText = String(s.summary || '').replace(/\r\n?/g, '\n').trim();
+  const hasBlockDecision = Boolean(
+    decText && (decText.includes('\n') || /^\s*(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```|[-*_]{3,}\s*$)/.test(decText))
+  );
+  const hasLongDecision = Boolean(decText && (decText.length > 280 || decText.split('\n').length > 4));
+  const hasLongSummary = Boolean(sumText && (sumText.length > 280 || sumText.split('\n').length > 3));
+  const hasLongOutcome = hasLongDecision || hasLongSummary;
   const firstTopicLine = String(s.topic || '').replace(/\s+/g, ' ').trim();
-  const firstSummaryLine = String(s.summary || '').replace(/\s+/g, ' ').trim();
 
   const briefDrawerHtml = (hasLongBrief && state.briefOpen) ? `
     <div class="frame drawer">
@@ -822,16 +998,49 @@ function render() {
       ${s.guidelines ? `<div class="guidelines"><div class="mono" style="font-size:10.5px;color:var(--cy);margin-bottom:4px;letter-spacing:1.2px">GUIDELINES</div><div class="md-body">${renderMd(s.guidelines)}</div></div>` : ''}
     </div>` : '';
 
-  const outcomeHtml = (s.decision || s.summary) ? `
-    <div class="outcome-strip">
-      <div class="outcome-top">
-        <div class="outcome-title">${s.decision ? `<b>DECISION</b>${esc(s.decision)}` : '<b>SUMMARY</b>'}</div>
-        ${hasLongOutcome ? `<button id="toggleOutcomeBtn" class="mini-btn ok">${state.outcomeOpen ? '收起结案总结 ▴' : '展开完整结案总结 ▾'}</button>` : ''}
-      </div>
-      ${s.summary ? (state.outcomeOpen || !hasLongOutcome
-        ? `<div class="outcome-full md-body">${renderMd(s.summary)}</div>`
-        : `<div class="outcome-preview">${esc(firstSummaryLine)}</div>`) : ''}
-    </div>` : '';
+  let outcomeHtml = '';
+  if (decText || sumText) {
+    const inlineDecision = Boolean(decText && !hasBlockDecision && !hasLongDecision);
+    const toggleLabel = hasLongDecision
+      ? (sumText
+        ? (state.outcomeOpen ? '收起完整决定与总结 ▴' : '展开完整决定与总结 ▾')
+        : (state.outcomeOpen ? '收起完整决定 ▴' : '展开完整决定 ▾'))
+      : (state.outcomeOpen ? '收起结案总结 ▴' : '展开完整结案总结 ▾');
+
+    const topLeft = decText
+      ? (inlineDecision
+        ? `<div class="outcome-title"><span class="outcome-kicker">DECISION</span><span class="outcome-inline md-body">${renderMdInline(esc(decText))}</span></div>`
+        : `<div class="outcome-title"><span class="outcome-kicker">DECISION</span></div>`)
+      : `<div class="outcome-title"><span class="outcome-kicker">SUMMARY</span></div>`;
+
+    const decisionBlock = (decText && !inlineDecision)
+      ? `<div class="outcome-decision md-body${hasLongDecision && !state.outcomeOpen ? ' outcome-clamped' : ''}">${renderMd(decText)}</div>`
+      : '';
+
+    let summaryBlock = '';
+    if (sumText && !(hasLongDecision && !state.outcomeOpen)) {
+      const showSubKicker = Boolean(decText);
+      const clampSummary = !hasLongDecision && hasLongSummary && !state.outcomeOpen;
+      summaryBlock = `<div class="${showSubKicker ? 'outcome-full' : 'outcome-decision'}">`
+        + (showSubKicker ? '<div class="outcome-sub-kicker">SUMMARY</div>' : '')
+        + `<div class="md-body${clampSummary ? ' outcome-clamped' : ''}">${renderMd(sumText)}</div></div>`;
+    }
+
+    const footBlock = (hasLongDecision && state.outcomeOpen)
+      ? '<div class="outcome-foot"><button id="collapseOutcomeBtn" class="mini-btn ok">收起 ▴</button></div>'
+      : '';
+
+    outcomeHtml = `
+      <div class="outcome-strip">
+        <div class="outcome-top">
+          ${topLeft}
+          ${hasLongOutcome ? `<button id="toggleOutcomeBtn" class="mini-btn ok">${toggleLabel}</button>` : ''}
+        </div>
+        ${decisionBlock}
+        ${summaryBlock}
+        ${footBlock}
+      </div>`;
+  }
 
   const prevScroll = document.querySelector('.tgt-scroll')?.scrollTop || 0;
   const prevTermScroll = document.querySelector('.term')?.scrollTop || 0;
@@ -925,10 +1134,11 @@ function render() {
   const newTerm = document.querySelector('.term');
   if (newTerm) newTerm.scrollTop = prevTermScroll;
 
-  const tb = $('toggleBriefBtn'), cb = $('closeBriefBtn'), ob = $('toggleOutcomeBtn');
+  const tb = $('toggleBriefBtn'), cb = $('closeBriefBtn'), ob = $('toggleOutcomeBtn'), obf = $('collapseOutcomeBtn');
   if (tb) tb.onclick = () => { state.briefOpen = !state.briefOpen; render(); };
   if (cb) cb.onclick = () => { state.briefOpen = false; render(); };
   if (ob) ob.onclick = () => { state.outcomeOpen = !state.outcomeOpen; render(); };
+  if (obf) obf.onclick = () => { state.outcomeOpen = false; render(); };
   document.querySelectorAll('.blip, .qchip').forEach(el => el.onclick = () => { state.selId = el.dataset.id; render(); });
   document.querySelectorAll('.term-ln').forEach(el => el.onclick = () => { if (points.some(p => p.id === el.dataset.pid)) { state.selId = el.dataset.pid; render(); } });
   document.querySelectorAll('.fbtn').forEach(el => el.onclick = () => { state.filter = el.dataset.f; render(); });
@@ -952,8 +1162,14 @@ $('copyBtn').onclick = async () => {
   const s = state.snap;
   const maskAnon = isAnonymousView(s);
   const lines = [`# ${s.title}`, '', `阶段: ${phaseName(s.phase)} | 条目: ${s.points.length} | 房间: \`${s.room_id}\``];
-  if (s.decision) lines.push(`决定: ${s.decision}`);
-  if (s.summary) lines.push('', s.summary);
+  if (s.decision) {
+    if (s.decision.includes('\n')) lines.push('', '## 决定', '', s.decision);
+    else lines.push(`决定: ${s.decision}`);
+  }
+  if (s.summary) {
+    if (s.decision && s.decision.includes('\n')) lines.push('', '## 总结', '', s.summary);
+    else lines.push('', s.summary);
+  }
   lines.push('', '## 观点汇总');
   for (const p of s.points) {
     lines.push(`- [${p.id}] (${STL[p.status] || p.status}) ${p.title} — ${actorText(p.author, maskAnon)}`);

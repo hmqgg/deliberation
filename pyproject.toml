@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deliberation-mcp"
-version = "1.0.0"
+version = "1.0.1"
 description = "Zero-config minimal multi-LLM discussion room and live blackboard MCP server"
 readme = "README.md"
 license = "MIT"
