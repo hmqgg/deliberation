@@ -15,6 +15,8 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from deliberation_mcp import viewer
 
+_PAIR = [{"id": "a", "model": "model-a"}, {"id": "b", "model": "model-b"}]
+
 
 def _parse_tool_result(result: Any) -> Any:
     if result.structured_content is not None:
@@ -58,10 +60,20 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
             schema_bytes = sum(len(json.dumps(t.input_schema)) for t in tools_resp.tools)
             assert schema_bytes < 8000, f"Schema bloated: {schema_bytes} bytes"
 
-            invalid = await session.call_tool(
-                "room_open", {"title": "Review", "topic": "Inputs", "participants": ["p1", " "]}
-            )
-            assert invalid.is_error and "INVALID_INPUT" in invalid.content[0].text
+            schema = next(t.input_schema for t in tools_resp.tools if t.name == "room_open")
+            assert schema["properties"]["participants"]["items"] == {"$ref": "#/$defs/ParticipantInput"}
+            assert schema["$defs"]["ParticipantInput"]["required"] == ["model"]
+            for participants in (
+                ["pine", "willow"],
+                [{"id": "birch", "model": "claude-opus-5-5"}, "pine", "willow"],
+                [{"model": "a"}, {"id": "willow"}],
+                [{"model": "a"}, {"model": "  "}],
+            ):
+                invalid = await session.call_tool(
+                    "room_open", {"title": "Review", "topic": "Inputs", "participants": participants}
+                )
+                assert invalid.is_error and "participants" in invalid.content[0].text
+            assert _parse_tool_result(await session.call_tool("room_list", {}))["result"] == []
 
             # Open room (defaults: blind=True, anonymous=True)
             opened = _parse_tool_result(
@@ -71,13 +83,17 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
                         "title": "API Cut",
                         "topic": "Pick REST vs RPC.",
                         "participants": [
-                            {"id": "p1", "model": "gemini-4-carbon"},
+                            {"model": "gemini-4-carbon"},
                             {"id": "p2", "model": "gpt-6.2-astra"},
                         ],
                     },
                 )
             )
             rid = opened["room_id"]
+            first, second = opened["participants"]
+            p1 = first["participant_id"]
+            assert p1 and first["model"] == "gemini-4-carbon"
+            assert second["participant_id"] == "p2" and second["model"] == "gpt-6.2-astra"
             assert opened["phase"] == "blind"
             assert "dispatch_briefs" not in opened
             assert "setup_warnings" not in opened
@@ -87,7 +103,7 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
                 "room_post",
                 {
                     "room_id": rid,
-                    "participant_id": "p1",
+                    "participant_id": p1,
                     "items": [{"body": "Prefer JSON-RPC for batching."}],
                 },
             )
@@ -116,7 +132,7 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
             )
             assert post2["phase"] == "open"
 
-            for seat, target in (("p1", "P2"), ("p2", "P1")):
+            for seat, target in ((p1, "P2"), ("p2", "P1")):
                 board = _parse_tool_result(
                     await session.call_tool("room_read", {"room_id": rid, "participant_id": seat})
                 )
@@ -131,9 +147,9 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
                 # Each new reply clears the peer's done, so neither reply ends the room.
                 assert reply["done"] is True and reply["progress"]["all_done"] is False
             # p1 must read p2's reply before its pass counts.
-            await session.call_tool("room_read", {"room_id": rid, "participant_id": "p1"})
+            await session.call_tool("room_read", {"room_id": rid, "participant_id": p1})
             final_pass = _parse_tool_result(await session.call_tool(
-                "room_reply", {"room_id": rid, "participant_id": "p1", "done": True},
+                "room_reply", {"room_id": rid, "participant_id": p1, "done": True},
             ))
             assert final_pass["created_ids"] == [] and final_pass["progress"]["all_done"] is True
             closed = _parse_tool_result(
@@ -153,6 +169,7 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
             stats = _parse_tool_result(await session.call_tool("room_stats", {}))
             assert stats["rooms_scanned"] == 1
             assert stats["total_reviewed_points"] == 2
+            assert {m["model"] for m in stats["models"]} == {"gemini-4-carbon", "gpt-6.2-astra"}
 
 
 @pytest.mark.asyncio
@@ -173,7 +190,9 @@ async def test_stdio_rooms_survive_unavailable_viewer(tmp_path: Path, host: str,
     )
     async with stdio_client(params) as streams, ClientSession(*streams) as client:
         await client.initialize()
-        result = await client.call_tool("room_open", {"title": "t", "topic": "x", "participants": ["a", "b"]})
+        result = await client.call_tool(
+            "room_open", {"title": "t", "topic": "x", "participants": [{"model": "one"}, {"model": "two"}]}
+        )
         assert not result.is_error
         opened = _parse_tool_result(result)
         assert opened["board_url"] is None
@@ -219,7 +238,7 @@ async def test_streamable_http_mcp_endpoint_mounted_with_viewer(
                         {
                             "title": "HTTP MCP Room",
                             "topic": "Verify unified HTTP daemon.",
-                            "participants": ["p1", "p2"],
+                            "participants": [{"model": "one"}, {"model": "two"}],
                             "blind": False,
                         },
                     )
@@ -311,7 +330,7 @@ async def test_compact_json_text_and_room_list_shapes(tmp_path: Path) -> None:
             assert listed.structured_content == {"result": json.loads(text)}
             assert len(json.loads(text)) == expected
             await client.call_tool(
-                "room_open", {"title": "t", "topic": "Ünïcode topic", "participants": ["a", "b"]}
+                "room_open", {"title": "t", "topic": "Ünïcode topic", "participants": [{"model": "one"}, {"model": "two"}]}
             )
 
         rid = json.loads(listed.content[0].text)[0]["room_id"]
@@ -346,7 +365,7 @@ async def test_room_read_wait_blind_unlock_returns_full_board(
 
     monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.05)
     board, server = _inproc(tmp_path)
-    rid = board.open_room(title="t", topic="x", participants=["a", "b"])["room_id"]
+    rid = board.open_room(title="t", topic="x", participants=_PAIR)["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "A"}])
 
     task = asyncio.create_task(
@@ -364,7 +383,7 @@ async def test_room_read_wait_blind_unlock_returns_full_board(
 @pytest.mark.asyncio
 async def test_last_blind_post_receipt_precedes_unlock_cursor(tmp_path: Path) -> None:
     board, server = _inproc(tmp_path)
-    rid = board.open_room(title="t", topic="x", participants=["a", "b"])["room_id"]
+    rid = board.open_room(title="t", topic="x", participants=_PAIR)["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "A"}])
     receipt = board.post(room_id=rid, participant_id="b", items=[{"body": "B1"}, {"body": "B2"}])
     args = {"room_id": rid, "participant_id": "b"}
@@ -389,7 +408,7 @@ async def test_room_read_wait_open_wakes_on_new_reply_and_closed_returns_now(
 
     monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.05)
     board, server = _inproc(tmp_path)
-    rid = board.open_room(title="t", topic="x", participants=["a", "b"], blind=False)["room_id"]
+    rid = board.open_room(title="t", topic="x", participants=_PAIR, blind=False)["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "A"}])
     cursor = board.read_room(room_id=rid)["seq"]
 
@@ -424,7 +443,7 @@ async def test_bare_pass_wakes_waiter_with_all_done(
 
     monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.05)
     board, server = _inproc(tmp_path)
-    rid = board.open_room(title="t", topic="x", participants=["a", "b"], blind=False)["room_id"]
+    rid = board.open_room(title="t", topic="x", participants=_PAIR, blind=False)["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "A"}], done=True)
     b_args = {"room_id": rid, "participant_id": "b"}
     b_cursor = (await _call(server, {**b_args, "since_seq": 0}))["seq"]
@@ -477,7 +496,7 @@ async def test_blind_room_rounds_converge_on_final_passes(
 
     monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.02)
     board, server = _inproc(tmp_path)
-    rid = board.open_room(title="t", topic="x", participants=["a", "b"])["room_id"]
+    rid = board.open_room(title="t", topic="x", participants=_PAIR)["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "A claim"}])
     board.post(room_id=rid, participant_id="b", items=[{"body": "B claim"}])
 
@@ -519,7 +538,7 @@ async def test_room_read_wait_timeout_is_side_effect_free_and_clamped(
     monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.05)
     monkeypatch.setattr(srv, "MAX_WAIT_SECONDS", 1)
     board, server = _inproc(tmp_path)
-    rid = board.open_room(title="t", topic="x", participants=["a", "b"], blind=False)["room_id"]
+    rid = board.open_room(title="t", topic="x", participants=_PAIR, blind=False)["room_id"]
     cursor = 0
     if with_post:
         board.post(room_id=rid, participant_id="b", items=[{"body": "B"}])
@@ -553,7 +572,7 @@ async def test_room_read_wait_is_cancellable(
 
     monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.05)
     board, server = _inproc(tmp_path)
-    rid = board.open_room(title="t", topic="x", participants=["a", "b"])["room_id"]
+    rid = board.open_room(title="t", topic="x", participants=_PAIR)["room_id"]
     task = asyncio.create_task(_call(server, {"room_id": rid, "wait_seconds": 30}))
     await asyncio.sleep(0.2)
     task.cancel()

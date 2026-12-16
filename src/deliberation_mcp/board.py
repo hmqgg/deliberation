@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from deliberation_mcp import stats
 from deliberation_mcp.db import default_db_path, init_schema, transaction
@@ -19,6 +19,12 @@ from deliberation_mcp.db import default_db_path, init_schema, transaction
 RoomPhase = Literal["blind", "open", "closed"]
 ReplyStance = Literal["comment", "agree", "challenge", "refine", "question", "withdraw", "merge_into"]
 PointStatus = Literal["open", "agreed", "contested", "withdrawn", "merged"]
+
+_NATO_CALLSIGNS = (
+    "ALFA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT", "GOLF", "HOTEL", "INDIA",
+    "JULIETT", "KILO", "LIMA", "MIKE", "NOVEMBER", "OSCAR", "PAPA", "QUEBEC", "ROMEO",
+    "SIERRA", "TANGO", "UNIFORM", "VICTOR", "WHISKEY", "X-RAY", "YANKEE", "ZULU",
+)
 
 
 class BoardError(ValueError):
@@ -42,22 +48,13 @@ def _parse_input[T: BaseModel](model: type[T], value: object) -> T:
 class ParticipantInput(BaseModel):
     """Participant metadata registered when opening a room."""
 
-    id: str = Field(description="Unique participant ID.")
-    model: str = Field(default="", description="Optional model name (revealed on close).")
+    model_config = ConfigDict(str_strip_whitespace=True, revalidate_instances="always")
+
+    model: str = Field(min_length=1, description="Model ID for the leaderboard.")
+    id: str | None = Field(
+        default=None, min_length=1, description="Omit for a random NATO callsign. IDs must be unique ignoring case."
+    )
     effort: str = Field(default="", description="Optional reasoning effort label.")
-
-    @field_validator("id")
-    @classmethod
-    def _non_empty_id(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("participant.id must not be empty")
-        return cleaned
-
-    @field_validator("model", "effort")
-    @classmethod
-    def _trim(cls, value: str) -> str:
-        return value.strip()
 
     @model_validator(mode="after")
     def _normalize_model_effort(self) -> Self:
@@ -131,6 +128,45 @@ class ReplyItem(BaseModel):
 
 def _seat_label(index: int) -> str:
     return f"Seat-{chr(ord('A') + index)}" if index < 26 else f"Seat-{index + 1}"
+
+
+def _assign_participants(
+    specs: Sequence[ParticipantInput], *, anonymous: bool
+) -> list[dict[str, str]]:
+    # Reserve all custom IDs first. The viewer displays them in uppercase.
+    reserved: set[str] = set()
+    for spec in specs:
+        if spec.id is None:
+            continue
+        key = spec.id.upper()
+        if key in reserved:
+            raise BoardError("DUPLICATE_PARTICIPANT", f"Duplicate participant '{spec.id}'.")
+        reserved.add(key)
+
+    pool = [name for name in _NATO_CALLSIGNS if name not in reserved]
+    needed = len(specs) - len(reserved)
+    if needed > len(pool):
+        extra = needed - len(pool)
+        raise BoardError(
+            "CALLSIGN_POOL_EXHAUSTED",
+            f"Only {len(pool)} callsigns available. Supply {extra} more custom "
+            f"{'ID' if extra == 1 else 'IDs'} outside the NATO alphabet.",
+        )
+    rng = random.SystemRandom()
+    callsigns = iter(rng.sample(pool, needed))
+    # Shuffle seat labels independently, keeping the dispatch roster in request order.
+    seats = [_seat_label(i) for i in range(len(specs))]
+    if anonymous:
+        rng.shuffle(seats)
+    return [
+        {
+            "participant_id": spec.id or next(callsigns),
+            "seat": seat,
+            "model": spec.model,
+            "effort": spec.effort,
+        }
+        for spec, seat in zip(specs, seats, strict=True)
+    ]
 
 
 def _auto_title(body: str, title: str = "") -> str:
@@ -606,7 +642,7 @@ class DiscussionBoard:
         *,
         title: str,
         topic: str,
-        participants: Sequence[str | ParticipantInput | Mapping[str, Any]],
+        participants: Sequence[ParticipantInput | Mapping[str, Any]],
         blind: bool = True,
         anonymous: bool = True,
         guidelines: str = "",
@@ -619,25 +655,14 @@ class DiscussionBoard:
         if not clean_topic:
             raise BoardError("INVALID_INPUT", "topic must not be empty.")
 
-        parsed: list[ParticipantInput] = []
-        seen: set[str] = set()
-        for raw in participants:
-            spec = _parse_input(ParticipantInput, {"id": raw} if isinstance(raw, str) else raw)
-            if spec.id in seen:
-                raise BoardError("DUPLICATE_PARTICIPANT", f"Duplicate participant '{spec.id}'.")
-            seen.add(spec.id)
-            parsed.append(spec)
+        parsed = [_parse_input(ParticipantInput, raw) for raw in participants]
         if len(parsed) < 2:
             raise BoardError("INSUFFICIENT_PARTICIPANTS", "At least 2 participants are required.")
+        assigned = _assign_participants(parsed, anonymous=anonymous)
 
         room_id = f"rm_{secrets.token_hex(6)}"
         now = time.time()
         phase: RoomPhase = "blind" if blind else "open"
-
-        ordered = list(parsed)
-        if anonymous:
-            random.SystemRandom().shuffle(ordered)
-        assigned = [(spec, _seat_label(idx)) for idx, spec in enumerate(ordered)]
 
         with transaction(self.db_path, write=True) as conn:
             conn.execute(
@@ -660,14 +685,13 @@ class DiscussionBoard:
                     None if blind else now,
                 ),
             )
-            for spec, seat in assigned:
-                conn.execute(
-                    """
-                    INSERT INTO participants (room_id, participant_id, seat, model, effort)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (room_id, spec.id, seat, spec.model, spec.effort),
-                )
+            conn.executemany(
+                """
+                INSERT INTO participants (room_id, participant_id, seat, model, effort)
+                VALUES (:room_id, :participant_id, :seat, :model, :effort)
+                """,
+                ({"room_id": room_id, **participant} for participant in assigned),
+            )
 
         return {
             "room_id": room_id,
@@ -675,15 +699,7 @@ class DiscussionBoard:
             "phase": phase,
             "blind": blind,
             "anonymous": anonymous,
-            "participants": [
-                {
-                    "participant_id": spec.id,
-                    "seat": seat,
-                    "model": spec.model,
-                    "effort": spec.effort,
-                }
-                for spec, seat in sorted(assigned, key=lambda x: x[1])
-            ],
+            "participants": assigned,
         }
 
     def list_rooms(self, *, limit: int = 20) -> list[dict[str, Any]]:

@@ -278,10 +278,9 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
         }
         ident: dict[str, tuple[str, str]] = {}
         for pid, part in participants.items():
-            raw_model, raw_effort = normalize_model_effort(
+            model, raw_effort = normalize_model_effort(
                 str(part["model"] or ""), str(part["effort"] or "")
             )
-            model = raw_model or pid
             effort = raw_effort.lower() or "default"
             ident[pid] = (model, effort)
             if part["excluded_at"] is None:
@@ -395,7 +394,9 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
 
     grouped: dict[str, list[dict[str, Any]]] = {}
     for b in buckets.values():
-        grouped.setdefault(str(b["model"]), []).append(b)
+        # Legacy seats without a model count toward board totals only.
+        if b["model"]:
+            grouped.setdefault(str(b["model"]), []).append(b)
 
     models_out: list[dict[str, Any]] = []
     for model_name, model_buckets in grouped.items():
@@ -462,7 +463,7 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
         )
     )
 
-    overall = {key: sum(m[key] for m in models_out) for key in _COUNTS}
+    overall = {key: sum(b[key] for b in buckets.values()) for key in _COUNTS}
     reviewed = overall["reviewed_points"]
     points = overall["total_points"]
     disputed = overall["contested_points"] + overall["withdrawn_points"]

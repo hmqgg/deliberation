@@ -52,24 +52,32 @@ The service is designed for one trusted local user and has no authentication. Bi
 
 ### Try a two-seat room
 
-Use these tool calls in your connected client. Pass the `room_id` from the first result wherever `rid` appears. The returned `board_url` opens the read-only progress view.
+Choose the models before opening the room. Each participant must be an object with a nonblank `model`. Use the model ID you will dispatch and, if known, its `effort`. Plain strings and ID-only objects are rejected before a room is created.
+
+Omit `id` to draw a random [NATO callsign](https://nato.int/en/about-us/nato-history/history-by-theme/symbols-of-nato/nato-phonetic-alphabet) such as `ECHO`. To supply your own ID, use e.g. `{"id":"amy","model":"model-a"}`. IDs are unique within a room ignoring case. Custom IDs are reserved first. If the 26 callsigns run out, supply additional custom IDs outside the alphabet.
+
+`room_open` returns `participants` in **input order**, even when two seats use the same model. Use each returned `participant_id` exactly as given. Anonymous seat labels are shuffled independently. The returned `board_url` opens the read-only progress view.
 
 ```text
-room_open(title="Meeting notes", topic="Choose a file format", participants=["amy", "ben"])
-room_read(room_id=rid, participant_id="amy")
-room_post(room_id=rid, participant_id="amy", items=[{"body":"Use Markdown."}], client_msg_id="amy-1")
-room_read(room_id=rid, participant_id="ben")
-room_post(room_id=rid, participant_id="ben", items=[], client_msg_id="ben-1")
-room_read(room_id=rid, participant_id="ben", since_seq=0)
-room_reply(room_id=rid, participant_id="ben", replies=[{"target_id":"P1","stance":"agree","body":"Easy to edit."}], done=true, client_msg_id="ben-2")
-room_read(room_id=rid, participant_id="amy", since_seq=0)
-room_reply(room_id=rid, participant_id="amy", done=true, client_msg_id="amy-2")
+room = room_open(title="Meeting notes", topic="Choose a file format",
+                 participants=[{"model":"model-a","effort":"high"}, {"model":"model-b"}])
+rid = room.room_id
+first = room.participants[0].participant_id
+second = room.participants[1].participant_id
+room_read(room_id=rid, participant_id=first)
+room_post(room_id=rid, participant_id=first, items=[{"body":"Use Markdown."}], client_msg_id="first-1")
+room_read(room_id=rid, participant_id=second)
+room_post(room_id=rid, participant_id=second, items=[], client_msg_id="second-1")
+room_read(room_id=rid, participant_id=second, since_seq=0)
+room_reply(room_id=rid, participant_id=second, replies=[{"target_id":"P1","stance":"agree","body":"Easy to edit."}], done=true, client_msg_id="second-2")
+room_read(room_id=rid, participant_id=first, since_seq=0)
+room_reply(room_id=rid, participant_id=first, done=true, client_msg_id="first-2")
 room_close(room_id=rid, decision="Use Markdown.")
 ```
 
-Ben's empty blind submission unlocks the board. The close result includes the decision, identities and a Markdown digest. With separate agents, keep each seat in the same session through both rounds. Use `room_read(wait_seconds=45)` to wait for news, advance the cursor only from a consumed read, and retry a lost write with its original `client_msg_id`. [Orchestrator guide](skills/deliberation-orchestrator/SKILL.md)
+The second seat's empty blind submission unlocks the board. The close result includes the decision, identities and a Markdown digest. With separate agents, keep each seat in the same session through both rounds. Use `room_read(wait_seconds=45)` to wait for news, advance the cursor only from a consumed read, and retry a lost write with its original `client_msg_id`. [Orchestrator guide](skills/deliberation-orchestrator/SKILL.md)
 
-## Core Design (v1.0.0)
+## Core Design (v2.0.0)
 
 - **Shared SQLite WAL Blackboard**: Runs over `stdio` and shares state across cross-provider agents via `~/.deliberation-mcp/rooms.db` (zero config, process-safe cold start).
 - **Optional Blind First Round (`blind=True` default)**: Seals initial posts until all seats submit (auto-unlocks atomically) to prevent fast models from anchoring slower ones; pass `blind=False` for immediate open discussion.
@@ -85,7 +93,7 @@ Ben's empty blind submission unlocks the board. The close result includes the de
 
 | Tool | Purpose |
 |---|---|
-| `room_open` | Open a room (`blind=True`, `anonymous=True` by default, optional `guidelines`); returns `room_id` & `board_url` |
+| `room_open` | Open a room with a `model` per participant and optional `id` and `effort`. Returns `room_id`, `board_url` and assigned IDs in input order. |
 | `room_read` | Read topic/guidelines/board, record live presence, fetch inline deltas with `since_seq`, or optionally wait for news with `wait_seconds` (default `0`, max `45`) |
 | `room_post` | Post 0..N Markdown points (commits blind round & auto-unlocks when all submit; adds points when open) |
 | `room_reply` | Batch threaded replies (`comment` / `agree` / `challenge` / `refine` / `question` / `withdraw` / `merge_into`) and/or mark `done=True` (read everything, nothing more for now: another seat's new entry clears it, and it counts only after you read the newest peer entry) |
@@ -106,6 +114,8 @@ Ben's empty blind submission unlocks the board. The close result includes the de
 | `DELIBERATION_VIEWER_IDLE_SECONDS` | `1800` | Idle timeout for `deliberation-ui` and the auto-started viewer. For `deliberation-mcp --http`, use `--idle-seconds` (default `0`, runs indefinitely). |
 
 ## Reading the results
+
+The leaderboard groups seats by the registered model ID, with a breakdown by effort. Points from legacy seats missing a model still count toward overall totals. Their callsigns never appear as models.
 
 The board shows each point's supporting votes out of active seats and the number of open questions. A point can have `status="agreed"` as soon as a peer supports it. The room's convergence percentage counts active points with support from every active seat and zero open questions. Withdrawn and merged points contribute no votes to this percentage.
 

@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
 from pathlib import Path
+from string import ascii_uppercase
 
 import pytest
 
@@ -26,13 +27,99 @@ def _board(tmp_path: Path) -> DiscussionBoard:
     return DiscussionBoard(tmp_path / "board.db")
 
 
+def _participants(*ids: str) -> list[ParticipantInput]:
+    return [ParticipantInput(id=pid, model=f"model-{pid}") for pid in ids]
+
+
+@pytest.mark.parametrize("bad", [{"id": "pine"}, {"model": ""}, {"model": " \t "}, {"model": None}, "pine"])
+def test_every_participant_needs_a_model_before_room_creation(tmp_path: Path, bad: object) -> None:
+    board = _board(tmp_path)
+    with pytest.raises(BoardError, match="INVALID_INPUT"):
+        board.open_room(title="Review", topic="Missing model", participants=[{"id": "a", "model": "m"}, bad])
+    assert board.list_rooms() == []
+
+
+def test_callsigns_are_reserved_before_the_draw_and_unique_within_the_room(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    open_room = partial(board.open_room, title="Review", topic="Calls", anonymous=False)
+    auto = ParticipantInput(model="same")
+    reserved = [{"id": " eChO ", "model": "other"}, {"id": "custom", "model": "same"}]
+    with pytest.raises(BoardError, match="DUPLICATE_PARTICIPANT"):
+        open_room(participants=[*reserved, {"id": "ECHO", "model": "third"}])
+    with pytest.raises(BoardError, match="CALLSIGN_POOL_EXHAUSTED"):
+        open_room(participants=[auto] * 26 + reserved)
+    assert board.list_rooms() == []
+
+    result = open_room(participants=[auto] * 25 + reserved)["participants"]
+    ids = [p["participant_id"] for p in result]
+    assert ids[-2:] == ["eChO", "custom"]
+    assert len(set(ids[:25])) == 25
+    assert {name[0] for name in ids[:25]} == set(ascii_uppercase) - {"E"}
+    assert {"ALFA", "JULIETT", "X-RAY"} <= set(ids)
+    assert result[0]["seat"] == "Seat-A" and result[-1]["seat"] == "Seat-27"
+    assert auto.id is None
+
+
+def test_room_open_keeps_input_order_when_anonymous_seats_shuffle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board = _board(tmp_path)
+    monkeypatch.setattr(
+        "deliberation_mcp.board.random.SystemRandom.shuffle", lambda self, seq: seq.reverse()
+    )
+    opened = board.open_room(
+        title="Review",
+        topic="Two runs of one model",
+        participants=[
+            {"model": " same ", "effort": " high "},
+            {"model": "same"},
+            {"model": "other", "id": "mine"},
+        ],
+    )
+    rid = opened["room_id"]
+    roster = opened["participants"]
+    assert [(p["model"], p["effort"], p["seat"]) for p in roster] == [
+        ("same", "high", "Seat-C"), ("same", "", "Seat-B"), ("other", "", "Seat-A")
+    ]
+    assert roster[-1]["participant_id"] == "mine"
+    for p in roster:
+        pid = p["participant_id"]
+        blind = board.read_room(room_id=rid, participant_id=pid)
+        assert blind["your_seat"] == p["seat"]
+        assert all(not row["participant_id"] and not row["model"] for row in blind["participants"])
+        board.post(room_id=rid, participant_id=pid, items=[{"body": "Point"}])
+    discussion = board.read_room(room_id=rid)
+    assert all({"participant_id", "model", "effort"}.isdisjoint(p["author"]) for p in discussion["points"])
+    closed = board.close_room(room_id=rid)
+    by_id = {p["participant_id"]: p for p in closed["participants"]}
+    for p in roster:
+        assert p.items() <= by_id[p["participant_id"]].items()
+    models = {m["model"]: m for m in board.get_model_stats()["models"]}
+    assert set(models) == {"same", "other"}
+    assert models["same"]["total_points"] == 2
+    assert models["same"]["rooms_participated"] == 1
+
+
+def test_legacy_missing_model_never_ranks_a_callsign(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Old", topic="Legacy", participants=_participants("pine", "willow"))["room_id"]
+    for pid in ("pine", "willow"):
+        board.post(room_id=rid, participant_id=pid, items=[{"body": "Idea"}])
+    board.close_room(room_id=rid)
+    with db.transaction(board.db_path) as conn:
+        conn.execute("UPDATE participants SET model=' ' WHERE room_id=? AND participant_id='pine'", (rid,))
+    stats = board.get_model_stats()
+    assert stats["total_points"] == 2
+    assert [(m["model"], m["total_points"]) for m in stats["models"]] == [("model-willow", 1)]
+
+
 def test_invalid_inputs_identify_the_field_even_on_retry(tmp_path: Path) -> None:
     board = _board(tmp_path)
     open_room = partial(board.open_room, title="Inputs", topic="Validation", blind=False)
     with pytest.raises(BoardError, match=r"INVALID_INPUT: .*id"):
-        open_room(participants=["a", " "])
+        open_room(participants=[{"model": "first"}, {"id": " ", "model": "second"}])
 
-    rid = open_room(participants=["a", "b"])["room_id"]
+    rid = open_room(participants=_participants("a", "b"))["room_id"]
     post = partial(board.post, room_id=rid, participant_id="a", client_msg_id="post")
     reply = partial(board.reply, room_id=rid, participant_id="b", client_msg_id="reply")
     post(items=[{"body": "Point"}])
@@ -127,7 +214,7 @@ def test_open_mode_and_non_anonymous_options(tmp_path: Path) -> None:
     created = board.open_room(
         title="Quick Q&A",
         topic="Should we split viewer.py?",
-        participants=["alice", "bob"],
+        participants=_participants("alice", "bob"),
         blind=False,
         anonymous=False,
     )
@@ -150,7 +237,7 @@ def test_c7_coauthor_later_challenge_never_shows_unanimous(tmp_path: Path) -> No
     rid = board.open_room(
         title="Stance truthfulness",
         topic="Check latest stance vs historical blind hits.",
-        participants=["a", "b", "c"],
+        participants=_participants("a", "b", "c"),
         anonymous=False,
     )["room_id"]
 
@@ -187,8 +274,8 @@ def test_c7_coauthor_later_challenge_never_shows_unanimous(tmp_path: Path) -> No
     assert after["independent_blind_hits"] == 2  # Provenance preserved
     assert len(after["stances"]["agree"]) == 2
     assert len(after["stances"]["challenge"]) == 1
-    assert any("[b]" in lbl for lbl in after["stances"]["challenge"])
-    assert not any("[b]" in lbl for lbl in after["stances"]["agree"])
+    assert any("[b (model-b)]" in lbl for lbl in after["stances"]["challenge"])
+    assert not any("[b (model-b)]" in lbl for lbl in after["stances"]["agree"])
 
 
 def test_c28_merge_cannot_launder_active_challenge(tmp_path: Path) -> None:
@@ -197,7 +284,7 @@ def test_c28_merge_cannot_launder_active_challenge(tmp_path: Path) -> None:
     rid = board.open_room(
         title="Merge provenance",
         topic="Check challenge carry-over on merge.",
-        participants=["a", "b", "c"],
+        participants=_participants("a", "b", "c"),
         anonymous=False,
     )["room_id"]
 
@@ -220,14 +307,14 @@ def test_c28_merge_cannot_launder_active_challenge(tmp_path: Path) -> None:
     pts = {p["id"]: p for p in board.read_room(room_id=rid)["points"]}
     assert pts["P2"]["status"] == "merged"
     assert pts["P1"]["status"] == "contested"
-    assert any("[c]" in lbl for lbl in pts["P1"]["stances"]["challenge"])
+    assert any("[c (model-c)]" in lbl for lbl in pts["P1"]["stances"]["challenge"])
     assert any(r.get("from_point_id") == "P2" for r in pts["P1"]["replies"])
 
 
 def test_canonical_author_must_withdraw_on_the_canonical_point(tmp_path: Path) -> None:
     board = _board(tmp_path)
     rid = board.open_room(
-        title="Withdraw", topic="Merge", participants=["a", "b"], blind=False
+        title="Withdraw", topic="Merge", participants=_participants("a", "b"), blind=False
     )["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "Main point"}])
     board.post(room_id=rid, participant_id="b", items=[{"body": "Related point"}])
@@ -253,7 +340,7 @@ def test_canonical_author_must_withdraw_on_the_canonical_point(tmp_path: Path) -
 
 def test_canonical_author_challenge_before_and_after_merge(tmp_path: Path) -> None:
     board = _board(tmp_path)
-    rid = board.open_room(title="Merge", topic="History", participants=["a", "b"], blind=False)["room_id"]
+    rid = board.open_room(title="Merge", topic="History", participants=_participants("a", "b"), blind=False)["room_id"]
     for seat in ("a", "b"):
         board.post(room_id=rid, participant_id=seat, items=[{"body": seat}])
     reply = partial(board.reply, room_id=rid)
@@ -267,7 +354,7 @@ def test_canonical_author_challenge_before_and_after_merge(tmp_path: Path) -> No
     main = board.read_room(room_id=rid)["points"][0]
     assert main["status"] == "agreed" and len(main["stances"]["agree"]) == 2
     board.close_room(room_id=rid)
-    author = next(m for m in board.get_model_stats()["models"] if m["model"] == "a")
+    author = next(m for m in board.get_model_stats()["models"] if m["model"] == "model-a")
     assert author["challenges_issued"] == author["challenge_replies_issued"] == 1
     assert author["challenges_upheld"] == 0
 
@@ -282,7 +369,7 @@ def test_merge_validation_uses_latest_target(tmp_path: Path, monkeypatch: pytest
         return conn
 
     monkeypatch.setattr(db, "connect_sqlite", reverse_order)
-    rid = board.open_room(title="Merge", topic="Retarget", participants=["a", "b"], blind=False)["room_id"]
+    rid = board.open_room(title="Merge", topic="Retarget", participants=_participants("a", "b"), blind=False)["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": body} for body in ("One", "Two", "Three")])
 
     def merge(child: str, target: str) -> None:
@@ -303,7 +390,7 @@ def test_incremental_read_includes_canonical_target_after_merge_and_child_replie
     rid = board.open_room(
         title="Merge deltas",
         topic="Canonical target must appear in changed_points.",
-        participants=["a", "b", "c"],
+        participants=_participants("a", "b", "c"),
         anonymous=False,
     )["room_id"]
     board.post(room_id=rid, participant_id="a", items=[PostItem(body="Point A")])
@@ -346,7 +433,7 @@ def test_incremental_read_includes_canonical_target_after_merge_and_child_replie
     delta = board.read_room(room_id=rid, since_seq=cursor)
     changed = {p["id"]: p for p in delta["changed_points"]}
     assert changed["P1"]["status"] == "contested"
-    assert any("[c]" in lbl for lbl in changed["P1"]["stances"]["challenge"])
+    assert any("[c (model-c)]" in lbl for lbl in changed["P1"]["stances"]["challenge"])
     assert changed["P1"]["updated_seq"] == delta["seq"]
 
 
@@ -355,7 +442,7 @@ def test_merged_child_mentions_reach_its_author_and_the_canonical_author(tmp_pat
     authors = ["a", "b", "c"]
     participants = [*authors, "supporter", "reviewer"]
     rid = board.open_room(
-        title="Mentions", topic="Merge chain", participants=participants, blind=False
+        title="Mentions", topic="Merge chain", participants=_participants(*participants), blind=False
     )["room_id"]
     for author in authors:
         board.post(room_id=rid, participant_id=author, items=[{"body": f"Point from {author}"}])
@@ -387,7 +474,7 @@ def test_c9_incremental_read_inline_replies_unread_and_cursor_reset(tmp_path: Pa
     rid = board.open_room(
         title="Delta reads",
         topic="Test inline incremental reads.",
-        participants=["a", "b"],
+        participants=_participants("a", "b"),
         anonymous=False,
     )["room_id"]
 
@@ -440,7 +527,7 @@ def test_c9_incremental_read_inline_replies_unread_and_cursor_reset(tmp_path: Pa
 def test_closed_room_resets_stale_cursors_on_close_and_retag(tmp_path: Path, blind: bool) -> None:
     board = _board(tmp_path)
     rid = board.open_room(
-        title="Close", topic="Final view", participants=["a", "b"], blind=blind
+        title="Close", topic="Final view", participants=_participants("a", "b"), blind=blind
     )["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "Tagged"}, {"body": "Untagged"}])
     read = partial(board.read_room, room_id=rid, participant_id="b")
@@ -551,7 +638,7 @@ def test_idempotency_withdraw_unlock_and_concise_close(tmp_path: Path) -> None:
 def test_post_receipts_match_literal_keys(tmp_path: Path, other_key: str) -> None:
     board = _board(tmp_path)
     rid = board.open_room(
-        title="Keys", topic="Retries", participants=["a", "b"], blind=False
+        title="Keys", topic="Retries", participants=_participants("a", "b"), blind=False
     )["room_id"]
     post = partial(board.post, room_id=rid, participant_id="a")
     items = [PostItem(body="First"), PostItem(body="Second")]
@@ -566,7 +653,7 @@ def test_post_receipts_match_literal_keys(tmp_path: Path, other_key: str) -> Non
 def test_empty_receipts_across_auto_unlock_and_later_submissions(tmp_path: Path) -> None:
     board = _board(tmp_path)
     rid = board.open_room(
-        title="Empty submissions", topic="Retries", participants=["a", "b"]
+        title="Empty submissions", topic="Retries", participants=_participants("a", "b")
     )["room_id"]
     post = partial(board.post, room_id=rid, items=[], client_msg_id="round")
     first = post(participant_id="a")
@@ -591,7 +678,7 @@ def test_empty_receipts_across_auto_unlock_and_later_submissions(tmp_path: Path)
 
 def test_new_entries_clear_peer_done_but_bare_passes_do_not(tmp_path: Path) -> None:
     board = _board(tmp_path)
-    rid = board.open_room(title="Done", topic="Quiescence", participants=["a", "b"], blind=False)["room_id"]
+    rid = board.open_room(title="Done", topic="Quiescence", participants=_participants("a", "b"), blind=False)["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "A point"}])
     for seat in ("a", "b"):
         board.read_room(room_id=rid, participant_id=seat)
@@ -621,7 +708,7 @@ def test_new_entries_clear_peer_done_but_bare_passes_do_not(tmp_path: Path) -> N
 
 def test_done_counts_only_after_reading_the_newest_peer_entry(tmp_path: Path) -> None:
     board = _board(tmp_path)
-    rid = board.open_room(title="Done", topic="Stale passes", participants=["a", "b"], blind=False)["room_id"]
+    rid = board.open_room(title="Done", topic="Stale passes", participants=_participants("a", "b"), blind=False)["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "A point"}])
 
     # b replies without reading: the reply lands but done=True does not count.
@@ -658,7 +745,7 @@ def test_done_counts_only_after_reading_the_newest_peer_entry(tmp_path: Path) ->
 def test_receipt_failure_rolls_back_the_post(tmp_path: Path) -> None:
     board = _board(tmp_path)
     rid = board.open_room(
-        title="Receipts", topic="Atomic writes", participants=["a", "b"], blind=False
+        title="Receipts", topic="Atomic writes", participants=_participants("a", "b"), blind=False
     )["room_id"]
     post = partial(board.post, room_id=rid, participant_id="a", items=[PostItem(body="One")])
     with closing(sqlite3.connect(board.db_path)) as conn:
@@ -947,7 +1034,7 @@ def test_merged_child_stats_follow_settlement(
 ) -> None:
     board = _board(tmp_path)
     rid = board.open_room(
-        title="Merge", topic="Settlement", participants=["main", "child", "peer"]
+        title="Merge", topic="Settlement", participants=_participants("main", "child", "peer")
     )["room_id"]
     post = partial(board.post, room_id=rid)
     post(participant_id="main", items=[{"body": "Main finding"}])
@@ -962,7 +1049,7 @@ def test_merged_child_stats_follow_settlement(
     board.close_room(room_id=rid, point_tags={error_point: ["factual_error"]} if error_point else None)
 
     stats = board.get_model_stats()
-    child = next(m for m in stats["models"] if m["model"] == "child")
+    child = next(m for m in stats["models"] if m["model"] == "model-child")
     outcomes = ("reviewed_points", "agreed_points", "contested_points", "withdrawn_points")
     assert tuple(child[field] for field in (*outcomes, "blind_matched_points")) == expected
     assert child["blind_hits"] == child["blind_matched_points"]
@@ -973,7 +1060,7 @@ def test_merged_child_stats_follow_settlement(
 def test_independent_blind_drafts_merged_into_open_syntheses(tmp_path: Path) -> None:
     board = _board(tmp_path)
     rid = board.open_room(
-        title="Blind drafts", topic="Synthesis", participants=["alice", "bob", "editor"]
+        title="Blind drafts", topic="Synthesis", participants=_participants("alice", "bob", "editor")
     )["room_id"]
     post = partial(board.post, room_id=rid)
     post(participant_id="alice", items=[{"body": "Shared A"}, {"body": "Solo B"}])
@@ -994,7 +1081,7 @@ def test_independent_blind_drafts_merged_into_open_syntheses(tmp_path: Path) -> 
         m["model"]: (m["blind_points"], m["blind_matched_points"], m["blind_hits"])
         for m in board.get_model_stats()["models"]
     }
-    assert counts == {"alice": (2, 1, 1), "bob": (1, 1, 1), "editor": (0, 0, 0)}
+    assert counts == {"model-alice": (2, 1, 1), "model-bob": (1, 1, 1), "model-editor": (0, 0, 0)}
 
 
 @pytest.mark.parametrize(
@@ -1004,7 +1091,7 @@ def test_blind_draft_merged_into_own_synthesis(
     tmp_path: Path, withdraw: str | None, error: str | None
 ) -> None:
     board = _board(tmp_path)
-    rid = board.open_room(title="Blind drafts", topic="Synthesis", participants=["a", "b"])["room_id"]
+    rid = board.open_room(title="Blind drafts", topic="Synthesis", participants=_participants("a", "b"))["room_id"]
     post = partial(board.post, room_id=rid)
     post(participant_id="a", items=[{"body": "Draft A"}])
     post(participant_id="b", items=[{"body": "Draft B"}])
@@ -1017,19 +1104,19 @@ def test_blind_draft_merged_into_own_synthesis(
         reply(participant_id=seat, replies=[merge])
     board.close_room(room_id=rid, point_tags={error: ["factual_error"]} if error else None)
     models = {m["model"]: m for m in board.get_model_stats()["models"]}
-    a = models["a"]
+    a = models["model-a"]
     assert a["blind_points"] == 1
     assert a["blind_hits"] == a["blind_matched_points"] == int(not withdraw and not error)
     assert a["reviewed_points"] == a["peer_agrees_possible"] == 1
     assert a["peer_agrees_received"] == a["agreed_points"] == int("P3" not in (withdraw, error))
     if not withdraw and not error:
-        assert models["b"]["blind_hits"] == models["b"]["blind_matched_points"] == 1
+        assert models["model-b"]["blind_hits"] == models["model-b"]["blind_matched_points"] == 1
 
 
 def test_challenge_changed_to_question_before_withdrawal(tmp_path: Path) -> None:
     board = _board(tmp_path)
     rid = board.open_room(
-        title="Withdrawal", topic="Latest stance", participants=["author", "peer"], blind=False
+        title="Withdrawal", topic="Latest stance", participants=_participants("author", "peer"), blind=False
     )["room_id"]
     board.post(room_id=rid, participant_id="author", items=[{"body": "Finding"}, {"body": "Duplicate"}])
     reply = partial(board.reply, room_id=rid)
@@ -1047,7 +1134,7 @@ def test_challenge_changed_to_question_before_withdrawal(tmp_path: Path) -> None
     )
     reply(participant_id="author", replies=[{"target_id": "P1", "stance": "withdraw", "body": "Retracted"}])
     board.close_room(room_id=rid)
-    peer = next(m for m in board.get_model_stats()["models"] if m["model"] == "peer")
+    peer = next(m for m in board.get_model_stats()["models"] if m["model"] == "model-peer")
     assert (peer["challenge_replies_issued"], peer["challenges_issued"], peer["challenges_upheld"]) == (2, 1, 0)
 
 
@@ -1136,7 +1223,7 @@ def test_semantic_preset_tags_drive_factual_error_upheld_and_blind_overlap(tmp_p
 
 def test_legacy_actions_survive_reads_until_the_next_write(tmp_path: Path) -> None:
     board = _board(tmp_path)
-    rid = board.open_room(title="Actions", topic="Resume", participants=["a", "b"], blind=False)["room_id"]
+    rid = board.open_room(title="Actions", topic="Resume", participants=_participants("a", "b"), blind=False)["room_id"]
     legacy = "已交盲审（1 条）"
     with closing(sqlite3.connect(board.db_path)) as conn:
         conn.execute("UPDATE participants SET last_action = ? WHERE room_id = ?", (legacy, rid))
@@ -1155,7 +1242,7 @@ def test_legacy_actions_survive_reads_until_the_next_write(tmp_path: Path) -> No
 
 def test_historical_tags_count_without_breaking_a_ranking_tie(tmp_path: Path) -> None:
     board = _board(tmp_path)
-    rid = board.open_room(title="Ranking", topic="Equal support", participants=["a", "b"])["room_id"]
+    rid = board.open_room(title="Ranking", topic="Equal support", participants=_participants("a", "b"))["room_id"]
     for seat in ("a", "b"):
         board.post(room_id=rid, participant_id=seat, items=[{"body": seat}])
     for seat, target in (("a", "P2"), ("b", "P1")):
@@ -1163,7 +1250,7 @@ def test_historical_tags_count_without_breaking_a_ranking_tie(tmp_path: Path) ->
                     replies=[{"target_id": target, "stance": "agree", "body": "Yes"}])
     board.close_room(room_id=rid, point_tags={"P1": ["过度设计", "over-defensive", "scope"]})
     a, b = board.get_model_stats(min_sample_threshold=1)["models"]
-    assert (a["model"], b["model"]) == ("a", "b")
+    assert (a["model"], b["model"]) == ("model-a", "model-b")
     assert (a["overreaction_rate"], b["overreaction_rate"]) == (100, 0)
     assert a["tags_received"] == {"过度设计": 1, "over-defensive": 1, "scope": 1}
 
@@ -1452,12 +1539,12 @@ def test_upheld_challenges_survive_agreeing_with_the_correction(
     tmp_path: Path, script: list[tuple[str, str, str]], tags: list[str] | None, upheld: int | None
 ) -> None:
     board = _board(tmp_path)
-    rid = board.open_room(title="Upheld", topic="Credit", participants=["author", "peer", "third"], blind=False)["room_id"]
+    rid = board.open_room(title="Upheld", topic="Credit", participants=_participants("author", "peer", "third"), blind=False)["room_id"]
     board.post(room_id=rid, participant_id="author", items=[{"body": "Claim"}])
     _replies(board, rid, [*script, ("third", "P1", "agree")])
     board.close_room(room_id=rid, point_tags={"P1": tags} if tags else None)
     models = {m["model"]: m for m in board.get_model_stats()["models"]}
-    peer, author = models["peer"], models["author"]
+    peer, author = models["model-peer"], models["model-author"]
     assert (peer["challenges_issued"], peer["challenges_upheld"]) == (int(upheld is not None), upheld or 0)
     refuted = tags is not None or any(st == "withdraw" and seat == "author" for seat, _, st in script)
     # Refuted points earn no peer endorsement, including agreement with the correction.
@@ -1466,7 +1553,7 @@ def test_upheld_challenges_survive_agreeing_with_the_correction(
 
 def test_author_withdrawal_freezes_stances_and_review_status(tmp_path: Path) -> None:
     board = _board(tmp_path)
-    rid = board.open_room(title="Freeze", topic="Terminal", participants=["author", "peer"], blind=False)["room_id"]
+    rid = board.open_room(title="Freeze", topic="Terminal", participants=_participants("author", "peer"), blind=False)["room_id"]
     board.post(room_id=rid, participant_id="author", items=[{"body": "Self-corrected"}, {"body": "Reviewed"}])
     _replies(board, rid, [
         ("peer", "P2", "challenge"), ("author", "P2", "withdraw"), ("peer", "P2", "agree"),
@@ -1477,7 +1564,7 @@ def test_author_withdrawal_freezes_stances_and_review_status(tmp_path: Path) -> 
     assert len(points["P2"]["stances"]["challenge"]) == 1
     assert len(points["P2"]["replies"]) == 3  # Later replies remain readable in the thread.
     board.close_room(room_id=rid)
-    author = next(m for m in board.get_model_stats()["models"] if m["model"] == "author")
+    author = next(m for m in board.get_model_stats()["models"] if m["model"] == "model-author")
     # P1 was withdrawn before any peer review, so only P2 is a reviewed withdrawal.
     assert (author["author_withdrawn_points"], author["reviewed_points"], author["withdrawn_points"]) == (2, 1, 1)
     assert author["peer_agrees_received"] == 0
@@ -1488,7 +1575,7 @@ def test_challenge_on_merged_child_is_upheld_by_child_refutation(
     tmp_path: Path, tagged: str | None, upheld: int
 ) -> None:
     board = _board(tmp_path)
-    rid = board.open_room(title="Child", topic="Merge", participants=["a", "b", "peer"], blind=False)["room_id"]
+    rid = board.open_room(title="Child", topic="Merge", participants=_participants("a", "b", "peer"), blind=False)["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "Canonical"}])
     board.post(room_id=rid, participant_id="b", items=[{"body": "Overstated duplicate"}])
     _replies(board, rid, [("peer", "P2", "challenge"), ("b", "P2", "refine"), ("peer", "P2", "agree")])
@@ -1497,13 +1584,13 @@ def test_challenge_on_merged_child_is_upheld_by_child_refutation(
         replies=[{"target_id": "P2", "stance": "merge_into", "merge_target_id": "P1", "body": "Same"}],
     )
     board.close_room(room_id=rid, point_tags={tagged: ["factual_error"]} if tagged else None)
-    peer = next(m for m in board.get_model_stats()["models"] if m["model"] == "peer")
+    peer = next(m for m in board.get_model_stats()["models"] if m["model"] == "model-peer")
     assert (peer["challenges_issued"], peer["challenges_upheld"]) == (1, upheld)
 
 
 def test_reply_mix_counts_only_replies_to_peers(tmp_path: Path) -> None:
     board = _board(tmp_path)
-    rid = board.open_room(title="Mix", topic="Self replies", participants=["a", "b"], blind=False)["room_id"]
+    rid = board.open_room(title="Mix", topic="Self replies", participants=_participants("a", "b"), blind=False)["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "A1"}, {"body": "A2"}])
     board.post(room_id=rid, participant_id="b", items=[{"body": "B dup of A1"}])
     _replies(board, rid, [
@@ -1518,7 +1605,7 @@ def test_reply_mix_counts_only_replies_to_peers(tmp_path: Path) -> None:
     _replies(board, rid, [("a", "P3", "agree"), ("b", "P1", "agree")])
     board.close_room(room_id=rid)
     models = {m["model"]: m for m in board.get_model_stats()["models"]}
-    a, b = models["a"], models["b"]
+    a, b = models["model-a"], models["model-b"]
     assert (a["replies_total"], a["challenge_replies_issued"], a["agrees_issued"], a["refines_issued"]) == (1, 1, 0, 0)
     assert (a["challenge_rate"], a["agree_rate_given"]) == (100.0, 0.0)
     assert (b["replies_total"], b["refines_issued"], b["agrees_issued"], b["refine_rate"]) == (2, 1, 1, 50.0)
@@ -1526,7 +1613,7 @@ def test_reply_mix_counts_only_replies_to_peers(tmp_path: Path) -> None:
 
 def test_merged_child_author_reply_does_not_land_unrelated_canonical_challenge(tmp_path: Path) -> None:
     board = _board(tmp_path)
-    rid = board.open_room(title="Scoped", topic="Landing", participants=["a", "b", "peer"], blind=False)["room_id"]
+    rid = board.open_room(title="Scoped", topic="Landing", participants=_participants("a", "b", "peer"), blind=False)["room_id"]
     board.post(room_id=rid, participant_id="a", items=[{"body": "Canonical"}])
     board.post(room_id=rid, participant_id="b", items=[{"body": "Child"}])
     # peer challenges P1, b replies on own P2 (unrelated), peer drops P1 challenge before a ever replies;
@@ -1543,5 +1630,5 @@ def test_merged_child_author_reply_does_not_land_unrelated_canonical_challenge(t
     )
     board.close_room(room_id=rid, point_tags={"P1": ["factual_error"], "P2": ["factual_error"]})
     models = {m["model"]: m for m in board.get_model_stats()["models"]}
-    assert (models["peer"]["challenges_issued"], models["peer"]["challenges_upheld"]) == (1, 0)
-    assert (models["a"]["challenges_issued"], models["a"]["challenges_upheld"]) == (1, 1)
+    assert (models["model-peer"]["challenges_issued"], models["model-peer"]["challenges_upheld"]) == (1, 0)
+    assert (models["model-a"]["challenges_issued"], models["model-a"]["challenges_upheld"]) == (1, 1)

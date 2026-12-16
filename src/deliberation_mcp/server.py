@@ -114,12 +114,12 @@ def create_server(
     def room_open(
         title: str,
         topic: str,
-        participants: list[str | ParticipantInput],
+        participants: list[ParticipantInput],
         blind: bool = True,
         anonymous: bool = True,
         guidelines: str = "",
     ) -> dict[str, Any]:
-        """Open a discussion room; returns `room_id`, `participants`, and `board_url`."""
+        """Open a room. Returns `room_id`, `board_url` and `participants` in input order. Use each returned `participant_id` for that seat."""
         created = store.open_room(
             title=title,
             topic=topic,
