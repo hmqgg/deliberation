@@ -9,8 +9,8 @@ description: Lightweight procedure for coordinating heterogeneous LLMs on the de
 
 ## Quick Flow
 
-1. **Open Room**: Finalize the model lineup first. Use the same ordered list for `room_open(title, topic, participants, blind=True, anonymous=True, guidelines="")` and dispatch.
-   - Each participant needs a nonblank `model` ID. Include `effort` when known. Omit `id` for a random NATO callsign or supply a unique custom ID.
+1. **Open Room**: Resolve any pending model choices or substitutions first. Use the same ordered list for `room_open(title, topic, participants, blind=True, anonymous=True, guidelines="")` and dispatch.
+   - Copy each exact dispatch ID, including any version, into `model`. Never use shorthand or placeholders. Include `effort` when known. Omit `id` for a random NATO callsign or supply a unique custom ID.
    - Match the returned `participants` to the input by position, even for repeated models. Pass each agent its exact returned `participant_id`. Anonymous seat labels are shuffled separately.
    - Share `board_url` with the human immediately so they can watch live progress.
    - Pass `blind=False` for immediate open Q&A, or keep `blind=True` (default) for independent first-pass views.

@@ -52,7 +52,9 @@ The service is designed for one trusted local user and has no authentication. Bi
 
 ### Try a two-seat room
 
-Choose the models before opening the room. Each participant must be an object with a nonblank `model`. Use the model ID you will dispatch and, if known, its `effort`. Plain strings and ID-only objects are rejected before a room is created.
+Confirm every model choice before calling `room_open`. If a version or replacement is still undecided, wait. Copy the exact model ID you will dispatch, including any version, into `model`. Never use shorthand or placeholders. The leaderboard groups by the registered IDs and cannot infer later changes.
+
+Each participant must be an object with a nonblank `model`. Supply reasoning strength separately in `effort` when known. The server rejects plain strings and ID-only objects but cannot verify IDs against your provider's catalog.
 
 Omit `id` to draw a random [NATO callsign](https://nato.int/en/about-us/nato-history/history-by-theme/symbols-of-nato/nato-phonetic-alphabet) such as `ECHO`. To supply your own ID, use e.g. `{"id":"amy","model":"model-a"}`. IDs are unique within a room ignoring case. Custom IDs are reserved first. If the 26 callsigns run out, supply additional custom IDs outside the alphabet.
 

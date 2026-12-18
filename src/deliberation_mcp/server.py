@@ -119,7 +119,10 @@ def create_server(
         anonymous: bool = True,
         guidelines: str = "",
     ) -> dict[str, Any]:
-        """Open a room. Returns `room_id`, `board_url` and `participants` in input order. Use each returned `participant_id` for that seat."""
+        """Open a room only after confirming every model ID. The leaderboard groups by the IDs you register.
+
+        Returns `room_id`, `board_url` and `participants` in input order. Use each returned `participant_id` for that seat.
+        """
         created = store.open_room(
             title=title,
             topic=topic,

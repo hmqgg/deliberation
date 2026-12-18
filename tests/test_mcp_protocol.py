@@ -60,9 +60,14 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
             schema_bytes = sum(len(json.dumps(t.input_schema)) for t in tools_resp.tools)
             assert schema_bytes < 8000, f"Schema bloated: {schema_bytes} bytes"
 
-            schema = next(t.input_schema for t in tools_resp.tools if t.name == "room_open")
+            open_tool = next(t for t in tools_resp.tools if t.name == "room_open")
+            assert "model ID" in (open_tool.description or "")
+            schema = open_tool.input_schema
             assert schema["properties"]["participants"]["items"] == {"$ref": "#/$defs/ParticipantInput"}
-            assert schema["$defs"]["ParticipantInput"]["required"] == ["model"]
+            participant = schema["$defs"]["ParticipantInput"]
+            assert participant["required"] == ["model"]
+            model_help = participant["properties"]["model"]["description"].lower()
+            assert "dispatch" in model_help and "shorthand" in model_help and "placeholder" in model_help
             for participants in (
                 ["pine", "willow"],
                 [{"id": "birch", "model": "claude-opus-5-5"}, "pine", "willow"],

@@ -50,7 +50,10 @@ class ParticipantInput(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True, revalidate_instances="always")
 
-    model: str = Field(min_length=1, description="Model ID for the leaderboard.")
+    model: str = Field(
+        min_length=1,
+        description="Exact model ID used for dispatch, including any version. No shorthand or placeholders.",
+    )
     id: str | None = Field(
         default=None, min_length=1, description="Omit for a random NATO callsign. IDs must be unique ignoring case."
     )
