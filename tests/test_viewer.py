@@ -80,7 +80,12 @@ def test_viewer_readonly_api_and_live_presence_snapshot(tmp_path: Path) -> None:
         # Both commit -> open, then close -> SSE settles cleanly
         board.post(room_id=rid, participant_id="carbon", items=[PostItem(body="Keep it tiny.")])
         board.post(room_id=rid, participant_id="astra", items=[])
-        board.close_room(room_id=rid, decision="Keep it tiny.")
+        board.reply(room_id=rid, participant_id="astra", replies=[
+            {"target_id": "P1", "stance": "refine", "body": "Drop the extra step."},
+        ])
+        board.close_room(room_id=rid, decision="Keep it tiny.", point_tags={
+            "P1": ["adopted", "corrected_by:R1"],
+        })
 
         activity = client.get(f"/api/rooms/{rid}").json()["recent_activity"]
         assert activity and all("verb" not in event for event in activity)
@@ -88,6 +93,12 @@ def test_viewer_readonly_api_and_live_presence_snapshot(tmp_path: Path) -> None:
         stats_after = client.get("/api/stats").json()
         assert stats_after["rooms_scanned"] == 1
         assert {m["model"] for m in stats_after["models"]} == {"gemini-4-carbon", "gpt-6.2-astra"}
+        models = {m["model"]: m for m in stats_after["models"]}
+        assert stats_after["comparable_rooms"] == 0
+        assert models["gemini-4-carbon"]["relative_support_pp"] is None
+        assert models["gemini-4-carbon"]["adoption_rate"] == 100
+        assert models["gpt-6.2-astra"]["effective_correction_rate"] == 100
+        assert client.get(f"/api/rooms/{rid}").json()["points"][0]["corrected_by"] == ["R1"]
 
         events: list[str] = []
         with client.stream("GET", f"/api/rooms/{rid}/stream") as resp:
@@ -274,7 +285,7 @@ def _check_viewer_js(checks: str) -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_viewer_blind_metrics_and_crowns() -> None:
+def test_viewer_blind_overlap_is_uncrowned_and_only_in_model_details() -> None:
     _check_viewer_js("""
         for (const t of [' BLIND_OVERLAP ', 'blind-overlap', 'Duplicate', '盲审命中', '盲审重叠', '独立盲审'])
           assert.ok(isBlindHit({tags: [t]}), t);
@@ -285,22 +296,28 @@ def test_viewer_blind_metrics_and_crowns() -> None:
         state.stats = {models: []};
         renderStatsView();
         assert.ok($('root').innerHTML.split('<tbody>')[1].includes('已结案房间'));
-        const hit = {blind_points: 1, blind_hits: 2, blind_matched_points: 1, blind_hit_rate: 100};
-        const none = {blind_points: 0, blind_hits: 0, blind_matched_points: 0, blind_hit_rate: null};
-        const a = {model: 'A', ...hit, reasoning_efforts: [
+        const hit = {blind_points: 3, blind_overlap_assessed_points: 2, blind_overlap_points: 1,
+          blind_overlap_rate: 50, blind_hit_rate: 33.3};
+        const none = {blind_points: 1, blind_overlap_assessed_points: 0, blind_overlap_rate: null,
+          blind_hit_rate: 0};
+        const zero = {blind_points: 1, blind_overlap_assessed_points: 1, blind_overlap_rate: 0, blind_overlap_points: 0};
+        const a = {model: 'A', relative_support_pp: 0, ...hit, reasoning_efforts: [
           {reasoning_effort: 'high', ...hit}, {reasoning_effort: 'low', ...none},
         ]};
-        state.stats.models = [a, {model: 'B', ...none}];
-        state.statsExpanded.add('A');
+        state.stats.models = [a, {model: 'B', relative_support_pp: 0, ...zero,
+          reasoning_efforts: [{reasoning_effort: 'max', ...zero}]}];
         renderStatsView();
+        assert.doesNotMatch($('root').innerHTML, /盲审命中率|质疑命中率|独立观点重合率/);
+        $('toggleAllExpBtn').onclick();
         const html = $('root').innerHTML;
-        assert.ok(html.includes('>100%</b><span class="ci-txt">1 / 1 盲审</span>'));
-        assert.ok(html.includes('>100%<span class="ci-txt">1 / 1</span>'));
-        assert.ok(html.includes('>—</b><span>盲审命中率</span>'));
+        assert.equal((html.match(/独立观点重合率/g) || []).length, 2);
+        assert.ok(html.includes('已核对 2 / 3 · 其中 1 条重合（<b>50%</b>）'));
+        assert.ok(html.includes('已核对 1 / 1 · 其中 0 条重合（<b>0%</b>）'));
+        assert.ok(html.includes('— · 1 条盲审观点未核对'));
+        assert.ok(!html.includes('33.3%'));
         assert.ok(!html.includes('class="crown"'));
-        assert.deepEqual([...crownSets([a]).blind], []);
-        assert.deepEqual([...crownSets([a, {...a, model: 'B'}]).blind], []);
-        assert.deepEqual([...crownSets([a, {...a, model: 'B', blind_hit_rate: 0}]).blind], ['A']);
+        assert.ok(!('blind' in crownSets(state.stats.models)));
+        assert.ok(!('upheld' in crownSets(state.stats.models)));
     """)
 
 
@@ -580,6 +597,24 @@ def test_convergence_requires_all_active_votes_and_no_questions() -> None:
     """)
 
 
+def test_viewer_marks_only_the_credited_reply_on_a_merged_thread() -> None:
+    _check_viewer_js("""
+        state.snap = {room_id: 'r', phase: 'closed', participants: [{seat: 'A'}, {seat: 'B'}],
+          points: [
+            {id: 'P1', status: 'contested', replies: [
+              {id: 'R1', stance: 'challenge', body: 'General objection'},
+              {id: 'R2', stance: 'refine', body: 'Correction', from_point_id: 'P2'}
+            ]},
+            {id: 'P2', status: 'merged', merged_into: 'P1', corrected_by: ['R2']},
+          ]};
+        render();
+        const html = $('root').innerHTML;
+        assert.equal((html.match(/有效纠错/g) || []).length, 1);
+        assert.ok(html.includes('>R1</span>') && html.includes('>R2</span>'));
+        assert.ok(html.indexOf('有效纠错') > html.indexOf('>R2</span>'));
+    """)
+
+
 def test_stats_show_factual_error_and_withdrawal_rates() -> None:
     _check_viewer_js("""
         state.stats = {
@@ -613,6 +648,60 @@ def test_stats_show_factual_error_and_withdrawal_rates() -> None:
     """)
 
 
+def test_stats_show_signed_same_room_differences_and_only_assessed_outcomes() -> None:
+    _check_viewer_js("""
+        const base = {
+          rooms_participated: 2, comparable_rooms: 2, comparable_reviewed_points: 7,
+          relative_support_pp: 25, matched_support_rate: 75, matched_peer_support_rate: 50,
+          relative_contested_pp: -15, matched_contested_rate: 10, matched_peer_contested_rate: 25,
+          contested_rate: 12, contested_rate_ci: [4, 21],
+          adoption_rate: 100, adopted_points: 1, adoption_assessed_points: 1,
+          effective_correction_rate: 0, effective_corrections: 0, correction_assessed_points: 6,
+        };
+        const negative = {...base, relative_support_pp: -25, matched_support_rate: 50,
+          relative_contested_pp: -5, matched_contested_rate: 20,
+          matched_peer_support_rate: 75, adoption_rate: 50, adoption_assessed_points: 6,
+          adopted_points: 3, effective_correction_rate: 50, effective_corrections: 3};
+        const models = [
+          {model: 'A', ...base, reasoning_efforts: [
+            {reasoning_effort: 'high', ...negative}, {reasoning_effort: 'max', ...base}]},
+          {model: 'B', ...negative},
+          {model: 'No peer', relative_support_pp: null, rooms_participated: 1, comparable_rooms: 0},
+        ];
+        state.stats = {rooms_scanned: 3, comparable_rooms: 2, models};
+        state.statsExpanded.add('A');
+        renderStatsView();
+        const html = $('root').innerHTML, tbody = html.split('<tbody>')[1].split('</tbody>')[0];
+        assert.doesNotMatch(html, /同行支持率|同行赞同率|PEER SUPPORT/);
+        assert.ok(!html.includes('<th>争议率</th>'));
+        for (const h of ['相对支持率', '相对争议率', '最终采纳率', '有效纠错率'])
+          assert.ok(html.includes('<th>' + h + '</th>'));
+        assert.ok(html.includes('本模型 75%') && html.includes('同场其他模型 50%'));
+        assert.ok(tbody.includes('+25.0 pp') && tbody.includes('-25.0 pp'));
+        assert.ok(tbody.includes('-15.0 pp') && tbody.includes('-5.0 pp'));
+        assert.ok(tbody.includes('本模型 10% · 同场其他模型 25%'));
+        assert.ok(tbody.includes('按全部已复核观点汇总 12%（95% CI 4%–21%）'));
+        assert.ok(tbody.includes('1 / 1 小样本') && tbody.includes('0 / 6 标注'));
+        assert.ok(tbody.includes('暂无可比场次') && tbody.includes('未标注'));
+        assert.equal((html.match(/class="ace-name"/g) || []).length, 2);
+        for (const row of tbody.split('<tr').slice(1)) {
+          if (row.includes('class="overlap-row"')) assert.ok(row.includes('colspan="11"'));
+          else assert.equal((row.match(/<td/g) || []).length, 12);
+        }
+        assert.deepEqual([...crownSets(models).support], ['A']);
+        assert.deepEqual([...crownSets(models).contested], ['A']);
+        assert.deepEqual([...crownSets(models).adoption], []);
+        assert.deepEqual([...crownSets(models).correction], ['B']);
+        const reviewer = {...models[2], correction_assessed_points: 10, effective_correction_rate: 80};
+        assert.deepEqual([...crownSets([...models, reviewer]).correction], ['No peer']);
+        assert.equal(formatPP(0), '0.0 pp');
+        assert.equal(formatPP(null), '—');
+        state.stats = {models: [models[2]]};
+        renderStatsView();
+        assert.ok(!$('root').innerHTML.includes('class="podium"'));
+    """)
+
+
 def test_stats_show_normalized_duration_and_crown() -> None:
     _check_viewer_js("""
         state.stats = {
@@ -620,7 +709,7 @@ def test_stats_show_normalized_duration_and_crown() -> None:
           timed_rooms: 3,
           models: [
             {
-              model: 'FastModel', rooms_participated: 3,
+              model: 'FastModel', rooms_participated: 3, relative_support_pp: 0,
               duration_samples: 3, relative_duration: 0.62, avg_duration_seconds: 151.0,
               reasoning_efforts: [
                 {reasoning_effort: 'high', rooms_participated: 2, duration_samples: 2, relative_duration: 0.55, avg_duration_seconds: 120.0},

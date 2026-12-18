@@ -1106,6 +1106,9 @@ def test_merged_child_stats_follow_settlement(
     outcomes = ("reviewed_points", "agreed_points", "contested_points", "withdrawn_points")
     assert tuple(child[field] for field in (*outcomes, "blind_matched_points")) == expected
     assert child["blind_hits"] == child["blind_matched_points"]
+    # Overlap describes the original independent ideas, even if the proposal was withdrawn.
+    assert child["blind_overlap_rate"] == 100
+    assert child["blind_overlap_points"] == child["blind_overlap_assessed_points"] == 1
     for field in outcomes:
         assert stats[f"total_{field}"] == sum(m[field] for m in stats["models"])
 
@@ -1135,6 +1138,35 @@ def test_independent_blind_drafts_merged_into_open_syntheses(tmp_path: Path) -> 
         for m in board.get_model_stats()["models"]
     }
     assert counts == {"model-alice": (2, 1, 1), "model-bob": (1, 1, 1), "model-editor": (0, 0, 0)}
+    assert points["P1"]["blind_overlap"] and points["P3"]["blind_overlap"]
+    assert all("blind_overlap" not in points[pid] for pid in ("P2", "P4", "P5"))
+    with pytest.raises(BoardError, match="no_blind_overlap"):
+        board.close_room(room_id=rid, point_tags={"P1": ["no_blind_overlap"]})
+
+
+def test_unchecked_blind_points_are_unknown_and_overlap_does_not_rank(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Overlap", topic="Blind", participants=_participants("a", "b"))["room_id"]
+    for seat in ("a", "b"):
+        board.post(room_id=rid, participant_id=seat, items=[{"body": x} for x in ("One", "Two", "Three")])
+    _replies(board, rid, [("a", "P4", "agree"), ("b", "P1", "agree")])
+    board.post(room_id=rid, participant_id="b", items=[{"body": "After unlock"}])
+    board.close_room(room_id=rid)
+    a, b = board.get_model_stats()["models"]
+    assert a["blind_hit_rate"] == 0 and a["blind_overlap_rate"] is None
+    assert a["blind_overlap_assessed_points"] == 0 and b["blind_overlap_rate"] is None
+    for point, tags in (("P7", ["no_blind_overlap"]), ("P1", ["blind_overlap", "no_blind_overlap"])):
+        with pytest.raises(BoardError, match="no_blind_overlap"):
+            board.close_room(room_id=rid, point_tags={point: tags})
+    board.close_room(room_id=rid, point_tags={
+        "P1": ["no_blind_overlap"], "P4": ["BLIND_OVERLAP"], "P5": ["no_blind_overlap"],
+    })
+    a, b = board.get_model_stats()["models"]
+    assert (a["model"], b["model"]) == ("model-a", "model-b")
+    assert (a["blind_overlap_rate"], a["blind_overlap_assessed_points"]) == (0, 1)
+    assert (b["blind_overlap_rate"], b["blind_overlap_assessed_points"], b["blind_points"]) == (50, 2, 3)
+    assert b["reasoning_efforts"][0]["blind_overlap_rate"] == 50
+    assert b["blind_hit_rate"] == 33.3
 
 
 @pytest.mark.parametrize(
@@ -1570,6 +1602,169 @@ def test_normalized_duration_cross_project_invariance_and_edge_cases(
 def _replies(board: DiscussionBoard, rid: str, script: list[tuple[str, str, str]]) -> None:
     for seat, target, stance in script:
         board.reply(room_id=rid, participant_id=seat, replies=[{"target_id": target, "stance": stance, "body": stance}])
+
+
+def test_relative_support_weights_rooms_and_excludes_other_efforts_of_self(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    roster = [
+        {"id": "a", "model": "A", "effort": "max"},
+        {"id": "a2", "model": "A", "effort": "high"},
+        {"id": "b", "model": "B"},
+    ]
+    start = partial(board.open_room, title="Comparison", topic="Support", blind=False)
+    # A gets 5/6 and B gets 0/1. The two A efforts see the same outside baseline.
+    rid = start(participants=roster)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": str(i)} for i in range(5)])
+    board.post(room_id=rid, participant_id="a2", items=[{"body": "Different effort"}])
+    board.post(room_id=rid, participant_id="b", items=[{"body": "Other model"}])
+    _replies(board, rid, [("b", f"P{i}", "agree") for i in range(1, 6)])
+    _replies(board, rid, [("b", "P6", "challenge"), ("a", "P7", "challenge")])
+    board.close_room(room_id=rid)
+
+    # A gets 0/1 and B gets 1/1. This smaller room has equal weight.
+    rid = start(participants=roster)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "A"}])
+    board.post(room_id=rid, participant_id="b", items=[{"body": "B"}])
+    _replies(board, rid, [("b", "P1", "challenge"), ("a", "P2", "agree")])
+    board.close_room(room_id=rid)
+    stats = board.get_model_stats(min_sample_threshold=1)
+    b, a = stats["models"]
+    assert stats["comparable_rooms"] == 2
+    assert a["model"] == "A" and a["agreement_rate"] > b["agreement_rate"]
+    assert (a["relative_support_pp"], b["relative_support_pp"]) == (-8.3, 8.3)
+    assert (a["relative_contested_pp"], b["relative_contested_pp"]) == (8.3, -8.3)
+    assert (a["matched_support_rate"], a["matched_peer_support_rate"]) == (41.7, 50.0)
+    assert (a["matched_contested_rate"], a["matched_peer_contested_rate"]) == (58.3, 50.0)
+    assert (a["comparable_rooms"], a["comparable_reviewed_points"]) == (2, 7)
+    high, maximum = a["reasoning_efforts"]
+    assert (high["relative_support_pp"], high["comparable_rooms"]) == (0, 1)
+    assert (maximum["relative_support_pp"], maximum["comparable_rooms"]) == (0, 2)
+    assert high["relative_contested_pp"] == maximum["relative_contested_pp"] == 0
+
+    # No outside model with a reviewed point, even though each seat gets a vote.
+    rid = start(participants=roster[:2])["room_id"]
+    for who in ("a", "a2"):
+        board.post(room_id=rid, participant_id=who, items=[{"body": who}])
+    _replies(board, rid, [("a", "P2", "agree"), ("a2", "P1", "agree")])
+    board.close_room(room_id=rid)
+    limited = board.get_model_stats(limit_rooms=1)
+    assert limited["comparable_rooms"] == 0
+    assert limited["models"][0]["relative_support_pp"] is None
+    assert limited["models"][0]["matched_peer_support_rate"] is None
+    assert limited["models"][0]["relative_contested_pp"] is None
+    assert limited["models"][0]["matched_peer_contested_rate"] is None
+    assert board.get_model_stats(min_sample_threshold=1)["models"][1]["relative_support_pp"] == -8.3
+
+
+def test_relative_contested_uses_settled_disputes_and_pooled_peer_points(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Relative rates", topic="Open points", participants=_participants("a", "b", "c"), blind=False
+    )["room_id"]
+    for seat, count in (("a", 1), ("b", 3), ("c", 1)):
+        board.post(room_id=rid, participant_id=seat, items=[{"body": str(i)} for i in range(count)])
+    _replies(board, rid, [
+        ("b", "P1", "question"), ("a", "P2", "agree"), ("a", "P3", "agree"),
+        ("a", "P4", "refine"), ("a", "P5", "agree"),
+    ])
+    board.close_room(room_id=rid, point_tags={"P3": ["factual_error"]})
+    a = next(m for m in board.get_model_stats()["models"] if m["model"] == "model-a")
+    # A's question-only point is neither supported nor disputed. Peers have 2/4 and 1/4.
+    assert (a["matched_support_rate"], a["matched_contested_rate"]) == (0, 0)
+    assert (a["relative_support_pp"], a["relative_contested_pp"]) == (-50, -25)
+
+
+def test_adoption_and_corrections_need_independent_settlement_evidence(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Evidence", topic="Decision", participants=_participants("a", "b", "c"), blind=False
+    )["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": f"Proposal {i}"} for i in range(4)])
+    _replies(board, rid, [
+        ("b", "P1", "challenge"), ("b", "P1", "refine"), ("c", "P1", "question"),
+        ("a", "P1", "refine"), ("b", "P2", "challenge"), ("a", "P2", "withdraw"),
+        ("b", "P3", "challenge"), ("a", "P3", "refine"), ("c", "P3", "agree"),
+    ])
+    close = partial(board.close_room, room_id=rid)
+    close(decision="Adopt P1", point_tags={"P3": ["custom"]})
+
+    def results() -> dict[str, dict]:
+        return {m["model"]: m for m in board.get_model_stats()["models"]}
+
+    unassessed = results()
+    assert unassessed["model-a"]["adoption_rate"] is None
+    assert unassessed["model-b"]["effective_correction_rate"] is None
+    assert unassessed["model-b"]["challenges_upheld"] == 1
+    close(point_tags={
+        "P1": ["adopted", "corrected_by:R1", "corrected_by:r2", "custom"],
+        "P2": ["not_adopted", "no_correction"],
+        "P4": ["采纳修订"],
+    })
+    points = {p["id"]: p for p in board.get_viewer_snapshot(room_id=rid)["points"]}
+    assert points["P1"]["status"] == "contested" and points["P1"]["adopted"]
+    assert points["P1"]["corrected_by"] == ["R1", "R2"]
+    assert points["P2"]["corrected_by"] == [] and not points["P2"]["adopted"]
+    assert "adopted" not in points["P3"] and "corrected_by" not in points["P3"]
+    models = results()
+    a, b, c = (models[f"model-{s}"] for s in "abc")
+    assert (a["adopted_points"], a["adoption_assessed_points"], a["adoption_rate"]) == (2, 3, 66.7)
+    assert a["effective_correction_rate"] is None
+    assert (b["effective_corrections"], b["correction_assessed_points"], b["effective_correction_rate"]) == (1, 2, 50)
+    assert (c["effective_corrections"], c["correction_assessed_points"], c["effective_correction_rate"]) == (0, 1, 0)
+    assert b["reasoning_efforts"][0]["effective_correction_rate"] == 50
+    assert a["reasoning_efforts"][0]["adoption_rate"] == 66.7
+    close(point_tags={"P1": [], "P2": [], "P4": []})
+    assert results() == unassessed
+
+
+def test_correction_credit_stays_on_the_direct_point_across_a_merge(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Merge", topic="Correction", participants=_participants("a", "b", "c"), blind=False
+    )["room_id"]
+    for who in ("a", "b"):
+        board.post(room_id=rid, participant_id=who, items=[{"body": who}])
+    _replies(board, rid, [("a", "P2", "challenge")])
+    board.reply(room_id=rid, participant_id="b", replies=[
+        {"target_id": "P2", "stance": "merge_into", "merge_target_id": "P1", "body": "Same topic"},
+    ])
+    _replies(board, rid, [
+        ("a", "P2", "comment"), ("b", "P2", "refine"), ("c", "P2", "question"),
+    ])
+    # R1 was from a peer when written. R3 and R4 are by the canonical and original authors.
+    for point, reply in (("P1", "R1"), ("P2", "R3"), ("P2", "R4")):
+        with pytest.raises(BoardError, match="INVALID_INPUT"):
+            board.close_room(room_id=rid, point_tags={point: [f"corrected_by:{reply}"]})
+    board.close_room(room_id=rid, point_tags={"P2": ["adopted", "corrected_by:R1", "corrected_by:R5"]})
+    models = {m["model"]: m for m in board.get_model_stats()["models"]}
+    assert models["model-a"]["adoption_rate"] is None
+    assert models["model-b"]["adoption_rate"] == 100
+    assert models["model-b"]["effective_correction_rate"] is None
+    for who in ("model-a", "model-c"):
+        assert (models[who]["effective_corrections"], models[who]["correction_assessed_points"]) == (1, 1)
+
+
+def test_invalid_correction_references_roll_back_and_keep_freeform_tags(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(title="Scope", topic="ID", participants=_participants("a", "b"), blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "One"}, {"body": "Two"}])
+    _replies(board, rid, [
+        ("b", "P1", "challenge"), ("a", "P1", "refine"), ("b", "P2", "challenge"),
+        ("b", "P1", "agree"), ("a", "P1", "withdraw"), ("b", "P1", "challenge"),
+    ])
+    marker = board.get_room_marker(rid)
+    for tags in (
+        ["adopted", "not_adopted"], ["no_correction", "corrected_by:R1"],
+        ["corrected_by:R2"], ["corrected_by:R3"], ["corrected_by:R4"],
+        ["corrected_by:R6"], ["corrected_by:R99"], ["corrected_by:"],
+    ):
+        with pytest.raises(BoardError, match="INVALID_INPUT"):
+            board.close_room(room_id=rid, point_tags={"P2": ["adopted"], "P1": tags})
+        assert board.get_room_marker(rid) == marker
+    assert not any(p["tags"] for p in board.read_room(room_id=rid)["points"])
+    board.close_room(room_id=rid, point_tags={"P2": ["not_adopted", "custom"]})
+    author = next(m for m in board.get_model_stats()["models"] if m["model"] == "model-a")
+    assert author["adoption_rate"] == 0 and author["tags_received"]["custom"] == 1
 
 
 @pytest.mark.parametrize(

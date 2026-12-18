@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 type StatsRoom = tuple[
@@ -99,6 +101,10 @@ _COUNTS = (
     "total_points",
     "reviewed_points",
     "agreed_points",
+    "adopted_points",
+    "adoption_assessed_points",
+    "effective_corrections",
+    "correction_assessed_points",
     "contested_points",
     "withdrawn_points",
     "author_withdrawn_points",
@@ -107,6 +113,8 @@ _COUNTS = (
     "peer_agrees_received",
     "peer_agrees_possible",
     "blind_points",
+    "blind_overlap_points",
+    "blind_overlap_assessed_points",
     "blind_matched_points",
     "blind_hits",
     "challenges_issued",
@@ -132,6 +140,59 @@ def _wilson_ci_95(successes: int, total: int) -> list[float] | None:
 
 def _percentage(count: int, total: int) -> float | None:
     return round((count / total) * 100.0, 1) if total else None
+
+
+type _Group = tuple[str, str | None]  # None combines all efforts of a model.
+
+
+@dataclass
+class _Comparison:
+    rooms: int = 0
+    reviewed: int = 0
+    support: float = 0.0
+    peer_support: float = 0.0
+    contested: float = 0.0
+    peer_contested: float = 0.0
+
+    def add_room(self, own: Counter[str], others: Counter[str]) -> None:
+        reviewed, peers = own.total(), others.total()
+        self.rooms += 1
+        self.reviewed += reviewed
+        self.support += own["agreed"] / reviewed
+        self.peer_support += others["agreed"] / peers
+        self.contested += (own["contested"] + own["withdrawn"]) / reviewed
+        self.peer_contested += (others["contested"] + others["withdrawn"]) / peers
+
+    def metrics(self) -> dict[str, Any]:
+        def mean(total: float) -> float | None:
+            return round(100 * total / self.rooms, 1) if self.rooms else None
+
+        return {
+            "comparable_rooms": self.rooms,
+            "comparable_reviewed_points": self.reviewed,
+            "relative_support_pp": mean(self.support - self.peer_support),
+            "matched_support_rate": mean(self.support),
+            "matched_peer_support_rate": mean(self.peer_support),
+            "relative_contested_pp": mean(self.contested - self.peer_contested),
+            "matched_contested_rate": mean(self.contested),
+            "matched_peer_contested_rate": mean(self.peer_contested),
+        }
+
+
+def _compare_room(
+    comparisons: defaultdict[_Group, _Comparison],
+    outcomes: Mapping[_Group, Counter[str]],
+) -> bool:
+    """Give each comparable room one vote. A model never competes with its own seats."""
+    models = [counts for (_, effort), counts in outcomes.items() if effort is None]
+    if len(models) < 2:
+        return False
+    total: Counter[str] = Counter()
+    for counts in models:
+        total.update(counts)
+    for key, own in outcomes.items():
+        comparisons[key].add_room(own, total - outcomes[key[0], None])
+    return True
 
 
 def _seat_durations(
@@ -195,6 +256,7 @@ def _finalize_metrics(
     rooms_cnt: int,
     tags_map: Mapping[str, int],
     threshold: int,
+    comparison: _Comparison,
     timing: tuple[int, float, float] = (0, 0.0, 0.0),
 ) -> dict[str, Any]:
     tot = totals["total_points"]
@@ -217,6 +279,11 @@ def _finalize_metrics(
         "rooms_participated": rooms_cnt,
         "sufficient_sample": rev >= threshold,
         **totals,
+        **comparison.metrics(),
+        "adoption_rate": _percentage(totals["adopted_points"], totals["adoption_assessed_points"]),
+        "effective_correction_rate": _percentage(
+            totals["effective_corrections"], totals["correction_assessed_points"]
+        ),
         "disputed_points": disputed,
         "agreement_rate": _percentage(agr, rev),
         "agreement_rate_ci": _wilson_ci_95(agr, rev),
@@ -225,6 +292,9 @@ def _finalize_metrics(
         "overreaction_rate": _percentage(ovr, tot),
         "overreaction_rate_ci": _wilson_ci_95(ovr, tot),
         "blind_hit_rate": _percentage(bmatch, bpts),
+        "blind_overlap_rate": _percentage(
+            totals["blind_overlap_points"], totals["blind_overlap_assessed_points"]
+        ),
         "peer_approval_rate": _percentage(totals["peer_agrees_received"], poss),
         "challenge_rate": _percentage(totals["challenge_replies_issued"], reps),
         "refine_rate": _percentage(totals["refines_issued"], reps),
@@ -252,6 +322,7 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
     """Aggregate one closed room at a time from a consistent board snapshot."""
     threshold = max(1, int(min_sample_threshold))
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    comparisons: defaultdict[_Group, _Comparison] = defaultdict(_Comparison)
 
     def _bucket(model: str, effort: str) -> dict[str, Any]:
         key = (model, effort)
@@ -270,9 +341,11 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
 
     rooms_scanned = 0
     timed_rooms = 0
+    comparable_rooms = 0
     for room, participants, entries, point_index in rooms:
         rid = str(room["id"])
         rooms_scanned += 1
+        room_outcomes: defaultdict[_Group, Counter[str]] = defaultdict(Counter)
         active_ids = {
             pid for pid, part in participants.items() if part["excluded_at"] is None
         }
@@ -324,9 +397,24 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
             b = _bucket(*ident[author_id])
             b["total_points"] += 1
 
+            # Settlement evidence belongs to the exact point and can coexist with dissent.
+            if "adopted" in p:
+                b["adoption_assessed_points"] += 1
+                b["adopted_points"] += int(p["adopted"])
+            if "corrected_by" in p:
+                candidates = p["correction_candidates"]
+                credited = {candidates[reply] for reply in p["corrected_by"]}
+                for actor in set(candidates.values()):
+                    reviewer = _bucket(*ident[actor])
+                    reviewer["correction_assessed_points"] += 1
+                    reviewer["effective_corrections"] += int(actor in credited)
+
             blind_point = p["origin_phase"] == "blind"
             if blind_point:
                 b["blind_points"] += 1
+                if "blind_overlap" in p:
+                    b["blind_overlap_assessed_points"] += 1
+                    b["blind_overlap_points"] += int(p["blind_overlap"])
 
             pt_tags = [str(t).strip() for t in p.get("tags", []) if str(t).strip()]
             pt_tags_lower = tags_by_point[pid]
@@ -380,6 +468,10 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
             if not reviewed:
                 continue
             b["reviewed_points"] += 1
+            model, effort = ident[author_id]
+            if model and author_id in active_ids:
+                for key in ((model, None), (model, effort)):
+                    room_outcomes[key][status] += 1
 
             # A refuted point earns no endorsement, even if peers agreed with its correction.
             if status != "withdrawn":
@@ -391,6 +483,8 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
                 b["contested_points"] += 1
             elif status == "agreed":
                 b["agreed_points"] += 1
+
+        comparable_rooms += _compare_room(comparisons, room_outcomes)
 
     grouped: dict[str, list[dict[str, Any]]] = {}
     for b in buckets.values():
@@ -433,7 +527,10 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
             effort_rows.append(
                 {
                     "reasoning_effort": str(b["reasoning_effort"]),
-                    **_finalize_metrics(bt, len(b["_rooms"]), b_tags, threshold, b_timing),
+                    **_finalize_metrics(
+                        bt, len(b["_rooms"]), b_tags, threshold,
+                        comparisons[model_name, b["reasoning_effort"]], b_timing,
+                    ),
                 }
             )
 
@@ -445,6 +542,7 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
                     len(model_rooms),
                     model_tags,
                     threshold,
+                    comparisons[model_name, None],
                     (model_dur_samples, model_log_rel_sum, model_dur_sec_sum),
                 ),
                 "reasoning_efforts": effort_rows,
@@ -453,12 +551,11 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
 
     models_out.sort(
         key=lambda m: (
-            not bool(m["sufficient_sample"]),
-            -(float(m["agreement_rate"]) if m["agreement_rate"] is not None else -1.0),
-            float(m["contested_rate"]) if m["contested_rate"] is not None else 101.0,
-            -(float(m["peer_approval_rate"]) if m["peer_approval_rate"] is not None else -1.0),
-            -int(m["challenges_issued"]),
-            -int(m["reviewed_points"]),
+            m["relative_support_pp"] is None,
+            m["comparable_reviewed_points"] < threshold,
+            -(m["relative_support_pp"] or 0.0),
+            -m["comparable_rooms"],
+            -m["comparable_reviewed_points"],
             str(m["model"]),
         )
     )
@@ -469,6 +566,7 @@ def get_model_stats(rooms: Iterable[StatsRoom], min_sample_threshold: int) -> di
     disputed = overall["contested_points"] + overall["withdrawn_points"]
     return {
         "rooms_scanned": rooms_scanned,
+        "comparable_rooms": comparable_rooms,
         "timed_rooms": timed_rooms,
         "min_sample_threshold": threshold,
         **{f"total_{key}": overall[key] for key in (

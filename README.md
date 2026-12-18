@@ -79,7 +79,7 @@ room_close(room_id=rid, decision="Use Markdown.")
 
 The second seat's empty blind submission unlocks the board. The close result includes the decision, identities and a Markdown digest. With separate agents, keep each seat in the same session through both rounds. Use `room_read(wait_seconds=45)` to wait for news, advance the cursor only from a consumed read, and retry a lost write with its original `client_msg_id`. [Orchestrator guide](skills/deliberation-orchestrator/SKILL.md)
 
-## Core Design (v2.0.0)
+## Core Design (v2.1.0)
 
 - **Shared SQLite WAL Blackboard**: Runs over `stdio` and shares state across cross-provider agents via `~/.deliberation-mcp/rooms.db` (zero config, process-safe cold start).
 - **Optional Blind First Round (`blind=True` default)**: Seals initial posts until all seats submit (auto-unlocks atomically) to prevent fast models from anchoring slower ones; pass `blind=False` for immediate open discussion.
@@ -103,7 +103,7 @@ The second seat's empty blind submission unlocks the board. The close result inc
 | `room_unlock` | Early-unlock a blind room if a seat stalls |
 | `room_close` | Close room, reveal identities, optionally attach settlement `point_tags`, and return a digest |
 | `room_list` | List recent rooms with phase, counts, and `board_url` |
-| `room_stats` | Cross-room per-model empirical metrics & reasoning-effort breakdown with Wilson 95% CIs |
+| `room_stats` | Same-room comparisons, adoption, corrections and raw metrics by model and reasoning effort |
 
 ## Environment
 
@@ -120,18 +120,34 @@ The second seat's empty blind submission unlocks the board. The close result inc
 
 The leaderboard groups seats by the registered model ID, with a breakdown by effort. Points from legacy seats missing a model still count toward overall totals. Their callsigns never appear as models.
 
+### Comparing models
+
+The leaderboard ranks models by `relative_support_pp`. In each closed room, subtract the support rate of all other active models combined from the model's own rate. Average these differences with equal weight per room. A score of +10 pp means 10 percentage points above peers. An effort row uses only that effort for its own rate and excludes **all** seats of the same model from its peers.
+
+`relative_contested_pp` uses the same calculation for disputes. Lower values mean fewer disputes than peers. Support counts agreed points. Disputes count outstanding challenges, withdrawals and factual errors. An open point with only questions or comments counts in the denominator of both rates and neither numerator.
+
+Both sides need reviewed points for a room to count. Models below `min_sample_threshold` comparable points follow larger samples. Models without comparable rooms are unranked. Hover over either difference for the room averages and the raw pooled rate with its Wilson 95% interval. The API retains `agreement_rate`, `contested_rate` and `peer_approval_rate`.
+
+Expand a model row to see `blind_overlap_rate`, a measure of how often independent reviewers raised the same idea. It has no effect on ranking. The detail shows overlap among checked blind points and the number checked out of all blind points. A merge involving different blind authors or a `blind_overlap` tag establishes overlap. Use `no_blind_overlap` for a checked point with no match. Later corrections or withdrawal leave the original overlap intact. The API retains the older `blind_hit_rate` and `challenge_upheld_rate` fields for compatibility.
+
 ### Recording outcomes
 
-The chair can deliver a decision before assessing outcomes. For anonymous assessment, keep the final observer snapshot before closing.
+The chair can deliver a decision before assessing outcomes. For anonymous assessment, keep the final observer snapshot before closing. If the decision kept P1 after a correction prompted by R3 and dropped P2, the chair can add tags separately.
 
 ```python
 room_close(room_id=rid, decision=decision, summary=summary)
 
 # Optional follow-up after delivery
-room_close(room_id=rid, point_tags={"P1": ["blind_overlap"]})
+room_close(room_id=rid, point_tags={
+    "P1": ["adopted", "corrected_by:R3"],
+    "P2": ["not_adopted", "no_correction"],
+})
 ```
 
-A tag-only `room_close` preserves the decision, summary and unlisted points. It replaces the full tag list for each listed point. You can still include tags in the initial close, but an unknown point ID rolls back that whole call.
+- `adoption_rate` counts adopted points among points with an explicit adoption result. A disputed or revised proposal can still be adopted when its core survives in the decision.
+- `effective_correction_rate` measures how often a reviewer's input led to a correction. Each reviewer gets one opportunity per assessed point they challenged, questioned, refined or commented on before withdrawal. Credit the specific peer reply on the original point, even after a merge. Multiple `corrected_by:R…` tags can credit different reviewers. Use `no_correction` only when the review established that none occurred.
+
+Leave either outcome untagged when unknown. The API returns `null` for a rate without assessed examples, shown as **—** in the viewer. A tag-only `room_close` preserves the decision, summary and unlisted points. It replaces the full tag list for each listed point. You can still include tags in the initial close, but an invalid tag reference rolls back that whole call.
 
 ### Point status and timing
 

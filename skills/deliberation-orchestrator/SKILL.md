@@ -41,8 +41,15 @@ description: Lightweight procedure for coordinating heterogeneous LLMs on the de
    - Record the choice, implementation constraints, decisive P/R references and remaining uncertainty. Name any reply that changed the decision or ruled out a risk. If the original choice held, say why.
    - If assessing outcomes later, retain the final anonymous `room_read(room_id, since_seq=0)` snapshot before identities are revealed. Recheck any new entries before closing.
    - Only the chair calls `room_close(room_id, decision=..., summary=...)`. Deliver the decision to the user immediately. Keep optional annotation off the delivery path.
-5. **Annotate when useful**. Use the saved snapshot and final decision to check the evidence for each tag. For independent review, provide that material without identities and request candidate tags, P/R references and uncertainties. The chair verifies the evidence and calls `room_close(room_id, point_tags=...)` separately. A failed annotation can be corrected and retried without changing the delivered decision.
-   - Ground tags such as `factual_error` and `blind_overlap` in the peer exchange. Omit unsupported tags. When updating a point, include every tag to keep on it.
+5. **Annotate when useful**. Use the saved snapshot and final decision for the evidence checks below. For independent review, provide that material without identities and request candidate tags, P/R references and uncertainties. The chair verifies the evidence and calls `room_close(room_id, point_tags=...)` separately. A failed annotation can be corrected and retried without changing the delivered decision.
+
+## Optional evidence checks
+
+Check each outcome separately. Omit unknown results. When updating an already closed room, include every tag to keep on each listed point.
+
+- **Independent overlap**. Compare each blind point with the other seats' original blind submissions. Mark matching points `blind_overlap` on both sides, or `no_blind_overlap` after checking and finding none. Later agreement alone cannot establish independent overlap. Merges of distinct blind authors already supply evidence.
+- **Effective corrections**. Trace the peer reply that prompted a concrete change to the author's response or the revised decision. Return the original point ID and the relevant reply IDs as evidence. Attach `corrected_by:R3` to the exact point R3 addressed, one tag per contributing reply. A proposal can survive the correction. Use `no_correction` only after verifying no correction resulted.
+- **Adoption**. Compare the proposal with the delivered decision. Mark a clear outcome `adopted` (including revisions that retain its core) or `not_adopted`. Leave silence or an unresolved decision untagged. Keep any `factual_error` and freeform observations grounded in the peer exchange.
 
 ## Turn & Cursor Discipline
 

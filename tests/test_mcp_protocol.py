@@ -163,9 +163,9 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
             ))
             assert closed["phase"] == "closed"
             invalid = await session.call_tool(
-                "room_close", {"room_id": rid, "point_tags": {"P99": ["adopted"]}},
+                "room_close", {"room_id": rid, "point_tags": {"P1": ["corrected_by:R1"]}},
             )
-            assert invalid.is_error and "POINT_NOT_FOUND" in invalid.content[0].text
+            assert invalid.is_error and "INVALID_INPUT" in invalid.content[0].text
             unchanged = _parse_tool_result(await session.call_tool("room_read", {"room_id": rid}))
             assert unchanged["phase"] == "closed" and unchanged["seq"] == closed["seq"]
             tagged = _parse_tool_result(await session.call_tool(
@@ -184,6 +184,11 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
             assert stats["rooms_scanned"] == 1
             assert stats["total_reviewed_points"] == 2
             assert {m["model"] for m in stats["models"]} == {"gemini-4-carbon", "gpt-6.2-astra"}
+            assert stats["comparable_rooms"] == 1
+            assert {m["relative_support_pp"] for m in stats["models"]} == {0.0}
+            assert {m["relative_contested_pp"] for m in stats["models"]} == {0.0}
+            assert {m["adoption_rate"] for m in stats["models"]} == {0.0, 100.0}
+            assert all(m["effective_correction_rate"] is None for m in stats["models"])
 
 
 @pytest.mark.asyncio
@@ -326,7 +331,10 @@ async def test_compact_json_text_and_room_list_shapes(tmp_path: Path) -> None:
         assert sum(len(json.dumps(t.input_schema)) for t in tools.values()) < 8000
         assert tools["room_read"].input_schema["properties"]["wait_seconds"]["default"] == 0
         tags = tools["room_close"].input_schema["properties"]["point_tags"]["description"]
-        presets = ("factual_error", "blind_overlap")
+        presets = (
+            "factual_error", "blind_overlap", "no_blind_overlap", "adopted",
+            "not_adopted", "corrected_by:R", "no_correction",
+        )
         assert all(tag in tags for tag in presets)
         assert "over_engineering" not in tags and "over_defensive" not in tags
         assert "freeform" in tags and "STRICT RULES" not in tags

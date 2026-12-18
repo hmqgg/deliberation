@@ -203,6 +203,51 @@ def _land_standing_challenges(
             landed.setdefault(challenger, set()).add(target)
 
 
+def _outcomes(
+    tags: list[str],
+    candidates: Mapping[str, str],
+    *,
+    blind_authors: int,
+    validate_for: str | None = None,
+) -> dict[str, Any]:
+    """Decode merge evidence and explicit outcomes. Unrecognized legacy tags stay freeform."""
+    if not tags and blind_authors < 2:
+        return {}
+    keys = {tag.strip().lower() for tag in tags}
+    outcome: dict[str, Any] = {}
+    overlap = blind_authors >= 2 or bool(keys & stats._BLIND_OVERLAP_TAGS)
+    if "no_blind_overlap" in keys and (not blind_authors or overlap):
+        if validate_for:
+            raise BoardError(
+                "INVALID_INPUT",
+                f"{validate_for}: no_blind_overlap requires a blind point without overlap evidence.",
+            )
+    elif blind_authors and (overlap or "no_blind_overlap" in keys):
+        outcome["blind_overlap"] = overlap
+
+    adopted = bool(keys & {"adopted", "adopted_with_changes", "采纳", "采纳修订", "部分采纳"})
+    declined = bool(keys & {"not_adopted", "未采纳"})
+    if adopted != declined:
+        outcome["adopted"] = adopted
+    elif adopted and validate_for:
+        raise BoardError("INVALID_INPUT", f"{validate_for}: conflicting adoption tags.")
+
+    credited = {
+        t.removeprefix("corrected_by:").strip().upper()
+        for t in keys if t.startswith("corrected_by:")
+    }
+    if credited and ("no_correction" in keys or not credited.issubset(candidates)):
+        if validate_for:
+            raise BoardError(
+                "INVALID_INPUT",
+                f"{validate_for}: credit a peer challenge, question, refinement or comment "
+                "on this point before withdrawal (e.g. corrected_by:R3), or use no_correction.",
+            )
+    elif credited or "no_correction" in keys:
+        outcome["corrected_by"] = [rid for rid in candidates if rid in credited]
+    return outcome
+
+
 def _read_cursor(room: sqlite3.Row, since_seq: int, seat: sqlite3.Row | None) -> int:
     """An active seat can replay older reads, but a write receipt cannot skip peer entries."""
     cursor = max(0, since_seq)
@@ -316,6 +361,7 @@ class DiscussionBoard:
         *,
         viewer_id: str | None = None,
         reveal: bool = False,
+        validate_tags: Mapping[str, list[str]] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         """Pure derivation separating historical blind provenance from latest stance per participant."""
         active_ids = {pid for pid, p in participants.items() if p["excluded_at"] is None}
@@ -323,6 +369,7 @@ class DiscussionBoard:
         replies_by_parent: dict[str, list[sqlite3.Row]] = {}
         merge_direct: dict[str, str] = {}
         peer_reply_ids: set[str] = set()
+        correction_candidates: dict[str, dict[str, str]] = {}
         withdrawn_points: set[str] = set()
 
         for row in entries:
@@ -336,17 +383,29 @@ class DiscussionBoard:
                     merge_direct[pid] = str(row["target_id"])
                 continue
             # Judge authorship when the reply was written, before any later merge.
-            if row["author_id"] != point_by_id[_resolve_merge_target(pid, merge_direct)]["author_id"]:
+            canonical = _resolve_merge_target(pid, merge_direct)
+            if row["author_id"] != point_by_id[canonical]["author_id"]:
                 peer_reply_ids.add(str(row["id"]))
+                if (
+                    row["stance"] in ("challenge", "question", "refine", "comment")
+                    and row["author_id"] in active_ids
+                    and row["author_id"] != point_by_id[pid]["author_id"]
+                    and pid not in withdrawn_points
+                    and canonical not in withdrawn_points
+                ):
+                    correction_candidates.setdefault(pid, {})[str(row["id"])] = str(row["author_id"])
             if row["stance"] == "withdraw" and row["author_id"] == point_by_id[pid]["author_id"]:
                 withdrawn_points.add(pid)
 
+        # Historical independent submissions are unaffected by later stances or withdrawal.
         merged_children: dict[str, list[sqlite3.Row]] = {}
+        blind_authors: dict[str, set[str]] = {}
         for cid, p in point_by_id.items():
-            if cid in merge_direct:
-                canon = _resolve_merge_target(cid, merge_direct)
-                if canon in point_by_id and canon != cid:
-                    merged_children.setdefault(canon, []).append(p)
+            canon = _resolve_merge_target(cid, merge_direct)
+            if canon in point_by_id and canon != cid:
+                merged_children.setdefault(canon, []).append(p)
+            if p["origin_phase"] == "blind":
+                blind_authors.setdefault(canon, set()).add(str(p["author_id"]))
 
         points_out: list[dict[str, Any]] = []
         point_index: dict[str, dict[str, Any]] = {}
@@ -358,14 +417,6 @@ class DiscussionBoard:
             )
             children = merged_children.get(pid, [])
             child_ids = [str(ch["id"]) for ch in children]
-
-            # Separate historical origin (independent blind hits) from current live stances.
-            blind_authors: set[str] = set()
-            if merged_into is None and str(p["origin_phase"]) == "blind":
-                blind_authors.add(author_id)
-            for ch in children:
-                if str(ch["origin_phase"]) == "blind":
-                    blind_authors.add(str(ch["author_id"]))
 
             # Replay own replies + merged child replies chronologically so challenges cannot be laundered
             # and a co-author who later challenges replaces their initial agreement.
@@ -478,20 +529,25 @@ class DiscussionBoard:
                     rep_item["from_point_id"] = from_id
                 formatted_replies.append(rep_item)
 
+            tags = json.loads(p["tags_json"] or "[]")
+            candidates = correction_candidates.get(pid, {})
+            validate_for = pid if validate_tags and pid in validate_tags else None
+            origins = len(blind_authors.get(merged_into or pid, ())) if p["origin_phase"] == "blind" else 0
             entry_obj: dict[str, Any] = {
                 "id": pid,
                 "title": str(p["title"]),
                 "kind": str(p["kind"]),
                 "body": str(p["body"]),
                 "refs": json.loads(p["refs_json"] or "[]"),
-                "tags": json.loads(p["tags_json"] or "[]"),
+                "tags": tags,
+                **_outcomes(tags, candidates, blind_authors=origins, validate_for=validate_for),
                 "origin_phase": str(p["origin_phase"]),
                 "author": self._actor_obj(room, participants, author_id, viewer_id, reveal=reveal),
                 "author_label": self._actor_label(room, participants, author_id, reveal=reveal),
                 "status": status,
                 "merged_into": merged_into,
                 "merged_from": child_ids,
-                "independent_blind_hits": len(blind_authors),
+                "independent_blind_hits": len(blind_authors.get(pid, ())),
                 "stances": {
                     "agree": [self._actor_label(room, participants, a, reveal=reveal) for a in sorted(agree_ids)],
                     "challenge": [self._actor_label(room, participants, a, reveal=reveal) for a in sorted(challenge_ids)],
@@ -517,6 +573,7 @@ class DiscussionBoard:
                 "landed_challenges": landed_challenges,
                 "peer_replies": peer_replies,
                 "peer_reviewed": peer_reviewed,
+                "correction_candidates": candidates,
             }
 
         return points_out, point_index
@@ -1522,7 +1579,9 @@ class DiscussionBoard:
 
             participants = self._get_participants(conn, room_id)
             entries = self._load_entries(conn, room_id)
-            points, point_index = self._derive_board_state(room, participants, entries, reveal=True)
+            points, point_index = self._derive_board_state(
+                room, participants, entries, reveal=True, validate_tags=clean_point_tags
+            )
             part_progress = self._participant_progress(
                 room, participants, entries, point_index, reveal=True
             )

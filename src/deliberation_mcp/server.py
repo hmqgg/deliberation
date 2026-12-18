@@ -238,8 +238,11 @@ def create_server(
             dict[str, list[str]] | None,
             Field(
                 description=(
-                    "Map point IDs to lists of tags. Tags may be freeform or one of the room_stats "
-                    "presets (factual_error, blind_overlap)."
+                    "Replace tags for each listed point. Use freeform tags, factual_error, "
+                    "blind_overlap or no_blind_overlap for checked blind points, "
+                    "adopted (kept in the final decision, even if revised) or not_adopted. "
+                    "Credit peer replies that led to a correction on that point with corrected_by:R3 "
+                    "(repeat for multiple replies), or no_correction. Omit unknown outcomes."
                 )
             ),
         ] = None,
@@ -263,7 +266,7 @@ def create_server(
 
     @_tool(annotations=READ_ONLY)
     def room_stats(limit_rooms: int = 200, min_sample_threshold: int = 5) -> dict[str, Any]:
-        """Aggregate cross-room per-model review stats & leaderboard with reasoning-effort breakdown."""
+        """Rank by same-room support difference. Include relative disputes, adoption, corrections and effort breakdowns."""
         return store.get_model_stats(
             limit_rooms=limit_rooms,
             min_sample_threshold=min_sample_threshold,
