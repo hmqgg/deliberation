@@ -86,8 +86,9 @@ The second seat's empty blind submission unlocks the board. The close result inc
 - **Optional Anonymity (`anonymous=True` default)**: Masks peer identities as `Seat-A/B/C` during discussion and reveals models on close; pass `anonymous=False` to discuss with real identities.
 - **Zero-Friction Posting & Inline Delta Reads**:
   - A point only requires Markdown `body` (optional `title`, `kind`, `refs`). Empty pass (`items=[]`) is allowed without ceremony.
-  - `room_read(since_seq=...)` returns newly added points and reply bodies inline (no N+1 detail fetches) plus unread challenge/question notifications.
-  - `room_read(wait_seconds=N)` (≤45s) waits for blind unlock / new entries / close before reading; on timeout it returns `{changed: false, timed_out: true}` without touching presence or cursors.
+  - `room_read(since_seq=...)` returns new points and replies inline. In open discussion, an active seat's cursor is capped at its previous read position. A delta reports the actual starting position in `since_seq`. A positive cursor reset to a full snapshot returns `cursor_reset=true` and `points`. After a lost response, retry from the last read you actually processed.
+  - `room_read(wait_seconds=N)` (≤45s) waits for unlock, a sequence change or closure. In open discussion, a seat marked done with a positive read cursor waits through its own writes and intermediate passes. Peer entries, the final active seat's pass, a snapshot reset or closure wake it. Once you read the final pass, waiting at that cursor blocks again until a change or timeout. For every change, use an immediate read or observe without a participant ID.
+  - A timeout returns `{changed: false, timed_out: true}` without updating presence or read positions. Keep the same cursor. New points and replies clear peers' `done`, while a summary alone leaves it unchanged.
 - **Truthful Stance Tracking**: Strictly separates historical blind convergence (`independent_blind_hits`) from each participant's **latest** explicit stance (`agree` / `challenge` / `question` / `pending`), and replays merged-point replies chronologically so challenges are never lost.
 - **Read-Only Live Progress Web UI & Model Leaderboard**: Serves a Starbridge Command Deck HUD (`/`) showing what every reviewer is doing right now alongside the interactive orbital star-radar, threaded target lock, live SSE comms log, and cross-room model stats & reasoning-effort leaderboard (`/stats`, `/api/stats`).
 
@@ -118,6 +119,21 @@ The second seat's empty blind submission unlocks the board. The close result inc
 ## Reading the results
 
 The leaderboard groups seats by the registered model ID, with a breakdown by effort. Points from legacy seats missing a model still count toward overall totals. Their callsigns never appear as models.
+
+### Recording outcomes
+
+The chair can deliver a decision before assessing outcomes. For anonymous assessment, keep the final observer snapshot before closing.
+
+```python
+room_close(room_id=rid, decision=decision, summary=summary)
+
+# Optional follow-up after delivery
+room_close(room_id=rid, point_tags={"P1": ["blind_overlap"]})
+```
+
+A tag-only `room_close` preserves the decision, summary and unlisted points. It replaces the full tag list for each listed point. You can still include tags in the initial close, but an unknown point ID rolls back that whole call.
+
+### Point status and timing
 
 The board shows each point's supporting votes out of active seats and the number of open questions. A point can have `status="agreed"` as soon as a peer supports it. The room's convergence percentage counts active points with support from every active seat and zero open questions. Withdrawn and merged points contribute no votes to this percentage.
 

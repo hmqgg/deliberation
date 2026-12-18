@@ -518,9 +518,62 @@ def test_c9_incremental_read_inline_replies_unread_and_cursor_reset(tmp_path: Pa
     assert len(delta["needs_your_reply"]) == 1
     assert delta["needs_your_reply"][0]["point_id"] == "P1"
 
-    # Second read sees unread cleared
+    # Retrying a lost response replays the challenge body, even after the unread alert cleared.
+    replay = board.read_room(room_id=rid, participant_id="a", since_seq=seq_after_read)
+    assert replay["new_entries"] == delta["new_entries"]
+    assert replay["needs_your_reply"] == []
     delta2 = board.read_room(room_id=rid, participant_id="a", since_seq=delta["seq"])
     assert delta2["needs_your_reply"] == []
+
+
+def test_write_receipt_cannot_skip_unread_peer_entries(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    rid = board.open_room(
+        title="Edits", topic="Read position", participants=_participants("a", "b", "c"), blind=False
+    )["room_id"]
+    board.post(room_id=rid, participant_id="c", items=[{"body": "Original"}])
+    read = partial(board.read_room, room_id=rid, participant_id="a")
+    cursor = read()["seq"]
+    board.post(room_id=rid, participant_id="b", items=[{"body": "Counterexample"}])
+    receipt = board.reply(
+        room_id=rid, participant_id="a", done=True,
+        replies=[{"target_id": "P1", "body": "Concurrent response"}],
+    )
+    assert not receipt["done"]
+    delta = read(since_seq=receipt["seq"])
+    assert delta["since_seq"] == cursor
+    assert [entry["id"] for entry in delta["new_entries"]] == ["P2", "R1"]
+    assert {point["id"] for point in delta["changed_points"]} == {"P1", "P2"}
+    assert delta["needs_your_reply"] == []  # A new point has no mention to fall back on.
+    # A client that lost the response can still replay from its original cursor.
+    assert read(since_seq=cursor)["new_entries"] == delta["new_entries"]
+    assert board.reply(room_id=rid, participant_id="a", done=True)["done"]
+    assert board.read_room(room_id=rid, since_seq=receipt["seq"])["new_entries"] == []
+
+
+def test_concurrent_writers_receive_every_peer_entry_before_all_done(tmp_path: Path) -> None:
+    board = _board(tmp_path)
+    seats = "abcde"
+    rid = board.open_room(
+        title="Concurrent writes", topic="Read positions", participants=_participants(*seats), blind=False
+    )["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "Original"}])
+    for seat in seats:
+        board.read_room(room_id=rid, participant_id=seat)
+
+    def write(seat: str) -> int:
+        receipt = board.post(room_id=rid, participant_id=seat, items=[{"body": seat}], done=True)
+        return receipt["seq"]
+
+    with ThreadPoolExecutor(max_workers=len(seats)) as pool:
+        positions = list(pool.map(write, seats))
+
+    for seat, position in zip(seats, positions, strict=True):
+        delta = board.read_room(room_id=rid, participant_id=seat, since_seq=position)
+        peers = [e["body"] for e in delta["new_entries"] if not e["author"]["is_self"]]
+        assert sorted(peers) == sorted(set(seats) - {seat})
+        result = board.reply(room_id=rid, participant_id=seat, done=True)
+    assert result["progress"]["all_done"]
 
 
 @pytest.mark.parametrize("blind", [True, False], ids=["blind", "open"])

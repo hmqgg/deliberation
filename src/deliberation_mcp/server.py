@@ -44,7 +44,7 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_wo
 WRITE_OP = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
 
 
-# `room_read(wait_seconds=...)` bound and poll cadence (polls the read-only room marker, outside any write).
+# Long reads poll without holding a transaction across waits.
 MAX_WAIT_SECONDS = 45
 WAIT_POLL_SECONDS = 0.5
 
@@ -142,7 +142,11 @@ def create_server(
         since_seq: int = 0,
         wait_seconds: int = 0,
     ) -> dict[str, Any]:
-        """Read the board. Start with since_seq=0, then use the last room_read seq for updates. wait_seconds ≤45."""
+        """Start at since_seq=0. Reuse the last consumed read seq on timeout or retry.
+
+        With wait_seconds (≤45) and a positive cursor, done seats wait for peer entries,
+        the final pass, a snapshot reset or closure. Immediate reads return all changes.
+        """
 
         async def _read(since: int) -> dict[str, Any]:
             return await asyncio.to_thread(
@@ -152,18 +156,17 @@ def create_server(
         wait = min(max(wait_seconds, 0), MAX_WAIT_SECONDS)
         if wait <= 0:
             return await _read(since_seq)
-        marker = await asyncio.to_thread(store.get_room_marker, room_id, participant_id)
-        if marker is None:
-            return await _read(since_seq)
-        start_phase = marker[1]
         deadline = time.monotonic() + wait
+        waiting_for_unlock = False
         while True:
-            cur_seq, cur_phase, _presence = marker
-            if start_phase == "blind":
-                if cur_phase != "blind":
-                    return await _read(0)
-            elif cur_phase == "closed" or (cur_phase == "open" and cur_seq > max(0, since_seq)):
+            cur_seq, cur_phase, ready = await asyncio.to_thread(
+                store.poll_read, room_id, participant_id, since_seq
+            )
+            if waiting_for_unlock and cur_phase != "blind":
+                return await _read(0)
+            if ready:
                 return await _read(since_seq)
+            waiting_for_unlock = cur_phase == "blind"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {
@@ -176,9 +179,6 @@ def create_server(
                     "timed_out": True,
                 }
             await asyncio.sleep(min(WAIT_POLL_SECONDS, remaining))
-            marker = await asyncio.to_thread(store.get_room_marker, room_id)
-            if marker is None:
-                return await _read(since_seq)
 
     @_tool(annotations=WRITE_OP)
     def room_post(

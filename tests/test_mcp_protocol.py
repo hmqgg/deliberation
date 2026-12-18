@@ -157,14 +157,23 @@ async def test_stdio_protocol_minimal_surface_and_roundtrip(tmp_path: Path) -> N
                 "room_reply", {"room_id": rid, "participant_id": p1, "done": True},
             ))
             assert final_pass["created_ids"] == [] and final_pass["progress"]["all_done"] is True
-            closed = _parse_tool_result(
-                await session.call_tool(
-                    "room_close",
-                    {"room_id": rid, "decision": "Use REST."},
-                )
-            )
+            # Deliver the decision first. Optional annotation can fail and be retried separately.
+            closed = _parse_tool_result(await session.call_tool(
+                "room_close", {"room_id": rid, "decision": "Use REST.", "summary": "Easy to edit."},
+            ))
             assert closed["phase"] == "closed"
-            assert closed["decision"] == "Use REST."
+            invalid = await session.call_tool(
+                "room_close", {"room_id": rid, "point_tags": {"P99": ["adopted"]}},
+            )
+            assert invalid.is_error and "POINT_NOT_FOUND" in invalid.content[0].text
+            unchanged = _parse_tool_result(await session.call_tool("room_read", {"room_id": rid}))
+            assert unchanged["phase"] == "closed" and unchanged["seq"] == closed["seq"]
+            tagged = _parse_tool_result(await session.call_tool(
+                "room_close",
+                {"room_id": rid, "point_tags": {"P1": ["not_adopted"], "P2": ["adopted"]}},
+            ))
+            assert tagged["decision"] == closed["decision"] == "Use REST."
+            assert tagged["summary"] == closed["summary"] == "Easy to edit."
 
             listed = _parse_tool_result(await session.call_tool("room_list", {}))
             if isinstance(listed, dict) and "result" in listed:
@@ -395,6 +404,8 @@ async def test_last_blind_post_receipt_precedes_unlock_cursor(tmp_path: Path) ->
     first = await _call(server, {**args, "since_seq": 0})
     assert first["points"][-1]["seq"] == receipt["seq"] == first["seq"] - 1
     assert [p["id"] for p in first["points"]] == ["P1", "P2", "P3"]
+    # Even a passed seat must get the full snapshot again from a pre-unlock cursor.
+    board.reply(room_id=rid, participant_id="b", done=True)
     for wait in (0, 45):
         async with asyncio.timeout(2):
             read = await _call(server, {**args, "since_seq": receipt["seq"], "wait_seconds": wait})
@@ -439,6 +450,26 @@ async def test_room_read_wait_open_wakes_on_new_reply_and_closed_returns_now(
 
 
 @pytest.mark.asyncio
+async def test_wait_uses_the_same_read_position_as_the_delta(tmp_path: Path) -> None:
+    board, server = _inproc(tmp_path)
+    rid = board.open_room(title="t", topic="x", participants=_PAIR, blind=False)["room_id"]
+    args = {"room_id": rid, "participant_id": "a", "wait_seconds": 45}
+    first = board.post(room_id=rid, participant_id="b", items=[{"body": "Peer"}])
+    async with asyncio.timeout(2):
+        # The first seat read must include the board even with a supplied write position.
+        initial = await _call(server, {**args, "since_seq": first["seq"]})
+        assert initial["cursor_reset"] and initial["points"][0]["id"] == "P1"
+        board.post(room_id=rid, participant_id="b", items=[{"body": "New evidence"}])
+        own = board.post(room_id=rid, participant_id="a", items=[{"body": "Concurrent"}])
+        result = await _call(server, {**args, "since_seq": own["seq"]})
+        assert [e["id"] for e in result["new_entries"]] == ["P2", "P3"]
+        # Retrying from the last consumed read still delivers peer content after passing.
+        board.reply(room_id=rid, participant_id="a", done=True)
+        replay = await _call(server, {**args, "since_seq": initial["seq"]})
+        assert replay["new_entries"] == result["new_entries"]
+
+
+@pytest.mark.asyncio
 async def test_bare_pass_wakes_waiter_with_all_done(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -457,19 +488,130 @@ async def test_bare_pass_wakes_waiter_with_all_done(
         replies=[{"target_id": "P1", "stance": "challenge", "body": "No."}],
     )
     assert challenge["progress"]["done"] == 1  # b's challenge cleared a
-    echo = await _call(server, {**b_args, "since_seq": b_cursor, "wait_seconds": 5})
-    assert [e["author"]["is_self"] for e in echo["new_entries"]] == [True]
     await _call(server, {"room_id": rid, "participant_id": "a", "since_seq": 0})
 
-    task = asyncio.create_task(_call(server, {**b_args, "since_seq": echo["seq"], "wait_seconds": 5}))
+    task = asyncio.create_task(_call(server, {**b_args, "since_seq": b_cursor, "wait_seconds": 5}))
     await asyncio.sleep(0.2)
-    assert not task.done()
+    assert not task.done()  # The challenge alone is the waiter's own echo.
     started = time.monotonic()
     assert board.reply(room_id=rid, participant_id="a", done=True)["progress"]["all_done"] is True
     out = await asyncio.wait_for(task, 3)
     assert time.monotonic() - started < 1.0
-    assert out["new_entries"] == [] and out["progress"]["done"] == 2
+    assert out["progress"]["done"] == 2
+    assert [e["id"] for e in out["new_entries"]] == ["R1"]  # Full delta at wake-up.
     assert board.read_room(room_id=rid)["points"][0]["status"] == "contested"
+
+    # A client waiting for closure after consuming the final pass must not spin.
+    monkeypatch.setattr(srv, "MAX_WAIT_SECONDS", 0.05)
+    marker = board.get_room_marker(rid)
+    again = await _call(server, {**b_args, "since_seq": out["seq"], "wait_seconds": 1})
+    assert again.get("timed_out") is True
+    assert board.get_room_marker(rid) == marker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("staggered", [True, False], ids=["staggered", "together"])
+async def test_five_seats_wait_through_intermediate_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staggered: bool,
+) -> None:
+    import deliberation_mcp.server as srv
+
+    monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.01)
+    board, server = _inproc(tmp_path)
+    seats = [{"id": seat, "model": seat} for seat in "abcde"]
+    rid = board.open_room(title="t", topic="x", participants=seats, blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "A"}])
+    cursors = {seat: board.read_room(room_id=rid, participant_id=seat)["seq"] for seat in "abcde"}
+    waiters = []
+    async with asyncio.TaskGroup() as group:
+        for seat in "abcd":
+            board.reply(room_id=rid, participant_id=seat, done=True)
+            waiters.append(group.create_task(_call(server, {
+                "room_id": rid, "participant_id": seat, "since_seq": cursors[seat], "wait_seconds": 5,
+            })))
+            if staggered:
+                await asyncio.sleep(0.05)
+                assert not any(task.done() for task in waiters)
+        assert board.reply(room_id=rid, participant_id="e", done=True)["progress"]["all_done"]
+    for task in waiters:
+        assert task.result()["progress"]["done"] == 5
+        assert task.result()["new_entries"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake", ["challenge", "close"])
+async def test_passed_wait_ignores_summary_but_wakes_on_content_or_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wake: str,
+) -> None:
+    import deliberation_mcp.server as srv
+
+    monkeypatch.setattr(srv, "WAIT_POLL_SECONDS", 0.01)
+    board, server = _inproc(tmp_path)
+    rid = board.open_room(title="t", topic="x", participants=_PAIR, blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="a", items=[{"body": "A"}])
+    args = {"room_id": rid, "participant_id": "a"}
+    cursor = (await _call(server, args))["seq"]
+    board.reply(room_id=rid, participant_id="a", done=True)
+    waiting = asyncio.create_task(_call(server, {**args, "since_seq": cursor, "wait_seconds": 5}))
+    board.reply(room_id=rid, participant_id="b", summary="Reading")
+    marker = board.get_room_marker(rid)
+    await asyncio.sleep(0.1)
+    assert not waiting.done() and board.get_room_marker(rid) == marker
+    if wake == "challenge":
+        board.reply(room_id=rid, participant_id="b", replies=[
+            {"target_id": "P1", "stance": "challenge", "body": "Counterexample"},
+        ])
+        out = await asyncio.wait_for(waiting, 2)
+        assert out["progress"]["done"] == 0
+        assert out["new_entries"][0]["id"] == out["needs_your_reply"][0]["entry_id"] == "R1"
+    else:
+        board.close_room(room_id=rid, decision="Settled")
+        out = await asyncio.wait_for(waiting, 2)
+        assert out["cursor_reset"] and out["decision"] == "Settled"
+
+
+@pytest.mark.asyncio
+async def test_active_passes_wake_only_the_expected_readers(tmp_path: Path) -> None:
+    board, server = _inproc(tmp_path)
+    seats = [*_PAIR, {"id": "absent", "model": "model-c"}]
+    rid = board.open_room(title="t", topic="x", participants=seats)["room_id"]
+    for seat in "ab":
+        board.post(room_id=rid, participant_id=seat, items=[{"body": seat}])
+    board.unlock_room(room_id=rid)
+    for seat in "ab":
+        opened = board.read_room(room_id=rid, participant_id=seat)
+    args = {"room_id": rid, "since_seq": opened["seq"], "wait_seconds": 45}
+    board.reply(room_id=rid, participant_id="a", done=True)
+    # An observer, an excluded seat and a seat that hasn't passed still see every change.
+    async with asyncio.timeout(2):
+        for reader in (None, "absent", "b"):
+            result = await _call(server, {**args, "participant_id": reader})
+            assert result["progress"]["done"] == 1 and result["new_entries"] == []
+        board.reply(room_id=rid, participant_id="b", done=True)
+        final = await _call(server, {**args, "participant_id": "a"})
+        assert final["progress"]["done"] == final["progress"]["participants_total"] == 2
+
+
+@pytest.mark.asyncio
+async def test_done_wait_timeout_leaves_cursor_and_presence_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import deliberation_mcp.server as srv
+
+    monkeypatch.setattr(srv, "MAX_WAIT_SECONDS", 0.05)
+    board, server = _inproc(tmp_path)
+    rid = board.open_room(title="t", topic="x", participants=_PAIR, blind=False)["room_id"]
+    board.post(room_id=rid, participant_id="b", items=[{"body": "B"}])
+    args = {"room_id": rid, "participant_id": "a"}
+    cursor = (await _call(server, args))["seq"]
+    receipt = board.post(room_id=rid, participant_id="a", items=[{"body": "A"}], done=True)
+    marker = board.get_room_marker(rid)
+    out = await _call(server, {**args, "since_seq": cursor, "wait_seconds": 1})
+    assert out["timed_out"] and out["since_seq"] == cursor and out["seq"] == receipt["seq"]
+    assert board.get_room_marker(rid) == marker
+    # Immediate reads still include the echo. The timed-out poll did not acknowledge it.
+    delta = await _call(server, {**args, "since_seq": receipt["seq"]})
+    assert [e["id"] for e in delta["new_entries"]] == ["P2"]
 
 
 async def _seat_loop(server: Any, board: Any, rid: str, me: str, script: list[list[dict[str, str]]]) -> int:

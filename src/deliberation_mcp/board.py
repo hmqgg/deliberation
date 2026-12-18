@@ -203,6 +203,16 @@ def _land_standing_challenges(
             landed.setdefault(challenger, set()).add(target)
 
 
+def _read_cursor(room: sqlite3.Row, since_seq: int, seat: sqlite3.Row | None) -> int:
+    """An active seat can replay older reads, but a write receipt cannot skip peer entries."""
+    cursor = max(0, since_seq)
+    if room["phase"] == "open" and seat is not None and seat["excluded_at"] is None:
+        cursor = min(cursor, int(seat["last_read_seq"]))
+    # Unlock, closing and later tag edits change the snapshot without adding entries.
+    snapshot_seq = room["seq"] if room["phase"] == "closed" else room["unlocked_seq"]
+    return 0 if cursor < snapshot_seq else cursor
+
+
 class DiscussionBoard:
     """Process-safe SQLite WAL blackboard for heterogeneous LLM discussions."""
 
@@ -769,6 +779,42 @@ class DiscussionBoard:
                 self._require_participant(participants, participant_id, room_id)
             return int(row["seq"]), str(row["phase"]), int(row["presence_seq"] or 0)
 
+    def poll_read(
+        self, room_id: str, participant_id: str | None, since_seq: int
+    ) -> tuple[int, str, bool]:
+        """Check whether a long read should return, without advancing presence or read positions."""
+        with transaction(self.db_path, write=False) as conn:
+            room = self._get_room(conn, room_id)
+            seq, phase = int(room["seq"]), str(room["phase"])
+            seats: dict[str, sqlite3.Row] = {}
+            me = None
+            if participant_id is not None:
+                seats = {
+                    row["participant_id"]: row
+                    for row in conn.execute(
+                        "SELECT participant_id, last_read_seq, done, excluded_at FROM participants "
+                        "WHERE room_id = ?",
+                        (room_id,),
+                    )
+                }
+                me = self._require_participant(seats, participant_id, room_id)
+            if phase != "open":
+                return seq, phase, phase == "closed"
+            cursor = _read_cursor(room, since_seq, me)
+            if seq <= cursor:
+                return seq, phase, False
+            if not cursor or me is None or not me["done"] or me["excluded_at"] is not None:
+                return seq, phase, True
+
+            # A passed seat needs peer content or the final pass. Preserve the full delta on wake.
+            if all(p["done"] for p in seats.values() if p["excluded_at"] is None):
+                return seq, phase, True
+            peer = conn.execute(
+                "SELECT 1 FROM entries WHERE room_id = ? AND seq > ? AND author_id != ? LIMIT 1",
+                (room_id, cursor, participant_id),
+            ).fetchone()
+            return seq, phase, peer is not None
+
     def read_room(
         self,
         *,
@@ -783,6 +829,7 @@ class DiscussionBoard:
             phase = str(room["phase"])
             entries = self._load_entries(conn, room_id)
 
+            me = None
             previous_read_seq = 0
             if participant_id is not None:
                 me = self._require_participant(participants, participant_id, room_id)
@@ -867,10 +914,8 @@ class DiscussionBoard:
                     out["your_posts"] = your_posts
                 return out
 
-            # Closing reveals authors, and later tag edits also advance seq without adding entries.
-            snapshot_seq = int(room["seq"]) if phase == "closed" else int(room["unlocked_seq"] or 0)
-            cursor_reset = 0 < since_seq < snapshot_seq
-            effective_since = 0 if cursor_reset else max(0, since_seq)
+            # 'me' is the seat row from before this read updated presence.
+            effective_since = _read_cursor(room, since_seq, me)
 
             base: dict[str, Any] = {
                 "room_id": room_id,
@@ -882,8 +927,8 @@ class DiscussionBoard:
                 "blind": bool(room["blind"]),
                 "anonymous": bool(room["anonymous"]),
                 "seq": int(room["seq"]),
-                "since_seq": since_seq,
-                "cursor_reset": cursor_reset,
+                "since_seq": effective_since or since_seq,
+                "cursor_reset": since_seq > 0 and effective_since == 0,
                 "progress": progress,
                 "participants": part_status,
             }
