@@ -17,7 +17,7 @@ except ImportError:  # pragma: no cover - Windows / non-POSIX fallback
     _fcntl = None
 
 DEFAULT_DB_PATH = Path.home() / ".deliberation-mcp" / "rooms.db"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS rooms (
@@ -37,7 +37,9 @@ CREATE TABLE IF NOT EXISTS rooms (
     created_at REAL NOT NULL,
     unlocked_at REAL,
     unlocked_seq INTEGER NOT NULL DEFAULT 0,
-    closed_at REAL
+    closed_at REAL,
+    require_review INTEGER NOT NULL DEFAULT 0,
+    review_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS participants (
@@ -192,6 +194,9 @@ def init_schema(db_path: Path) -> None:
                             conn.execute(
                                 "ALTER TABLE participants ADD COLUMN blind_submitted_at REAL"
                             )
+                    if version < 4:
+                        conn.execute("ALTER TABLE rooms ADD COLUMN require_review INTEGER NOT NULL DEFAULT 0")
+                        conn.execute("ALTER TABLE rooms ADD COLUMN review_json TEXT")
                 for stmt in statements:
                     conn.execute(stmt)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")

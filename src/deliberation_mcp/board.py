@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from deliberation_mcp import stats
 from deliberation_mcp.db import default_db_path, init_schema, transaction
+from deliberation_mcp.review import Coverage, Review
 
 RoomPhase = Literal["blind", "open", "closed"]
 ReplyStance = Literal["comment", "agree", "challenge", "refine", "question", "withdraw", "merge_into"]
@@ -439,6 +440,8 @@ class DiscussionBoard:
             standing_challenges: dict[str, str] = {}
             peer_replies: list[tuple[str, str]] = []
             latest_stance: dict[str, str] = {}
+            # One seat can raise several distinct issues before clearing its stance.
+            objections: dict[str, list[str]] = {}
 
             if merged_into is None:
                 if author_id in active_ids and not author_withdrawn:
@@ -468,6 +471,12 @@ class DiscussionBoard:
                             standing_challenges.pop(actor, None)
                     else:
                         _land_standing_challenges(standing_challenges, landed_challenges, from_id)
+                    # A peer may later become the canonical author through a merge.
+                    # Keep their earlier objections until they clear them explicitly.
+                    if is_peer and st in ("challenge", "question"):
+                        objections.setdefault(actor, []).append(str(rep["id"]))
+                    elif st in ("agree", "withdraw"):
+                        objections.pop(actor, None)
                     if actor == author_id:
                         settled = st == "withdraw" and from_id is None
                         continue
@@ -569,6 +578,7 @@ class DiscussionBoard:
                 "author_withdrawn": author_withdrawn,
                 "agree_ids": agree_ids,
                 "challenge_ids": challenge_ids,
+                "objection_ids": [rid for ids in objections.values() for rid in ids],
                 "ever_challenged_ids": ever_challenged_ids,
                 "landed_challenges": landed_challenges,
                 "peer_replies": peer_replies,
@@ -716,6 +726,7 @@ class DiscussionBoard:
         blind: bool = True,
         anonymous: bool = True,
         guidelines: str = "",
+        require_review: bool = False,
     ) -> dict[str, Any]:
         clean_title = title.strip()
         clean_topic = topic.strip()
@@ -740,8 +751,8 @@ class DiscussionBoard:
                 INSERT INTO rooms (
                     id, title, topic, guidelines, blind, anonymous, phase,
                     seq, presence_seq, point_counter, reply_counter,
-                    created_at, unlocked_at, unlocked_seq
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, 0)
+                    created_at, unlocked_at, unlocked_seq, require_review
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, 0, ?)
                 """,
                 (
                     room_id,
@@ -753,6 +764,7 @@ class DiscussionBoard:
                     phase,
                     now,
                     None if blind else now,
+                    require_review,
                 ),
             )
             conn.executemany(
@@ -769,6 +781,7 @@ class DiscussionBoard:
             "phase": phase,
             "blind": blind,
             "anonymous": anonymous,
+            "require_review": require_review,
             "participants": assigned,
         }
 
@@ -962,6 +975,7 @@ class DiscussionBoard:
                     "locked": True,
                     "blind": bool(room["blind"]),
                     "anonymous": bool(room["anonymous"]),
+                    "require_review": bool(room["require_review"]),
                     "seq": int(room["seq"]),
                     "progress": progress,
                     "participants": part_status,
@@ -983,6 +997,7 @@ class DiscussionBoard:
                 "locked": False,
                 "blind": bool(room["blind"]),
                 "anonymous": bool(room["anonymous"]),
+                "require_review": bool(room["require_review"]),
                 "seq": int(room["seq"]),
                 "since_seq": effective_since or since_seq,
                 "cursor_reset": since_seq > 0 and effective_since == 0,
@@ -1059,6 +1074,9 @@ class DiscussionBoard:
                 ]
             else:
                 base["points"] = points
+                base["coverage"] = Coverage(point_index).as_dict()
+                if room["review_json"]:
+                    base["review"] = json.loads(room["review_json"])
 
             return base
 
@@ -1503,11 +1521,13 @@ class DiscussionBoard:
         decision: str = "",
         summary: str = "",
         point_tags: Mapping[str, Sequence[str]] | None = None,
+        review: Review | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Close the room, reveal participant identities, optionally attach settlement point tags, and return a digest."""
         now = time.time()
         clean_decision = decision.strip()
         clean_summary = summary.strip()
+        checked = _parse_input(Review, review) if review is not None else None
         clean_point_tags: dict[str, list[str]] | None = None
         if point_tags is not None:
             clean_point_tags = {}
@@ -1526,6 +1546,23 @@ class DiscussionBoard:
 
         with transaction(self.db_path, write=True) as conn:
             room = self._get_room(conn, room_id)
+            if room["phase"] == "closed":
+                if checked is not None:
+                    if not room["review_json"] or checked.model_dump() != json.loads(room["review_json"]):
+                        raise BoardError("ROOM_CLOSED", "A closed room's review cannot be replaced.")
+                    # A lost close receipt can be retried without advancing the sequence.
+                    if clean_decision == room["decision"]:
+                        clean_decision = ""
+                    if clean_summary == room["summary"]:
+                        clean_summary = ""
+            elif checked is not None:
+                if room["phase"] != "open":
+                    raise BoardError("PHASE_MISMATCH", "Review requires the public board.")
+                if checked.seq != room["seq"]:
+                    raise BoardError("STALE_REVIEW", "The board changed. Read the latest full snapshot.")
+            elif room["require_review"]:
+                raise BoardError("REVIEW_REQUIRED", "Read the public board and provide review evidence.")
+
             if clean_point_tags:
                 existing_points = {
                     str(r["id"])
@@ -1554,12 +1591,16 @@ class DiscussionBoard:
                     SET phase = 'closed',
                         decision = ?,
                         summary = ?,
+                        review_json = ?,
                         closed_at = ?,
                         seq = ?,
                         presence_seq = presence_seq + 1
                     WHERE id = ?
                     """,
-                    (clean_decision, clean_summary, now, seq, room_id),
+                    (
+                        clean_decision, clean_summary, checked.model_dump_json() if checked else None,
+                        now, seq, room_id,
+                    ),
                 )
                 room = self._get_room(conn, room_id)
             elif clean_decision or clean_summary or clean_point_tags:
@@ -1582,6 +1623,16 @@ class DiscussionBoard:
             points, point_index = self._derive_board_state(
                 room, participants, entries, reveal=True, validate_tags=clean_point_tags
             )
+            coverage = Coverage(point_index)
+            # Validate in this same write transaction, including any optional tags.
+            # A failed check rolls back the close without revealing seat identities.
+            if checked is not None:
+                try:
+                    gaps = coverage.validate(checked)
+                except ValueError as exc:
+                    raise BoardError("INVALID_REVIEW", str(exc)) from exc
+                if gaps:
+                    raise BoardError("REVIEW_INCOMPLETE", "Missing evidence: " + ", ".join(gaps))
             part_progress = self._participant_progress(
                 room, participants, entries, point_index, reveal=True
             )
@@ -1616,6 +1667,20 @@ class DiscussionBoard:
         if room["summary"]:
             md_lines.extend(["", "## Summary", "", str(room["summary"])])
 
+        recorded = json.loads(room["review_json"]) if room["review_json"] else None
+        if recorded:
+            md_lines.extend(["", "## Review", ""])
+            for source, evidence in recorded["evidence"].items():
+                md_lines.append(f"- `{source}` → `{evidence}`")
+            for objection, reason in recorded["unresolved"].items():
+                md_lines.append(f"- `{objection}` unresolved — {reason}")
+        elif coverage.missing or coverage.objections:
+            md_lines.extend(["", "## Discussion coverage", ""])
+            if coverage.missing:
+                md_lines.append("- No peer review candidate: " + ", ".join(coverage.missing))
+            if coverage.objections:
+                md_lines.append("- Standing challenges and questions: " + ", ".join(coverage.objections))
+
         md_lines.extend(["", "## Participants", ""])
         for p in part_progress:
             model_txt = f" ({p['model']}{' · ' + p['effort'] if p['effort'] else ''})" if p["model"] else ""
@@ -1634,7 +1699,10 @@ class DiscussionBoard:
                 st = item["stances"]
                 hits = f" · blind×{item['independent_blind_hits']}" if item["independent_blind_hits"] >= 2 else ""
                 tags_suffix = f" · tags={','.join(item['tags'])}" if item.get("tags") else ""
-                counts = f"agree {len(st['agree'])} / challenge {len(st['challenge'])}"
+                counts = (
+                    f"agree {len(st['agree'])} / challenge {len(st['challenge'])}"
+                    f" / question {len(st['question'])} / pending {len(st['pending'])}"
+                )
                 md_lines.append(
                     f"- **`{item['id']}`** {item['title']} ({item['author']} · {counts}{hits}{tags_suffix})"
                 )
@@ -1650,6 +1718,9 @@ class DiscussionBoard:
             "phase": "closed",
             "decision": str(room["decision"] or ""),
             "summary": str(room["summary"] or ""),
+            "require_review": bool(room["require_review"]),
+            "coverage": coverage.as_dict(),
+            **({"review": recorded} if recorded else {}),
             "participants": part_progress,
             "agreed": agreed,
             "contested": contested,
@@ -1709,6 +1780,9 @@ class DiscussionBoard:
             "closed_at": room["closed_at"],
             "participants": part_progress,
             "points": points,
+            "require_review": bool(room["require_review"]),
+            **({"coverage": Coverage(point_index).as_dict()} if room["phase"] != "blind" else {}),
+            **({"review": json.loads(room["review_json"])} if room["review_json"] else {}),
             "recent_activity": recent,
         }
 

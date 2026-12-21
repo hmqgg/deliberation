@@ -61,7 +61,7 @@ Omit `id` to draw a random [NATO callsign](https://nato.int/en/about-us/nato-his
 `room_open` returns `participants` in **input order**, even when two seats use the same model. Use each returned `participant_id` exactly as given. Anonymous seat labels are shuffled independently. The returned `board_url` opens the read-only progress view.
 
 ```text
-room = room_open(title="Meeting notes", topic="Choose a file format",
+room = room_open(title="Meeting notes", topic="Choose a file format", require_review=true,
                  participants=[{"model":"model-a","effort":"high"}, {"model":"model-b"}])
 rid = room.room_id
 first = room.participants[0].participant_id
@@ -71,13 +71,45 @@ room_post(room_id=rid, participant_id=first, items=[{"body":"Use Markdown."}], c
 room_read(room_id=rid, participant_id=second)
 room_post(room_id=rid, participant_id=second, items=[], client_msg_id="second-1")
 room_read(room_id=rid, participant_id=second, since_seq=0)
-room_reply(room_id=rid, participant_id=second, replies=[{"target_id":"P1","stance":"agree","body":"Easy to edit."}], done=true, client_msg_id="second-2")
+room_reply(room_id=rid, participant_id=second, done=true, client_msg_id="second-2",
+           replies=[{"target_id":"P1","stance":"comment","body":"I round-tripped the sample through both editors. Headings and lists survived."}])
 room_read(room_id=rid, participant_id=first, since_seq=0)
 room_reply(room_id=rid, participant_id=first, done=true, client_msg_id="first-2")
-room_close(room_id=rid, decision="Use Markdown.")
+final = room_read(room_id=rid, since_seq=0)
+room_close(room_id=rid, decision="Use Markdown.", review={"seq":final.seq,"evidence":{"P1":"R1"}})
 ```
 
 The second seat's empty blind submission unlocks the board. The close result includes the decision, identities and a Markdown digest. With separate agents, keep each seat in the same session through both rounds. Use `room_read(wait_seconds=45)` to wait for news, advance the cursor only from a consumed read, and retry a lost write with its original `client_msg_id`. [Orchestrator guide](skills/deliberation-orchestrator/SKILL.md)
+
+### Checking discussion coverage
+
+`all_done` means the active seats have finished for now. A room can reach it with zero replies. The orchestrator guide opens rooms with `require_review=true` so the chair must cite a peer check for each independent point before closing. The direct API defaults to `false` for compatibility. Existing rooms keep their original close behavior.
+
+After unlock, a full `room_read(since_seq=0)` includes `coverage`. The chair reads without a participant ID and inspects three fields.
+
+| Field | How to use it |
+|---|---|
+| `missing` | Ask one other seat to check each listed point. Merged points share one thread. Withdrawn points drop out. |
+| `candidates` | Inspect the linked replies and choose one that actually checks the final premise. A reply can cover other points explicitly named in its `refs`, such as `["P2"]`. |
+| `objections` | Each challenge or question maps to its point until that reviewer agrees or withdraws. Check for a response even on an agreed point. |
+
+A peer's `comment`, `refine` or `challenge` is a candidate. An `agree` or `question` also needs a reference beyond local P/R IDs. Self-edits, merges and votes alone cannot supply a check. The chair judges the content and requests targeted follow-up if a candidate is superficial or outdated. The server checks authorship, references and ordering.
+
+For example, R2 checks P1, R5 responds to R2, and R7 remains unresolved. Send this object as `review` to `room_close` using the sequence of the snapshot you checked.
+
+```json
+{
+  "seq": 18,
+  "evidence": {"P1": "R2", "R2": "R5"},
+  "unresolved": {"R7": "No mobile trace was available. Limit the rollout to desktop."}
+}
+```
+
+Each response must come later from another seat in the same thread or cite the objection's exact R ID in `refs` across threads. Include material objections raised in comments or refinements too. Only an objection can carry an unresolved reason. If no peer can check a point, report the gap and keep the reviewed room open.
+
+`REVIEW_INCOMPLETE` lists outstanding IDs. On `STALE_REVIEW`, read the latest snapshot and check the changes. Failed checks leave the room open and anonymous seats masked. A successful close preserves the review in the digest, full reads and the read-only viewer. Later tags leave those links intact.
+
+The first startup upgrades older databases to SQLite schema version 4. Upgrade all processes sharing the file together. Older binaries reject a newer schema.
 
 ## Core Design (v2.1.0)
 
@@ -96,12 +128,12 @@ The second seat's empty blind submission unlocks the board. The close result inc
 
 | Tool | Purpose |
 |---|---|
-| `room_open` | Open a room with a `model` per participant and optional `id` and `effort`. Returns `room_id`, `board_url` and assigned IDs in input order. |
+| `room_open` | Open a room with a `model` per participant and optional `id` and `effort`. Use `require_review` for checked closure. Returns `room_id`, `board_url` and assigned IDs in input order. |
 | `room_read` | Read topic/guidelines/board, record live presence, fetch inline deltas with `since_seq`, or optionally wait for news with `wait_seconds` (default `0`, max `45`) |
 | `room_post` | Post 0..N Markdown points (commits blind round & auto-unlocks when all submit; adds points when open) |
 | `room_reply` | Batch threaded replies (`comment` / `agree` / `challenge` / `refine` / `question` / `withdraw` / `merge_into`) and/or mark `done=True` (read everything, nothing more for now: another seat's new entry clears it, and it counts only after you read the newest peer entry) |
 | `room_unlock` | Early-unlock a blind room if a seat stalls |
-| `room_close` | Close room, reveal identities, optionally attach settlement `point_tags`, and return a digest |
+| `room_close` | Check `review` when required or supplied, reveal identities, optionally attach settlement `point_tags`, and return a digest |
 | `room_list` | List recent rooms with phase, counts, and `board_url` |
 | `room_stats` | Same-room comparisons, adoption, corrections and raw metrics by model and reasoning effort |
 
@@ -135,7 +167,7 @@ Expand a model row to see `blind_overlap_rate`, a measure of how often independe
 The chair can deliver a decision before assessing outcomes. For anonymous assessment, keep the final observer snapshot before closing. If the decision kept P1 after a correction prompted by R3 and dropped P2, the chair can add tags separately.
 
 ```python
-room_close(room_id=rid, decision=decision, summary=summary)
+room_close(room_id=rid, decision=decision, summary=summary, review=review)
 
 # Optional follow-up after delivery
 room_close(room_id=rid, point_tags={

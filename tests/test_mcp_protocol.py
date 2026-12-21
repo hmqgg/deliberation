@@ -373,6 +373,56 @@ async def test_compact_json_text_and_room_list_shapes(tmp_path: Path) -> None:
         assert board.get_room_marker(rid) == marker
 
 
+@pytest.mark.asyncio
+async def test_reviewed_room_checks_public_snapshot_and_preserves_evidence(tmp_path: Path) -> None:
+    from mcp import Client
+
+    _, server = _inproc(tmp_path)
+    async with Client(server) as client:
+        opened = _parse_tool_result(await client.call_tool(
+            "room_open", {"title": "Review", "topic": "Cache", "participants": _PAIR, "require_review": True},
+        ))
+        assert opened["require_review"]
+        room = {"room_id": opened["room_id"]}
+
+        async def call(name: str, **kwargs: Any) -> dict[str, Any]:
+            result = await client.call_tool(name, room | kwargs)
+            assert not result.is_error, result.content
+            return _parse_tool_result(result)
+
+        await call("room_post", participant_id="a", items=[{"body": "Cache offline."}])
+        blind = await call("room_read")
+        assert "coverage" not in blind and "review" not in blind
+        await call("room_post", participant_id="b", items=[])
+        start = await call("room_read", participant_id="b")
+        assert start["coverage"]["missing"] == ["P1"]
+        await call("room_reply", participant_id="b", replies=[
+            {"target_id": "P1", "stance": "challenge", "body": "Test showed stale results."}
+        ])
+        delta = await call("room_read", since_seq=start["seq"])
+        assert "new_entries" in delta and "coverage" not in delta
+        failure = await client.call_tool("room_close", room)
+        assert failure.is_error and "REVIEW_REQUIRED" in failure.content[0].text
+        attempted = {"seq": delta["seq"], "evidence": {"P1": "R1"}}
+        failure = await client.call_tool("room_close", room | {"review": attempted})
+        assert failure.is_error and "REVIEW_INCOMPLETE" in failure.content[0].text
+        assert "R1" in failure.content[0].text
+        await call("room_reply", participant_id="a", replies=[
+            {"target_id": "P1", "stance": "refine", "body": "Evict after 1 min.", "refs": ["R1"]}
+        ])
+        failure = await client.call_tool("room_close", room | {"review": attempted})
+        assert failure.is_error and "STALE_REVIEW" in failure.content[0].text
+        final = await call("room_read", since_seq=0)
+        assert "model-a" not in json.dumps(final) and final["phase"] == "open"
+        assert final["coverage"] == {"missing": [], "candidates": {"P1": ["R1"]}, "objections": {"R1": "P1"}}
+        review = {"seq": final["seq"], "evidence": {"P1": "R1", "R1": "R2"}, "unresolved": {}}
+        closed = await call("room_close", decision="Use expiry", review=review)
+        assert closed["review"] == review and closed["phase"] == "closed"
+        assert "model-a" in json.dumps(closed)
+        await call("room_close", point_tags={"P1": ["adopted"]})
+        assert (await call("room_read"))["review"] == review
+
+
 async def _call(server: Any, args: dict[str, Any]) -> dict[str, Any]:
     result = await server.call_tool("room_read", args)
     assert isinstance(result.structured_content, dict)

@@ -688,7 +688,29 @@ function isBlindHit(p) {
   return p.independent_blind_hits >= 2 || (p.tags || []).some(t => BLIND_OVERLAP_TAGS.has(String(t).trim().toLowerCase()));
 }
 
+function hasReviewIssue(p, s) {
+  if (p.status === 'merged' || p.status === 'withdrawn') return false;
+  return p.replies?.some(r => s.review ? s.review.unresolved?.[r.id] : s.coverage?.objections?.[r.id] === p.id);
+}
+
+function reviewLink(label, rid, color = 'var(--cy)') {
+  return `<button class="chip review-link" style="color:${color}" data-reply="${esc(rid)}" title="查看原文 ${esc(rid)}">${label} ${esc(rid)}</button>`;
+}
+
+function reviewChip(p, s) {
+  const evidence = s.review?.evidence?.[p.id];
+  if (evidence) return reviewLink('核验依据', evidence, 'var(--ok)');
+  if (s.coverage?.missing.includes(p.id)) return '<span class="chip" style="color:#ffb020">缺少同伴核验</span>';
+  const ids = s.coverage?.candidates[p.id];
+  if (!ids?.length) return '';
+  if (ids.length === 1) return reviewLink('核验候选', ids[0]);
+  return `<details><summary class="chip">核验候选 ${ids.length} 条</summary>
+    ${ids.map(id => reviewLink('查看', id)).join(' ')}</details>`;
+}
+
 function matchesFilter(p) {
+  if (state.filter === 'missing') return state.snap.coverage?.missing.includes(p.id);
+  if (state.filter === 'issues') return hasReviewIssue(p, state.snap);
   if (state.filter === 'inactive') return p.status === 'withdrawn' || p.status === 'merged';
   return state.filter === 'all' || p.status === state.filter;
 }
@@ -769,6 +791,14 @@ function render() {
     else if (p.status === 'agreed') counts.agreed++;
     else counts.inactive++;
   }
+  const filters = [['all','全部',counts.all],['contested','争议',counts.contested],['open','开放',counts.open],
+    ['agreed','获赞同',counts.agreed],['inactive','撤回/合并',counts.inactive]];
+  if (s.coverage) {
+    const issues = points.filter(p => hasReviewIssue(p, s)).length;
+    if (s.coverage.missing.length) filters.push(['missing', '缺同伴核验', s.coverage.missing.length]);
+    if (issues) filters.push(['issues', s.review ? '有保留异议' : '异议待核对', issues]);
+  }
+  if (!filters.some(([id]) => id === state.filter)) state.filter = 'all';
   const visiblePts = points.filter(matchesFilter);
   const selectablePts = visiblePts.length ? visiblePts : points;
   const selPt = selectablePts.find(p => p.id === state.selId) || selectablePts[0];
@@ -976,16 +1006,22 @@ function render() {
     const repsHtml = (selPt.replies || []).length ? selPt.replies.map(r => {
       const [rl, rc] = RPL[r.stance] || ['REPLY · 回复', '#83aec8'];
       const ac = seatColor[r.author?.seat] || '#f0faff';
-      return `<div class="rep-card" style="--rc:${rc}">
+      const response = s.review?.evidence?.[r.id];
+      const reason = s.review?.unresolved?.[r.id];
+      const pending = !s.review && s.coverage?.objections?.[r.id] === selPt.id;
+      return `<div class="rep-card" id="reply-${esc(r.id)}" tabindex="-1" style="--rc:${rc}">
         <div class="rep-top">
           <span class="mono">${esc(r.id)}</span>
           ${corrections.has(r.id) ? '<span class="chip" style="color:var(--ok)">有效纠错</span>' : ''}
+          ${response ? reviewLink('回应', response) : ''}
+          ${pending ? '<span class="chip" style="color:#ffb020">异议待核对</span>' : ''}
           <span class="rep-tag">${esc(rl)}${r.merge_target_id ? ' → ' + esc(r.merge_target_id) : ''}</span>
           <b style="color:${ac}" title="${esc(actorText(r.author, maskAnon))}">${esc(actorShort(r.author, maskAnon))}</b>
           ${r.from_point_id ? `<span class="mono">[自 ${esc(r.from_point_id)}]</span>` : ''}
           <span class="mono" style="margin-left:auto" data-ago="${r.created_at}">${fmtAgo(r.created_at)}</span>
         </div>
         <div class="md-body">${renderMd(r.body)}</div>
+        ${reason ? `<div class="review-note">保留异议 · ${esc(reason)}</div>` : ''}
         ${(r.refs || []).length ? `<div class="refs-row" style="margin:6px 0 0">${r.refs.map(x => `<span class="ref-chip">${esc(x)}</span>`).join('')}</div>` : ''}
       </div>`;
     }).join('') : '<div style="font-size:12.5px;color:var(--mut)">等待其他席位跟帖回应…</div>';
@@ -997,11 +1033,12 @@ function render() {
         ${selPt.kind ? `<span class="chip" style="color:#83aec8">${esc(selPt.kind.toUpperCase())}</span>` : ''}
         ${selPt.independent_blind_hits >= 2 ? `<span class="chip" style="color:#a970ff">BLIND ×${selPt.independent_blind_hits}</span>` : ''}
         ${selPt.merged_into ? `<span class="chip" style="color:#a970ff">→ ${esc(selPt.merged_into)}</span>` : ''}
+        ${reviewChip(selPt, s)}
         ${(selPt.tags || []).map(t => `<span class="chip" style="color:${tagColor(t)}">#${esc(t.toUpperCase())}</span>`).join('')}
       </div>
       <h2>${esc(selPt.title)}</h2>
       <div class="tgt-meter">
-        <div class="tgt-mrow"><span>STANCE ALIGNMENT</span><b>赞同 ${st.agree.length} / ${activeParts.length} · 质疑 ${st.challenge.length} · 待答提问 ${st.question.length}</b></div>
+        <div class="tgt-mrow"><span>STANCE ALIGNMENT</span><b>赞同 ${st.agree.length} / ${activeParts.length} · 质疑 ${st.challenge.length} · 提问立场 ${st.question.length}</b></div>
         <div class="align-bar">${alignSegs}</div>
       </div>
       <div class="seat-matrix">${matrixHtml}</div>
@@ -1154,7 +1191,7 @@ function render() {
           <span><i style="background:var(--vio);box-shadow:0 0 6px var(--vio)"></i>独立盲审×N</span>
         </div>
         <div class="filter-bar">
-          ${[['all','全部',counts.all],['contested','争议',counts.contested],['open','开放',counts.open],['agreed','获赞同',counts.agreed],['inactive','撤回/合并',counts.inactive]]
+          ${filters
             .map(([k, lbl, n]) => `<button class="fbtn ${state.filter === k ? 'on' : ''}" data-f="${k}">${lbl} (${n})</button>`).join('')}
         </div>
         <div class="quick-bar">
@@ -1188,7 +1225,7 @@ function render() {
           </div>
           <div>
             <div class="sync-row"><span title="所有有效席位均赞同的观点 / 有效观点">CONVERGENCE</span><b>${convPct}%</b></div>
-            <div class="clock-sub">赞同 ${votes} / ${activePts.length * activeParts.length} 票 · 待答提问 ${questions}</div>
+            <div class="clock-sub">赞同 ${votes} / ${activePts.length * activeParts.length} 票 · 提问立场 ${questions}</div>
             <div class="track">${Array.from({ length: 12 }, (_, i) => `<i class="${i < fillC ? 'on-ok' : ''}"></i>`).join('')}</div>
           </div>
         </div>
@@ -1209,6 +1246,17 @@ function render() {
   document.querySelectorAll('.blip, .qchip').forEach(el => el.onclick = () => { state.selId = el.dataset.id; render(); });
   document.querySelectorAll('.term-ln').forEach(el => el.onclick = () => { if (points.some(p => p.id === el.dataset.pid)) { state.selId = el.dataset.pid; render(); } });
   document.querySelectorAll('.fbtn').forEach(el => el.onclick = () => { state.filter = el.dataset.f; render(); });
+  document.querySelectorAll('.review-link').forEach(el => el.onclick = () => {
+    const rid = el.dataset.reply;
+    const target = points.find(p => !p.merged_into && p.replies?.some(r => r.id === rid));
+    if (!target) return;
+    if (!matchesFilter(target)) state.filter = 'all';
+    state.selId = target.id;
+    render();
+    const card = $(`reply-${rid}`);
+    card?.focus({preventScroll: true});
+    card?.scrollIntoView({block: 'nearest'});
+  });
   $('operators').onclick = e => {
     const op = e.target.closest('.op');
     if (op) {
@@ -1236,6 +1284,11 @@ $('copyBtn').onclick = async () => {
   if (s.summary) {
     if (s.decision && s.decision.includes('\n')) lines.push('', '## 总结', '', s.summary);
     else lines.push('', s.summary);
+  }
+  if (s.review) {
+    lines.push('', '## 核验记录');
+    for (const [id, reply] of Object.entries(s.review.evidence)) lines.push(`- ${id} → ${reply}`);
+    for (const [id, reason] of Object.entries(s.review.unresolved)) lines.push(`- ${id} 保留异议 · ${reason}`);
   }
   lines.push('', '## 观点汇总');
   for (const p of s.points) {

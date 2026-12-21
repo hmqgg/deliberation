@@ -587,13 +587,71 @@ def test_convergence_requires_all_active_votes_and_no_questions() -> None:
         const st = state.snap.points[0].stances;
         const html = () => { render(); return $('root').innerHTML; };
         let board = html();
-        assert.ok(board.includes('赞同 2 / 3 · 质疑 0 · 待答提问 1'));
-        assert.ok(board.includes('赞同 2 / 3 票 · 待答提问 1'));
+        assert.ok(board.includes('赞同 2 / 3 · 质疑 0 · 提问立场 1'));
+        assert.ok(board.includes('赞同 2 / 3 票 · 提问立场 1'));
         assert.ok(board.includes('CONVERGENCE</span><b>0%</b>'));
         st.question = []; st.pending = ['C'];
         assert.ok(html().includes('CONVERGENCE</span><b>0%</b>'));
         st.pending = []; st.agree.push('C');
         assert.ok(html().includes('CONVERGENCE</span><b>100%</b>'));
+    """)
+
+
+def test_viewer_distinguishes_review_candidates_from_decisions_and_unresolved_issues() -> None:
+    _check_viewer_js("""
+        const missing = {dataset: {f: 'missing'}}, issues = {dataset: {f: 'issues'}};
+        elements['.fbtn'] = [missing, issues];
+        const html = () => $('root').innerHTML;
+        const p1 = {id: 'P1', status: 'agreed', replies: [
+          {id: 'R1', stance: 'question', body: 'Offline?'},
+          {id: 'R2', stance: 'comment', body: 'Trace is available.'},
+          {id: 'R3', stance: 'refine', body: 'The cache works offline.'},
+          {id: 'R4', stance: 'comment', body: 'Unknown on mobile.'},
+        ]};
+        state.snap = {room_id: 'r', phase: 'open', points: [
+          p1, {id: 'P2', status: 'open'}, {id: 'P3', status: 'merged', replies: [p1.replies[0]]}
+        ], coverage: {missing: ['P2'], candidates: {P1: ['R2']}, objections: {R1: 'P1'}}};
+        render();
+        assert.ok(html().includes('缺同伴核验 (1)') && html().includes('异议待核对 (1)'));
+        assert.ok(html().includes('核验候选 R2') && !html().includes('核验依据'));
+        missing.onclick();
+        assert.equal(state.selId, 'P2');
+        assert.ok(html().includes('缺少同伴核验'));
+        state.snap.coverage.missing = [];
+        state.snap.coverage.candidates.P2 = ['R2'];
+        render();
+        assert.equal(state.filter, 'all');
+        issues.onclick();
+        assert.equal(state.selId, 'P1');
+        state.snap.phase = 'closed';
+        state.snap.review = {seq: 8, evidence: {P1: 'R2', P2: 'R2', R1: 'R3'},
+                             unresolved: {R4: 'Missing <trace> & device'}};
+        render();
+        assert.ok(html().includes('有保留异议 (1)') && !html().includes('异议待核对'));
+        assert.ok(html().includes('核验依据 R2') && html().includes('回应 R3'));
+        assert.ok(html().includes('保留异议 · Missing &lt;trace&gt; &amp; device'));
+        let copied;
+        const navigator = {clipboard: {writeText: text => { copied = text; }}};
+        await $('copyBtn').onclick();
+        assert.ok(copied.includes('R1 → R3') && copied.includes('R4 保留异议'));
+        state.snap.review.unresolved = {};
+        render();
+        assert.ok(!html().includes('有保留异议'));
+        assert.equal(state.filter, 'all');
+        // R2 also checked P2. The link must leave the current filter and focus R2 on P1.
+        state.filter = 'open';
+        let focused, scrolled;
+        const link = {dataset: {reply: 'R2'}};
+        elements['.review-link'] = [link];
+        elements['reply-R2'] = {focus() { focused = true; }, scrollIntoView() { scrolled = true; }};
+        render();
+        assert.equal(state.selId, 'P2');
+        assert.ok(html().includes('data-reply="R2"'));
+        link.onclick();
+        assert.ok(focused && scrolled);
+        assert.equal(state.selId, 'P1');
+        assert.equal(state.filter, 'all');
+        assert.ok(html().includes('id="reply-R2"'));
     """)
 
 

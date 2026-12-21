@@ -25,6 +25,7 @@ from deliberation_mcp.board import (
     PostItem,
     ReplyItem,
 )
+from deliberation_mcp.review import Review
 from deliberation_mcp.viewer import (
     ensure_viewer_running,
     viewer_host_from_env,
@@ -33,7 +34,7 @@ from deliberation_mcp.viewer import (
 
 SERVER_INSTRUCTIONS = """
 Lightweight shared blackboard for multi-LLM discussion, mutual challenge, and consensus alignment.
-- `room_open`: create a room (`blind=True` and `anonymous=True` by default; both configurable).
+- `room_open`: create a room (defaults: `blind=True`, `anonymous=True`, `require_review=False`). Enable `require_review` to check peer evidence at close.
 - `room_read`: read topic/guidelines/board, or pass `since_seq` to fetch new entries & replies inline (optional `wait_seconds` ≤45 waits for news).
 - `room_post`: post 0..N concise Markdown points (commits Round 1 in blind mode; auto-unlocks when all submit).
 - `room_reply`: post threaded replies (`comment`/`agree`/`challenge`/`refine`/`question`/`withdraw`/`merge_into`) and/or mark `done=True` (read everything, nothing more for now; another seat's new entry clears it, and it counts only after you read the newest peer entry).
@@ -118,10 +119,13 @@ def create_server(
         blind: bool = True,
         anonymous: bool = True,
         guidelines: str = "",
+        require_review: bool = False,
     ) -> dict[str, Any]:
         """Open a room only after confirming every model ID. The leaderboard groups by the IDs you register.
 
         Returns `room_id`, `board_url` and `participants` in input order. Use each returned `participant_id` for that seat.
+        With require_review, closing requires peer evidence for each active point and a response
+        or recorded reason for each standing objection. Seat completion is independent.
         """
         created = store.open_room(
             title=title,
@@ -130,6 +134,7 @@ def create_server(
             blind=blind,
             anonymous=anonymous,
             guidelines=guidelines,
+            require_review=require_review,
         )
         url = _board_base_url()
         created["board_url"] = f"{url}/rooms/{created['room_id']}" if url else None
@@ -146,6 +151,7 @@ def create_server(
 
         With wait_seconds (≤45) and a positive cursor, done seats wait for peer entries,
         the final pass, a snapshot reset or closure. Immediate reads return all changes.
+        Full public snapshots include coverage (missing point IDs, candidate replies and objections).
         """
 
         async def _read(since: int) -> dict[str, Any]:
@@ -212,6 +218,7 @@ def create_server(
 
         Another seat's new point or reply clears `done`. `done=True` counts only after you read the newest
         peer entry; the receipt reports the stored value.
+        Exact P or R IDs in refs link evidence across threads.
         """
         return store.reply(
             room_id=room_id,
@@ -246,13 +253,17 @@ def create_server(
                 )
             ),
         ] = None,
+        review: Review | None = None,
     ) -> dict[str, Any]:
-        """Close the room, reveal identities, optionally record point tags, and return a digest."""
+        """Close, reveal identities and return a digest. For require_review rooms, supply review from the latest
+        full public read. A stale or incomplete review leaves the room open. Tags can be added later.
+        """
         return store.close_room(
             room_id=room_id,
             decision=decision,
             summary=summary,
             point_tags=point_tags,
+            review=review,
         )
 
     @_tool(annotations=READ_ONLY)
